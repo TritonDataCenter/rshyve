@@ -59,6 +59,21 @@ fn spawn_worker(
 /// request that comes within a few microseconds then costs no wake.
 const SPINS_BEFORE_SLEEP: u32 = 64;
 
+/// The most requests a worker finishes before it reports them
+/// together. The virtio-blk workers use the same number.
+const BATCH_MAX: usize = 16;
+
+/// How many requests a worker that finds `queued` waiting runs before
+/// it reports.
+///
+/// A finished request held for the report keeps its completion from
+/// the guest, which pays only when the wait in the queue is already
+/// longer: with a backlog of twice what the workers have in hand, each
+/// further request in the batch adds less than the queue did.
+fn batch_for(queued: usize) -> usize {
+    (queued / (2 * NUM_WORKERS) + 1).min(BATCH_MAX)
+}
+
 #[derive(Default)]
 struct Pending {
     requests: VecDeque<BlockRequest>,
@@ -99,8 +114,13 @@ impl Shared {
     }
 
     /// The request, back, when the pool has stopped.
+    ///
+    /// The worker that reports takes the request itself only when
+    /// nothing waits in the queue: what waits there is older.
     fn push(&self, req: BlockRequest) -> Result<(), BlockRequest> {
-        if REPORTING.get() == self.id() {
+        if REPORTING.get() == self.id()
+            && self.queued.load(Ordering::Acquire) == 0
+        {
             let handed = HANDED.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 if slot.is_none() {
@@ -148,14 +168,20 @@ impl Shared {
         Some(req)
     }
 
+    /// A request that already waits, if there is one.
+    fn take_queued(&self) -> Option<BlockRequest> {
+        if self.queued.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.pop(&mut self.lock())
+    }
+
     /// The next request, or `None` once the pool has stopped and the
     /// queue is empty.
     fn take(&self) -> Option<BlockRequest> {
         for _ in 0..SPINS_BEFORE_SLEEP {
-            if self.queued.load(Ordering::Acquire) > 0 {
-                if let Some(req) = self.pop(&mut self.lock()) {
-                    return Some(req);
-                }
+            if let Some(req) = self.take_queued() {
+                return Some(req);
             }
             std::hint::spin_loop();
         }
@@ -333,15 +359,39 @@ impl AsyncBackend for WorkerPool {
     }
 }
 
+/// Whether `op` only moves data, with no wait on a sync or a discard
+/// behind it.
+fn is_transfer(op: BlockOp) -> bool {
+    matches!(op, BlockOp::Read | BlockOp::Write { fua: false })
+}
+
+/// With a deep backlog a worker runs several requests before the
+/// report, so they cost one pass through the controller and one
+/// interrupt. With a short one each request is reported as it
+/// finishes. A request that waits on the store longer than a transfer
+/// holds no finished one back, and is reported alone.
 fn worker(shared: &Shared, io: &dyn IoBackend, sink: &dyn CompletionSink) {
+    let mut done = Vec::with_capacity(BATCH_MAX);
     let mut handed = None;
-    while let Some(req) = handed.take().or_else(|| shared.take()) {
-        let status = run(&req, io);
-        let id = req.id();
-        // The request is done with guest memory before its completion
-        // lets the driver have the pages back.
-        drop(req);
-        handed = shared.reporting(|| sink.complete(&[(id, status)]));
+    while let Some(first) = handed.take().or_else(|| shared.take()) {
+        let batch = batch_for(shared.queued.load(Ordering::Acquire));
+        let mut next = Some(first);
+        while let Some(req) = next.take() {
+            let transfer = is_transfer(req.op());
+            if !transfer && !done.is_empty() {
+                sink.complete(&done);
+                done.clear();
+            }
+            done.push((req.id(), run(&req, io)));
+            // The request is done with guest memory before its
+            // completion lets the driver have the pages back.
+            drop(req);
+            if transfer && done.len() < batch {
+                next = shared.take_queued();
+            }
+        }
+        handed = shared.reporting(|| sink.complete(&done));
+        done.clear();
     }
 }
 
