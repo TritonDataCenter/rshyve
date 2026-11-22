@@ -64,12 +64,8 @@ const SPINS_BEFORE_SLEEP: u32 = 64;
 const BATCH_MAX: usize = 16;
 
 /// How many requests a worker that finds `queued` waiting runs before
-/// it reports.
-///
-/// A finished request held for the report keeps its completion from
-/// the guest, which pays only when the wait in the queue is already
-/// longer: with a backlog of twice what the workers have in hand, each
-/// further request in the batch adds less than the queue did.
+/// it reports: one more for every two each worker has waiting, so a
+/// short backlog is not held back.
 fn batch_for(queued: usize) -> usize {
     (queued / (2 * NUM_WORKERS) + 1).min(BATCH_MAX)
 }
@@ -113,11 +109,11 @@ impl Shared {
         self as *const Self as usize
     }
 
-    /// The request, back, when the pool has stopped.
+    /// Returns the request when the pool has stopped.
     ///
     /// The worker that reports takes the request itself only when
     /// nothing waits in the queue: what waits there is older.
-    fn push(&self, req: BlockRequest) -> Result<(), BlockRequest> {
+    fn push(&self, req: BlockRequest) -> Option<BlockRequest> {
         if REPORTING.get() == self.id()
             && self.queued.load(Ordering::Acquire) == 0
         {
@@ -130,22 +126,19 @@ impl Shared {
                     Some(req)
                 }
             });
-            let Some(back) = handed else {
-                return Ok(());
-            };
-            return self.queue(back);
+            return self.queue(handed?);
         }
         self.queue(req)
     }
 
-    fn queue(&self, req: BlockRequest) -> Result<(), BlockRequest> {
+    fn queue(&self, req: BlockRequest) -> Option<BlockRequest> {
         let mut pending = self.lock();
         if pending.stopped {
-            return Err(req);
+            return Some(req);
         }
         pending.requests.push_back(req);
         self.queued.store(pending.requests.len(), Ordering::Release);
-        Ok(())
+        None
     }
 
     /// Wake a sleeping worker for each request that waits.
@@ -336,7 +329,7 @@ impl AsyncBackend for WorkerPool {
     }
 
     fn submit(&self, req: BlockRequest) {
-        if let Err(req) = self.shared.push(req) {
+        if let Some(req) = self.shared.push(req) {
             let id = req.id();
             // No worker will ever take it, and its tag stays taken until
             // it completes.
