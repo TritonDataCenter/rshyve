@@ -174,10 +174,10 @@ impl NvmeController {
         check_identity(identity)?;
         if let Some(bufs) = &mig.doorbell_buffers {
             for gpa in [bufs.shadow, bufs.eventidx] {
-                if self.physmap.lookup(gpa, super::dbbuf::PAGE).is_none() {
+                if !DoorbellBuffers::writable(&self.physmap, gpa) {
                     return Err(DeviceStateError::invalid(format!(
-                        "the doorbell buffer page {gpa:#x} is not guest \
-                         memory",
+                        "the doorbell buffer page {gpa:#x} is not \
+                         writable guest memory",
                     )));
                 }
             }

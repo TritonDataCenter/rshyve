@@ -24,7 +24,9 @@ fn word(h: &Harness, gpa: u64) -> u32 {
 }
 
 fn set_word(h: &Harness, gpa: u64, value: u32) {
-    h.mem().write(gpa, &value.to_le_bytes()).expect("write word");
+    h.mem()
+        .write(gpa, &value.to_le_bytes())
+        .expect("write word");
 }
 
 fn config(h: &mut Harness, shadow: u64, eventidx: u64) -> Cqe {
@@ -237,8 +239,71 @@ fn a_second_config_keeps_what_the_driver_queued_quietly() {
 
     assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
     assert_eq!(word(&h, SHADOW + sq_slot(1)), 2);
+    assert_eq!(manual.queued(), 2, "the config took the second");
     manual.complete_all();
-    assert_eq!(manual.queued(), 1, "the completion took the second");
+    for slot in 0..2 {
+        assert_eq!(h.wait_cqe(CQ1, slot, true).status(), Status::SUCCESS);
+    }
+}
+
+/// A CQ of two entries with one completion written, one held, and the
+/// driver's head already past the written one in its own copy only.
+fn held_behind_a_moved_head() -> (Harness, Arc<Manual>) {
+    let manual = Manual::new(IO_QDEPTH);
+    let mut h = Harness::manual(&manual);
+    h.enable();
+    assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
+    h.create_io_queues_sized(1, IO_QDEPTH, 2, SQ1, CQ1);
+    let mut tail = 0;
+    queue_quietly(&h, &mut tail, 2);
+    h.sq_doorbell(1, tail);
+    manual.complete_all();
+    h.wait_cqe(CQ1, 0, true);
+    set_word(&h, SHADOW + cq_slot(1), 1);
+    (h, manual)
+}
+
+#[test]
+fn a_second_config_writes_what_the_moved_head_made_room_for() {
+    let (mut h, _manual) = held_behind_a_moved_head();
+    let before = h.msi_count();
+    assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
+    assert_eq!(h.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
+    assert_eq!(h.msi_count(), before + 2, "one for each queue");
+
+    // The doorbell write the driver had on its way finds nothing new.
+    h.cq_doorbell(1, 1);
+    assert_eq!(h.msi_count(), before + 2);
+}
+
+#[test]
+fn a_config_with_other_pages_writes_what_the_moved_head_made_room_for() {
+    let (mut h, _manual) = held_behind_a_moved_head();
+    assert_eq!(config(&mut h, EVENTIDX, SHADOW).status(), Status::SUCCESS);
+    assert_eq!(h.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
+    assert_eq!(
+        word(&h, EVENTIDX + cq_slot(1)),
+        1,
+        "the head, in the new page"
+    );
+}
+
+#[test]
+fn held_completions_cross_a_migration_with_the_head_already_moved() {
+    let (src, _manual) = held_behind_a_moved_head();
+    let state = src
+        .ctrl
+        .export_migrate_state()
+        .expect("export")
+        .expect("an enabled controller has state");
+
+    let dst = Harness::manual(&Manual::new(IO_QDEPTH));
+    dst.mem()
+        .write(SHADOW, &src.read_guest(SHADOW, 4096))
+        .expect("the shadow page");
+    dst.ctrl.restore_migrate_state(&state).expect("restore");
+    dst.ctrl.resume();
+    assert_eq!(dst.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
 }
 
 #[test]
@@ -405,14 +470,12 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         })
     );
 
-    for (shadow, eventidx) in
-        [
-            (SHADOW + 8, EVENTIDX),
-            (SHADOW, 0),
-            (SHADOW, SHADOW),
-            (SHADOW, GUEST_RAM as u64),
-        ]
-    {
+    for (shadow, eventidx) in [
+        (SHADOW + 8, EVENTIDX),
+        (SHADOW, 0),
+        (SHADOW, SHADOW),
+        (SHADOW, GUEST_RAM as u64),
+    ] {
         let mut bad = good.clone();
         bad.doorbell_buffers =
             Some(NvmeMigrateDoorbellBuffers { shadow, eventidx });

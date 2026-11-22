@@ -7,11 +7,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use vmm_core::mem::MemCtx;
+use vmm_core::mem::{MemCtx, PhysMap};
 
 use super::bits::*;
 use super::cq::{post_or_hold, Cqe};
-use super::dbbuf::{DoorbellBuffers, Pointer, PAGE};
+use super::dbbuf::{DoorbellBuffers, Pointer};
 use super::locked::Locked;
 use super::prp::write_to_prp;
 use super::queues::{
@@ -247,7 +247,9 @@ impl NvmeController {
             ADMIN_OPC_GET_LOG_PAGE => {
                 Self::admin_get_log_page(mem, prp1, prp2, cdw10)
             }
-            ADMIN_OPC_DBBUF_CONFIG => self.admin_dbbuf_config(st, prp1, prp2),
+            ADMIN_OPC_DBBUF_CONFIG => {
+                self.admin_dbbuf_config(st, mem, prp1, prp2)
+            }
             // Only reached past the limit: run_admin holds the rest.
             ADMIN_OPC_ASYNC_EVENT_REQUEST => (SC_AER_LIMIT_EXCEEDED, 0),
             _ => (SC_INVALID_OPCODE | (SC_DNR), 0),
@@ -338,18 +340,22 @@ impl NvmeController {
     fn admin_dbbuf_config(
         &self,
         st: &mut NvmeState,
+        mem: &MemCtx,
         shadow: u64,
         eventidx: u64,
     ) -> (u16, u32) {
         let page_ok = |gpa: u64| {
-            valid_queue_base(gpa) && self.physmap.lookup(gpa, PAGE).is_some()
+            valid_queue_base(gpa)
+                && DoorbellBuffers::writable(&self.physmap, gpa)
         };
         if shadow == eventidx || !page_ok(shadow) || !page_ok(eventidx) {
             return (SC_INVALID_FIELD | SC_DNR, 0);
         }
         // A driver that names pages a second time has its pointers in
         // the first ones, ahead of what was last read there.
+        let mut same = false;
         if let Some(old) = st.dbbuf.as_mut() {
+            same = old.pages() == (shadow, eventidx);
             for (idx, sq) in st.io_sqs.iter_mut().enumerate() {
                 let which = Pointer::SqTail(idx as u16 + 1);
                 if let (Some(sq), Some(tail)) = (sq, old.driver(which)) {
@@ -363,8 +369,38 @@ impl NvmeController {
                 }
             }
         }
+        // The driver may be moving its pointers in pages it named
+        // before, and a value written back there could be an older one.
+        if !same {
+            if let Err(status) =
+                Self::start_buffers(st, &self.physmap, shadow, eventidx)
+            {
+                return (status, 0);
+            }
+        }
+        // What the old pages held is acted on now: the driver sent no
+        // doorbell write for it and may send none.
+        for idx in 0..MAX_IO_QUEUES {
+            if let Err(error) = st.drain_held(mem, idx) {
+                slog::error!(self.log, "nvme: held CQE write failed";
+                    "error" => %error);
+                st.csts |= CSTS_CFS;
+            }
+        }
+        self.admit_all(st);
+        (SC_SUCCESS, 0)
+    }
+
+    /// Put every queue's pointers in new doorbell buffer pages and use
+    /// those pages from here on.
+    fn start_buffers(
+        st: &mut NvmeState,
+        physmap: &Arc<PhysMap>,
+        shadow: u64,
+        eventidx: u64,
+    ) -> Result<(), u16> {
         let mut bufs =
-            DoorbellBuffers::new(Arc::clone(&self.physmap), shadow, eventidx);
+            DoorbellBuffers::new(Arc::clone(physmap), shadow, eventidx);
         let admin = [
             st.admin_sq
                 .as_ref()
@@ -374,22 +410,23 @@ impl NvmeController {
                 .map(|cq| (Pointer::CqHead(ADMIN_QUEUE_ID), cq.head)),
         ];
         let sqs = st.io_sqs.iter().enumerate().map(|(idx, sq)| {
-            sq.as_ref().map(|sq| (Pointer::SqTail(idx as u16 + 1), sq.tail))
+            sq.as_ref()
+                .map(|sq| (Pointer::SqTail(idx as u16 + 1), sq.tail))
         });
         let cqs = st.io_cqs.iter().enumerate().map(|(idx, cq)| {
-            cq.as_ref().map(|cq| (Pointer::CqHead(idx as u16 + 1), cq.head))
+            cq.as_ref()
+                .map(|cq| (Pointer::CqHead(idx as u16 + 1), cq.head))
         });
         for (which, at) in admin.into_iter().chain(sqs).chain(cqs).flatten() {
             let written = bufs
                 .set_driver(which, at)
                 .and_then(|()| bufs.set_eventidx(which, at));
-            // A page the controller cannot write is no doorbell buffer.
             if written.is_err() {
-                return (SC_INVALID_FIELD | SC_DNR, 0);
+                return Err(SC_INVALID_FIELD | SC_DNR);
             }
         }
         st.dbbuf = Some(bufs);
-        (SC_SUCCESS, 0)
+        Ok(())
     }
 
     /// Start a new queue's shadow pointer and EventIdx from zero. The

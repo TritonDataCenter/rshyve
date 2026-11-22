@@ -48,7 +48,11 @@ fn unmapped() -> io::Error {
 }
 
 impl DoorbellBuffers {
-    pub(super) fn new(physmap: Arc<PhysMap>, shadow: u64, eventidx: u64) -> Self {
+    pub(super) fn new(
+        physmap: Arc<PhysMap>,
+        shadow: u64,
+        eventidx: u64,
+    ) -> Self {
         Self {
             physmap,
             shadow,
@@ -56,6 +60,13 @@ impl DoorbellBuffers {
             shadow_view: CachedRange::default(),
             eventidx_view: CachedRange::default(),
         }
+    }
+
+    /// Whether the page at `gpa` is guest memory that can be written.
+    pub(super) fn writable(physmap: &PhysMap, gpa: u64) -> bool {
+        physmap
+            .lookup(gpa, PAGE)
+            .is_some_and(|page| page.is_writable())
     }
 
     /// The guest addresses of the shadow page and the EventIdx page.
