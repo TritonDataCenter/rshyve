@@ -330,6 +330,11 @@ pub trait AsyncBackend: Send + Sync + 'static {
     /// its completion.
     fn submit(&self, req: BlockRequest);
 
+    /// Called after one or more [`Self::submit`] calls, once the
+    /// controller lock is released. A backend that wakes a thread for
+    /// what it was given does it here.
+    fn kick(&self) {}
+
     /// Called with nothing in flight.
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError>;
 

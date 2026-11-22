@@ -4254,7 +4254,6 @@ name = "vmm_storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "crossbeam-channel",
  "md-5 0.10.6",
  "slog",
  "tempfile",

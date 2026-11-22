@@ -7,12 +7,19 @@
 //! Its `preadv` and `pwritev` block, so a pool of threads runs them
 //! straight between the store and the guest pages and reports each
 //! request to the sink as it finishes.
+//!
+//! A worker that reports a request is given the next one the
+//! controller submits from inside that report, so under load a request
+//! passes from the guest's queue to a thread with no queue and no wake
+//! between them.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
-use crossbeam_channel::{Receiver, Sender};
 use vmm_devices::blkdev::DiskSync;
 use vmm_devices::{FlushError, FlushIntent};
 
@@ -48,8 +55,143 @@ fn spawn_worker(
         .spawn(body)
 }
 
+/// Looks at the queue this many times before a worker sleeps. A
+/// request that comes within a few microseconds then costs no wake.
+const SPINS_BEFORE_SLEEP: u32 = 64;
+
+#[derive(Default)]
+struct Pending {
+    requests: VecDeque<BlockRequest>,
+    /// Workers asleep on `Shared::ready`.
+    asleep: usize,
+    /// Nothing more will be queued.
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+    /// `Pending::requests.len()` and `Pending::asleep`, changed only
+    /// under the lock and read without it.
+    queued: AtomicUsize,
+    asleep: AtomicUsize,
+}
+
+thread_local! {
+    /// The pool whose worker this thread is, while it reports a
+    /// request. Zero when none.
+    // Some clippy releases flag a `const` initializer as not const.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static REPORTING: Cell<usize> = const { Cell::new(0) };
+    /// The request submitted to this thread during that report.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static HANDED: RefCell<Option<BlockRequest>> = const { RefCell::new(None) };
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().expect("nvme: pool lock")
+    }
+
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// The request, back, when the pool has stopped.
+    fn push(&self, req: BlockRequest) -> Result<(), BlockRequest> {
+        if REPORTING.get() == self.id() {
+            let handed = HANDED.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(req);
+                    None
+                } else {
+                    Some(req)
+                }
+            });
+            let Some(back) = handed else {
+                return Ok(());
+            };
+            return self.queue(back);
+        }
+        self.queue(req)
+    }
+
+    fn queue(&self, req: BlockRequest) -> Result<(), BlockRequest> {
+        let mut pending = self.lock();
+        if pending.stopped {
+            return Err(req);
+        }
+        pending.requests.push_back(req);
+        self.queued.store(pending.requests.len(), Ordering::Release);
+        Ok(())
+    }
+
+    /// Wake a sleeping worker for each request that waits.
+    fn wake(&self) {
+        if self.asleep.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let wanted = {
+            let pending = self.lock();
+            pending.requests.len().min(pending.asleep)
+        };
+        for _ in 0..wanted {
+            self.ready.notify_one();
+        }
+    }
+
+    fn pop(&self, pending: &mut Pending) -> Option<BlockRequest> {
+        let req = pending.requests.pop_front()?;
+        self.queued.store(pending.requests.len(), Ordering::Release);
+        Some(req)
+    }
+
+    /// The next request, or `None` once the pool has stopped and the
+    /// queue is empty.
+    fn take(&self) -> Option<BlockRequest> {
+        for _ in 0..SPINS_BEFORE_SLEEP {
+            if self.queued.load(Ordering::Acquire) > 0 {
+                if let Some(req) = self.pop(&mut self.lock()) {
+                    return Some(req);
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let mut pending = self.lock();
+        loop {
+            if let Some(req) = self.pop(&mut pending) {
+                return Some(req);
+            }
+            if pending.stopped {
+                return None;
+            }
+            pending.asleep += 1;
+            self.asleep.store(pending.asleep, Ordering::Release);
+            pending = self.ready.wait(pending).expect("nvme: pool lock");
+            pending.asleep -= 1;
+            self.asleep.store(pending.asleep, Ordering::Release);
+        }
+    }
+
+    /// Run `report`, and return the request it submitted to this
+    /// thread, if any.
+    fn reporting(&self, report: impl FnOnce()) -> Option<BlockRequest> {
+        let outer = REPORTING.replace(self.id());
+        report();
+        REPORTING.set(outer);
+        HANDED.take()
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.ready.notify_all();
+    }
+}
+
 pub(super) struct WorkerPool {
-    tx: Mutex<Option<Sender<BlockRequest>>>,
+    shared: Arc<Shared>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     /// Dropped after the workers stop, so a zvol write cache is turned
     /// back off only once nothing writes through it.
@@ -86,20 +228,19 @@ impl WorkerPool {
     ) -> io::Result<Self> {
         let durable = io.durable_writes();
 
-        let (tx, rx) = crossbeam_channel::unbounded::<BlockRequest>();
+        let shared = Arc::new(Shared::default());
         let mut workers = Vec::with_capacity(NUM_WORKERS);
         for i in 0..NUM_WORKERS {
-            let rx = rx.clone();
+            let queue = Arc::clone(&shared);
             let io = Arc::clone(&io);
             let sink = Arc::clone(&sink);
             let started = spawn_worker(i, move || {
-                worker(&rx, io.as_ref(), sink.as_ref())
+                worker(&queue, io.as_ref(), sink.as_ref())
             });
             match started {
                 Ok(handle) => workers.push(handle),
                 Err(e) => {
-                    // Dropping the sender ends the workers already up.
-                    drop(tx);
+                    shared.stop();
                     for handle in workers {
                         if handle.join().is_err() {
                             slog::error!(log, "nvme: I/O worker panicked");
@@ -113,7 +254,7 @@ impl WorkerPool {
         }
 
         Ok(Self {
-            tx: Mutex::new(Some(tx)),
+            shared,
             workers: Mutex::new(workers),
             disk,
             capacity,
@@ -123,11 +264,10 @@ impl WorkerPool {
         })
     }
 
-    /// Disconnect the channel and wait for the workers.
-    ///
-    /// Dropping the sender is the only thing that ends a worker.
+    /// Stop the queue and wait for the workers, which first finish
+    /// what was queued.
     fn stop(&self) {
-        drop(self.tx.lock().expect("nvme: pool tx lock").take());
+        self.shared.stop();
         let workers = std::mem::take(
             &mut *self.workers.lock().expect("nvme: pool workers lock"),
         );
@@ -166,17 +306,18 @@ impl AsyncBackend for WorkerPool {
     }
 
     fn submit(&self, req: BlockRequest) {
-        let sent = match self.tx.lock().expect("nvme: pool tx lock").as_ref() {
-            Some(tx) => tx.send(req).map_err(|error| error.0.id()),
-            None => Err(req.id()),
-        };
-        if let Err(id) = sent {
+        if let Err(req) = self.shared.push(req) {
+            let id = req.id();
             // No worker will ever take it, and its tag stays taken until
             // it completes.
             slog::error!(self.log, "nvme: I/O failed, the workers are gone";
                 "queue" => id.queue(), "tag" => id.tag());
             self.sink.complete(&[(id, BlockStatus::Internal)]);
         }
+    }
+
+    fn kick(&self) {
+        self.shared.wake();
     }
 
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError> {
@@ -188,14 +329,15 @@ impl AsyncBackend for WorkerPool {
     }
 }
 
-fn worker(
-    rx: &Receiver<BlockRequest>,
-    io: &dyn IoBackend,
-    sink: &dyn CompletionSink,
-) {
-    while let Ok(req) = rx.recv() {
+fn worker(shared: &Shared, io: &dyn IoBackend, sink: &dyn CompletionSink) {
+    let mut handed = None;
+    while let Some(req) = handed.take().or_else(|| shared.take()) {
         let status = run(&req, io);
-        sink.complete(&[(req.id(), status)]);
+        let id = req.id();
+        // The request is done with guest memory before its completion
+        // lets the driver have the pages back.
+        drop(req);
+        handed = shared.reporting(|| sink.complete(&[(id, status)]));
     }
 }
 

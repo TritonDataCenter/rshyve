@@ -82,6 +82,7 @@ impl NvmeController {
         let outer = SUBMITTING.replace(me);
         self.backend.submit(req);
         SUBMITTING.set(outer);
+        st.kick = true;
         let done = std::mem::take(
             &mut *self.deferred.lock().expect("nvme: deferred lock"),
         );
@@ -256,6 +257,7 @@ impl NvmeController {
         self.counts.drains.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + budget;
         st.drain_waiters += 1;
+        self.counts.drain_waiters.fetch_add(1, Ordering::SeqCst);
         let done = loop {
             if !busy(&st) {
                 break true;
@@ -267,6 +269,7 @@ impl NvmeController {
             st.wait(left);
         };
         st.drain_waiters -= 1;
+        self.counts.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         (st, done)
     }
 
@@ -285,7 +288,7 @@ impl NvmeController {
         // is gone.
         self.drain(st, budget, |st| {
             st.in_flight() > 0
-                || self.counts.raising.load(Ordering::Acquire) > 0
+                || self.counts.raising.load(Ordering::SeqCst) > 0
         })
     }
 

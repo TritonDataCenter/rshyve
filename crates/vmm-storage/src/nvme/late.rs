@@ -106,6 +106,14 @@ impl AsyncBackend for LateFile {
         }
     }
 
+    fn kick(&self) {
+        if let Some(pool) =
+            self.pool.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            pool.kick();
+        }
+    }
+
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError> {
         match self.pool.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(pool) => pool.flush(intent),

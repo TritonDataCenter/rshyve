@@ -153,6 +153,9 @@ pub(super) struct NvmeState {
     /// Commands finished since the lock was taken, still counted in
     /// the lock-free in-flight count.
     pub(super) retiring: usize,
+    /// Whether the backend was given a request since the lock was
+    /// taken.
+    pub(super) kick: bool,
 }
 
 impl NvmeState {
@@ -312,6 +315,7 @@ impl Default for NvmeState {
             drain_waiters: 0,
             irqs: Irqs::default(),
             retiring: 0,
+            kick: false,
         }
     }
 }
