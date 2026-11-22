@@ -12,6 +12,7 @@
 //! lock raises them once it is released.
 
 use std::io;
+use std::sync::atomic::{fence, Ordering};
 
 use vmm_core::mem::MemCtx;
 use vmm_devices::pci::msix::MsixTable;
@@ -75,16 +76,25 @@ impl CompQueue {
             ));
         };
 
-        let mut entry = [0u8; CQE_SIZE];
-        entry[CQE_DW0..CQE_DW0 + 4].copy_from_slice(&cqe.cdw0.to_le_bytes());
-        entry[CQE_SQHD..CQE_SQHD + 2].copy_from_slice(&sq_head.to_le_bytes());
-        entry[CQE_SQID..CQE_SQID + 2].copy_from_slice(&cqe.sqid.to_le_bytes());
-        entry[CQE_CID..CQE_CID + 2].copy_from_slice(&cqe.cid.to_le_bytes());
+        let mut body = [0u8; CQE_STATUS];
+        body[CQE_DW0..CQE_DW0 + 4].copy_from_slice(&cqe.cdw0.to_le_bytes());
+        body[CQE_SQHD..CQE_SQHD + 2].copy_from_slice(&sq_head.to_le_bytes());
+        body[CQE_SQID..CQE_SQID + 2].copy_from_slice(&cqe.sqid.to_le_bytes());
+        body[CQE_CID..CQE_CID + 2].copy_from_slice(&cqe.cid.to_le_bytes());
         // Status bits 15:1, phase tag bit 0.
         let status = (cqe.status << 1) | u16::from(self.phase);
-        entry[CQE_STATUS..CQE_STATUS + 2]
-            .copy_from_slice(&status.to_le_bytes());
-        mem.write(gpa, &entry)?;
+
+        let outside = || {
+            io::Error::new(io::ErrorKind::InvalidInput, "CQ entry is unmapped")
+        };
+        let slot = mem.lookup(gpa, CQE_SIZE).ok_or_else(outside)?;
+        slot.write_bytes(&body)?;
+        // A driver that sees the phase bit turn takes the whole entry
+        // as written, so the status word goes last and in one store.
+        fence(Ordering::Release);
+        slot.subregion(CQE_STATUS, 2)
+            .ok_or_else(outside)?
+            .write(&status.to_le())?;
 
         self.tail += 1;
         if self.tail >= self.size {
