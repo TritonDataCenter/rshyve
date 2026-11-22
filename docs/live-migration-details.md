@@ -506,6 +506,13 @@ would share the disk. Resume opens admission and runs the submit path
 once for every SQ whose head is not its tail: the guest rang those
 doorbells on the source.
 
+A driver that gave the controller shadow doorbell pages (Doorbell
+Buffer Config) keeps its queue pointers there and rings few doorbells.
+The payload carries the two page addresses, and the pointers arrive
+with the guest's memory. Resume then runs the submit path for every SQ
+and reads each tail from the shadow page, so a command the guest queued
+without a doorbell write before the pause is taken.
+
 ### State Serialized
 
 ```rust

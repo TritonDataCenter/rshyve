@@ -12,12 +12,17 @@ One driver serves both transports: a Unix socket inside a bhyve zone,
 where `/dev/poll` is unavailable and the GZ agent bridges to the peer,
 and a TCP socket elsewhere.
 
-The protocol identifier is `vmm-migrate-ron/14`. v14 adds what an
+The protocol identifier is `vmm-migrate-ron/15`. v15 adds the two
+pages a driver gives an NVMe controller with Doorbell Buffer Config,
+its shadow doorbells. A driver that has named them stops writing most
+doorbell registers, and a build before v15 takes no such command and
+would wait for the writes, so a VM with an NVMe disk needs v15 at both
+ends. v14 adds what an
 NVMe controller reported in Identify and a virtio-blk disk's ID, which
 the destination then reports in place of its own (see "Device identity"
 below). Builds before v14 reported NVMe 1.0 with no namespace IDs and
 a constant virtio-blk ID, and a guest names its disks after these, so a VM
-with an NVMe or virtio-blk disk needs v14 at both ends. A VM with viona
+with a virtio-blk disk needs v14 at both ends. A VM with viona
 needs v14 too: builds between PR #85 and v14 sent a multiqueue device's
 queue pairs in use under v13, which an earlier v13 build cannot decode,
 and v14 is the first version whose every build reads them. v13 adds the
@@ -31,8 +36,8 @@ zstd or as LZ4, and v10 with or without the wall clock, under one
 version string. So to a v8 to v10 peer the source sends the VRAM in
 both forms, and from one the destination takes either form and no wall
 clock. v11 was never released: the virtio-gpu work (PR #15) held it
-before v12, and moved to v13. A source offers v14, v13, v12, v10, v9,
-v8, v7 and v6, and a destination takes the newest it reads. Each end then
+before v12, and moved to v13. A source offers v15, v14, v13, v12, v10,
+v9, v8, v7 and v6, and a destination takes the newest it reads. Each end then
 checks that the chosen version carries everything this VM has, and
 refuses an older peer at the protocol choice, before the pause. v10
 added the source host's wall clock to the preamble, the interrupt

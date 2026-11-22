@@ -236,8 +236,10 @@ write as a duplicate.
 
 ## Stream version
 
-The migration stream is `vmm-migrate-ron/14`, which adds the NVMe
-controller's identity and the virtio-blk disk ID to v13; a VM with an NVMe or virtio-blk disk
+The migration stream is `vmm-migrate-ron/15`, which adds an NVMe
+controller's shadow doorbell pages to v14; a VM with an NVMe disk needs
+v15 at both ends. v14 adds the NVMe
+controller's identity and the virtio-blk disk ID to v13; a VM with a virtio-blk disk
 needs v14 at both ends. So does a VM with viona: builds between PR #85
 and v14 sent its queue pairs in use under v13, which an earlier v13
 build cannot decode. v13 adds virtio-gpu and virtio-snd state, and
