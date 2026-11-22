@@ -18,7 +18,7 @@ use super::backend::{
 };
 use super::bits::MAX_QUEUE_SIZE;
 use super::io::IoBackend;
-use super::pool::WorkerPool;
+use super::pool::{WorkerPool, NUM_WORKERS};
 
 pub(super) struct LateFile {
     disk: BackingDisk,
@@ -104,6 +104,10 @@ impl AsyncBackend for LateFile {
                 self.sink.complete(&[(req.id(), BlockStatus::Internal)]);
             }
         }
+    }
+
+    fn parallelism(&self) -> u32 {
+        NUM_WORKERS as u32
     }
 
     fn kick(&self) {

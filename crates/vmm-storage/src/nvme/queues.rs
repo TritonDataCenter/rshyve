@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::bits::*;
 use super::cq::{Held, Irqs};
+use super::dbbuf::{ahead, DoorbellBuffers};
 use super::inflight::SqSlots;
 
 /// One queue as the driver created it.
@@ -33,6 +34,29 @@ pub(super) struct SubQueue {
     pub(super) instance: QueueInstance,
 }
 
+impl SubQueue {
+    /// Take `tail` from a driver with shadow doorbells, if it is where
+    /// the driver could have put it: no further than a full ring.
+    /// Returns whether the tail moved.
+    pub(super) fn advance_tail(&mut self, tail: u16) -> bool {
+        if tail >= self.size || tail == self.tail {
+            return false;
+        }
+        let last = if self.head == 0 {
+            self.size - 1
+        } else {
+            self.head - 1
+        };
+        if ahead(self.tail, tail, self.size)
+            > ahead(self.tail, last, self.size)
+        {
+            return false;
+        }
+        self.tail = tail;
+        true
+    }
+}
+
 pub(super) struct CompQueue {
     /// Guest physical address of the queue base.
     pub(super) base: u64,
@@ -51,6 +75,24 @@ pub(super) struct CompQueue {
     pub(super) instance: QueueInstance,
     /// Completions waiting for the guest to free a slot, oldest first.
     pub(super) held: VecDeque<Held>,
+}
+
+impl CompQueue {
+    /// Take `head` from a driver with shadow doorbells, if the driver
+    /// could have consumed that far: no further than the tail. Returns
+    /// whether the head moved.
+    pub(super) fn advance_head(&mut self, head: u16) -> bool {
+        if head >= self.size || head == self.head {
+            return false;
+        }
+        if ahead(self.head, head, self.size)
+            > ahead(self.head, self.tail, self.size)
+        {
+            return false;
+        }
+        self.head = head;
+        true
+    }
 }
 
 /// The instance each I/O queue slot holds now, readable without the
@@ -156,6 +198,12 @@ pub(super) struct NvmeState {
     /// Whether the backend was given a request since the lock was
     /// taken.
     pub(super) kick: bool,
+    /// The driver's shadow doorbells, once it has configured them.
+    pub(super) dbbuf: Option<DoorbellBuffers>,
+    /// A pass over the I/O SQs is running, and whether something
+    /// finished during it that calls for another.
+    pub(super) polling: bool,
+    pub(super) repoll: bool,
 }
 
 impl NvmeState {
@@ -170,6 +218,8 @@ impl NvmeState {
         }
         self.throttled = 0;
         self.aers_held = 0;
+        // 5.7: not kept across a controller reset.
+        self.dbbuf = None;
     }
 
     /// Hold an Asynchronous Event Request, if the limit allows.
@@ -316,6 +366,9 @@ impl Default for NvmeState {
             irqs: Irqs::default(),
             retiring: 0,
             kick: false,
+            dbbuf: None,
+            polling: false,
+            repoll: false,
         }
     }
 }

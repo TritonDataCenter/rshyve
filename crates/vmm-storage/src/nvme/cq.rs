@@ -18,6 +18,7 @@ use vmm_core::mem::MemCtx;
 use vmm_devices::pci::msix::MsixTable;
 
 use super::bits::*;
+use super::dbbuf::Pointer;
 use super::queues::{CompQueue, NvmeState};
 use super::MsiPolicy;
 
@@ -164,6 +165,93 @@ pub(super) fn post_or_hold(
 }
 
 impl NvmeState {
+    /// [`post_or_hold`] for I/O CQ `idx`. `None` when the queue is
+    /// gone.
+    ///
+    /// A driver with shadow doorbells reports its head without a
+    /// doorbell write, so a queue that looks full is looked at again
+    /// first, and a completion that has to wait asks for the write.
+    pub(super) fn post_io(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+        cqe: Cqe,
+        sq_head: u16,
+        tag: Option<u16>,
+    ) -> Option<io::Result<Posted>> {
+        let qid = idx as u16 + 1;
+        let shadowed = self.dbbuf.is_some();
+        if shadowed && !self.io_cqs.get(idx)?.as_ref()?.has_room() {
+            if let Err(error) = self.io_cq_head(mem, idx) {
+                return Some(Err(error));
+            }
+        }
+        let cq = self.io_cqs.get_mut(idx)?.as_mut()?;
+        let posted =
+            post_or_hold(mem, &mut self.irqs, qid, cq, cqe, sq_head, tag);
+        if shadowed && matches!(posted, Ok(Posted::Held)) {
+            if let Err(error) = self.drain_held(mem, idx) {
+                return Some(Err(error));
+            }
+        }
+        Some(posted)
+    }
+
+    /// Take the head of I/O CQ `idx` from the driver's shadow copy.
+    /// A doorbell write only says to look: its value may be older than
+    /// what was already read there.
+    pub(super) fn io_cq_head(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+    ) -> io::Result<()> {
+        let qid = idx as u16 + 1;
+        let Self { io_cqs, dbbuf, .. } = self;
+        let (Some(bufs), Some(cq)) = (
+            dbbuf.as_mut(),
+            io_cqs.get_mut(idx).and_then(Option::as_mut),
+        ) else {
+            return Ok(());
+        };
+        let moved = bufs
+            .driver(Pointer::CqHead(qid))
+            .is_some_and(|head| cq.advance_head(head));
+        if !moved {
+            return Ok(());
+        }
+        self.drain_held(mem, idx)
+    }
+
+    /// Write what I/O CQ `idx` holds into the space it has. While
+    /// anything is still held, the driver is asked to write the
+    /// doorbell when it next moves the head: it sends none otherwise,
+    /// and nothing else would find the space.
+    pub(super) fn drain_held(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+    ) -> io::Result<()> {
+        loop {
+            self.flush_held(mem, Some(idx))?;
+            let Self { io_cqs, dbbuf, .. } = self;
+            let (Some(bufs), Some(cq)) = (
+                dbbuf.as_mut(),
+                io_cqs.get_mut(idx).and_then(Option::as_mut),
+            ) else {
+                return Ok(());
+            };
+            if cq.held.is_empty() {
+                return Ok(());
+            }
+            let moved = bufs
+                .arm(Pointer::CqHead(idx as u16 + 1), cq.head)
+                .is_some_and(|head| cq.advance_head(head));
+            if !moved {
+                return Ok(());
+            }
+        }
+    }
+
     /// Write what CQ `idx` holds while it has space, `None` being the
     /// admin CQ, and give back the tags of what was written.
     pub(super) fn flush_held(

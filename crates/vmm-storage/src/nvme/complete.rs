@@ -13,7 +13,8 @@ use vmm_core::mem::MemCtx;
 
 use super::backend::{BlockRequest, BlockStatus, CompletionSink, RequestId};
 use super::bits::*;
-use super::cq::{post_or_hold, Cqe, Posted};
+use super::cq::{Cqe, Posted};
+use super::dbbuf::Pointer;
 use super::inflight::Admitted;
 use super::locked::Locked;
 use super::queues::{io_queue_index, NvmeState};
@@ -22,6 +23,10 @@ use super::NvmeController;
 /// Weak, so a backend's threads never keep the controller, and with it
 /// the backend, alive.
 pub(super) struct Completions(pub(super) Weak<NvmeController>);
+
+/// Commands taken from one I/O SQ before the next is looked at, so a
+/// queue with a backlog does not keep the others waiting.
+const ARBITRATION_BURST: usize = 8;
 
 thread_local! {
     /// The controller this thread is submitting to, with its state lock
@@ -159,17 +164,7 @@ impl NvmeController {
                     cid: cmd.cid,
                     status,
                 };
-                st.io_cqs[cq_idx].as_mut().map(|cq| {
-                    post_or_hold(
-                        mem,
-                        &mut st.irqs,
-                        cmd.cq_id,
-                        cq,
-                        cqe,
-                        sq_head,
-                        Some(id.tag),
-                    )
-                })
+                st.post_io(mem, cq_idx, cqe, sq_head, Some(id.tag))
             }
             _ => None,
         };
@@ -195,20 +190,35 @@ impl NvmeController {
         let mem = MemCtx::new(Arc::clone(&self.physmap));
         let mut st = self.lock();
         let idx = io_queue_index(qid);
-        let cq = match idx {
-            None if qid == ADMIN_QUEUE_ID => st.admin_cq.as_mut(),
-            None => None,
-            Some(idx) => st.io_cqs[idx].as_mut(),
+        let moved = match idx {
+            Some(idx) if st.dbbuf.is_some() => st.io_cq_head(&mem, idx),
+            _ => {
+                let cq = match idx {
+                    None if qid == ADMIN_QUEUE_ID => st.admin_cq.as_mut(),
+                    None => None,
+                    Some(idx) => st.io_cqs[idx].as_mut(),
+                };
+                let Some(cq) = cq else {
+                    return;
+                };
+                if new_head >= cq.size {
+                    return;
+                }
+                cq.head = new_head;
+                // A driver that keeps a shadow copy of the admin head
+                // writes this register for every move.
+                if let Some(bufs) = st.dbbuf.as_mut() {
+                    if bufs
+                        .set_eventidx(Pointer::CqHead(ADMIN_QUEUE_ID), new_head)
+                        .is_err()
+                    {
+                        st.csts |= CSTS_CFS;
+                    }
+                }
+                st.flush_held(&mem, idx)
+            }
         };
-        let Some(cq) = cq else {
-            return;
-        };
-        if new_head >= cq.size {
-            return;
-        }
-        cq.head = new_head;
-
-        if let Err(error) = st.flush_held(&mem, idx) {
+        if let Err(error) = moved {
             slog::error!(self.log, "nvme: held CQE write failed";
                 "error" => %error);
             st.csts |= CSTS_CFS;
@@ -224,7 +234,15 @@ impl NvmeController {
         let mem = MemCtx::new(Arc::clone(&self.physmap));
         let cqs = std::iter::once(None).chain((0..MAX_IO_QUEUES).map(Some));
         for idx in cqs {
-            if let Err(error) = st.flush_held(&mem, idx) {
+            // An I/O CQ of a driver with shadow doorbells is read from
+            // the driver's own head, which a pause may have left ahead.
+            let flushed = match idx {
+                Some(io) if st.dbbuf.is_some() => {
+                    st.io_cq_head(&mem, io).and_then(|()| st.drain_held(&mem, io))
+                }
+                _ => st.flush_held(&mem, idx),
+            };
+            if let Err(error) = flushed {
                 slog::error!(self.log, "nvme: held CQE write failed";
                     "error" => %error);
                 st.csts |= CSTS_CFS;
@@ -234,15 +252,44 @@ impl NvmeController {
 
     /// Admit again on queues that stopped at their depth and now have
     /// room.
+    ///
+    /// A driver with shadow doorbells queues commands without a
+    /// doorbell write while the backend is busy, so then every queue
+    /// is looked at.
     fn after_finish(&self, st: &mut NvmeState) {
-        let throttled = st.throttled;
-        for idx in 0..MAX_IO_QUEUES {
-            if throttled & (1u16 << idx) != 0
-                && st.inflight[idx].has_room(self.depth)
-            {
-                self.admit(st, idx);
+        // A backend that completes inside `submit` comes back here
+        // from inside the pass, which then runs once more instead of
+        // nesting for every command.
+        if st.polling {
+            st.repoll = true;
+            return;
+        }
+        st.polling = true;
+        loop {
+            st.repoll = false;
+            let shadowed = st.dbbuf.is_some();
+            // Only a pass over every queue comes back to one it left
+            // with commands waiting.
+            let burst = if shadowed {
+                ARBITRATION_BURST
+            } else {
+                usize::MAX
+            };
+            let throttled = st.throttled;
+            for idx in 0..MAX_IO_QUEUES {
+                let waited = throttled & (1u16 << idx) != 0
+                    && st.inflight[idx].has_room(self.depth);
+                if (waited || (shadowed && st.io_sqs[idx].is_some()))
+                    && self.admit_burst(st, idx, burst)
+                {
+                    st.repoll = true;
+                }
+            }
+            if !st.repoll {
+                break;
             }
         }
+        st.polling = false;
     }
 
     /// Wait, with the state lock released, until `busy` turns false or

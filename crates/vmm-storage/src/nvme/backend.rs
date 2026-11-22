@@ -277,6 +277,14 @@ pub trait AsyncBackend: Send + Sync + 'static {
         MAX_IO_QUEUES as u16
     }
 
+    /// Requests the backend works on at once. With that many in flight
+    /// a new one waits for one of them, and is taken when that one
+    /// completes, so the controller stops asking a driver with shadow
+    /// doorbells to write the register. The default always asks.
+    fn parallelism(&self) -> u32 {
+        u32::MAX
+    }
+
     /// A namespace that reports no volatile write cache needs this.
     fn durable_writes(&self) -> bool {
         false

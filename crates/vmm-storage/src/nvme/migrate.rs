@@ -6,11 +6,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use vmm_devices::lifecycle::{
     DeviceMigrateState, DeviceStateError, NvmeMigrateBackend, NvmeMigrateCq,
-    NvmeMigrateCqe, NvmeMigrateIdentity, NvmeMigrateNamespace,
-    NvmeMigrateQueueCounts, NvmeMigrateSq, NvmeMigrateState,
+    NvmeMigrateCqe, NvmeMigrateDoorbellBuffers, NvmeMigrateIdentity,
+    NvmeMigrateNamespace, NvmeMigrateQueueCounts, NvmeMigrateSq,
+    NvmeMigrateState,
 };
 use vmm_devices::pci::device::replay_migrate_pci_state;
 use vmm_devices::pci::msix::MsixImportError;
@@ -18,6 +20,7 @@ use vmm_devices::Lifecycle;
 
 use super::bits::*;
 use super::cq::{Cqe, Held};
+use super::dbbuf::DoorbellBuffers;
 use super::queues::{io_queue_index, CompQueue, NvmeState, SubQueue};
 use super::NvmeController;
 
@@ -113,6 +116,10 @@ impl NvmeController {
             backend: Some(self.backend.identity()),
             identity: Some(identity_reported(st)),
             aers_held: st.aers_held,
+            doorbell_buffers: st.dbbuf.as_ref().map(|bufs| {
+                let (shadow, eventidx) = bufs.pages();
+                NvmeMigrateDoorbellBuffers { shadow, eventidx }
+            }),
         }))
     }
 
@@ -165,6 +172,16 @@ impl NvmeController {
             ));
         };
         check_identity(identity)?;
+        if let Some(bufs) = &mig.doorbell_buffers {
+            for gpa in [bufs.shadow, bufs.eventidx] {
+                if self.physmap.lookup(gpa, super::dbbuf::PAGE).is_none() {
+                    return Err(DeviceStateError::invalid(format!(
+                        "the doorbell buffer page {gpa:#x} is not guest \
+                         memory",
+                    )));
+                }
+            }
+        }
         // A held completion keeps its command's tag, and this backend
         // has only so many per queue.
         let held = held_per_sq(mig);
@@ -251,6 +268,13 @@ impl NvmeController {
         }
         self.restore_held(&mut st, mig);
         st.aers_held = mig.aers_held;
+        st.dbbuf = mig.doorbell_buffers.map(|bufs| {
+            DoorbellBuffers::new(
+                Arc::clone(&self.physmap),
+                bufs.shadow,
+                bufs.eventidx,
+            )
+        });
         // Nothing runs before the source has committed to never running
         // the guest again: the two would share the disk. Resume opens
         // admission and takes the commands the guest left queued.
@@ -514,6 +538,16 @@ pub(super) fn check_nvme_state(
             check_vector(what, cq.iv)?;
             check_base(what, cq.base)
         };
+
+    if let Some(bufs) = &mig.doorbell_buffers {
+        check_base("the shadow doorbell page", bufs.shadow)?;
+        check_base("the EventIdx page", bufs.eventidx)?;
+        if bufs.shadow == bufs.eventidx {
+            return Err(DeviceStateError::invalid(
+                "the shadow doorbell page is also the EventIdx page",
+            ));
+        }
+    }
 
     if !(1..=MAX_IO_QUEUES as u16).contains(&mig.num_io_queues) {
         return Err(DeviceStateError::invalid(format!(

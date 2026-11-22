@@ -11,10 +11,12 @@ use vmm_core::mem::MemCtx;
 
 use super::bits::*;
 use super::cq::{post_or_hold, Cqe};
+use super::dbbuf::{DoorbellBuffers, Pointer, PAGE};
 use super::locked::Locked;
 use super::prp::write_to_prp;
 use super::queues::{
-    io_queue_index, CompQueue, NvmeState, QueueInstance, SubQueue,
+    io_queue_index, valid_queue_base, CompQueue, NvmeState, QueueInstance,
+    SubQueue,
 };
 use super::NvmeController;
 
@@ -50,6 +52,16 @@ impl NvmeController {
         match &mut st.admin_sq {
             Some(sq) if new_tail < sq.size => sq.tail = new_tail,
             _ => return,
+        }
+        // A driver that keeps a shadow copy of the admin tail writes
+        // this register for every move.
+        if let Some(bufs) = st.dbbuf.as_mut() {
+            if bufs
+                .set_eventidx(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail)
+                .is_err()
+            {
+                st.csts |= CSTS_CFS;
+            }
         }
         drop(self.run_admin(st));
     }
@@ -235,6 +247,7 @@ impl NvmeController {
             ADMIN_OPC_GET_LOG_PAGE => {
                 Self::admin_get_log_page(mem, prp1, prp2, cdw10)
             }
+            ADMIN_OPC_DBBUF_CONFIG => self.admin_dbbuf_config(st, prp1, prp2),
             // Only reached past the limit: run_admin holds the rest.
             ADMIN_OPC_ASYNC_EVENT_REQUEST => (SC_AER_LIMIT_EXCEEDED, 0),
             _ => (SC_INVALID_OPCODE | (SC_DNR), 0),
@@ -316,6 +329,80 @@ impl NvmeController {
         (SC_SUCCESS, 0)
     }
 
+    /// Doorbell Buffer Config: the driver's shadow doorbell page and
+    /// the EventIdx page.
+    ///
+    /// The driver has rung every queue by register until now, so its
+    /// copy of each pointer starts from the one held here, and the
+    /// EventIdx with it.
+    fn admin_dbbuf_config(
+        &self,
+        st: &mut NvmeState,
+        shadow: u64,
+        eventidx: u64,
+    ) -> (u16, u32) {
+        let page_ok = |gpa: u64| {
+            valid_queue_base(gpa) && self.physmap.lookup(gpa, PAGE).is_some()
+        };
+        if shadow == eventidx || !page_ok(shadow) || !page_ok(eventidx) {
+            return (SC_INVALID_FIELD | SC_DNR, 0);
+        }
+        // A driver that names pages a second time has its pointers in
+        // the first ones, ahead of what was last read there.
+        if let Some(old) = st.dbbuf.as_mut() {
+            for (idx, sq) in st.io_sqs.iter_mut().enumerate() {
+                let which = Pointer::SqTail(idx as u16 + 1);
+                if let (Some(sq), Some(tail)) = (sq, old.driver(which)) {
+                    sq.advance_tail(tail);
+                }
+            }
+            for (idx, cq) in st.io_cqs.iter_mut().enumerate() {
+                let which = Pointer::CqHead(idx as u16 + 1);
+                if let (Some(cq), Some(head)) = (cq, old.driver(which)) {
+                    cq.advance_head(head);
+                }
+            }
+        }
+        let mut bufs =
+            DoorbellBuffers::new(Arc::clone(&self.physmap), shadow, eventidx);
+        let admin = [
+            st.admin_sq
+                .as_ref()
+                .map(|sq| (Pointer::SqTail(ADMIN_QUEUE_ID), sq.tail)),
+            st.admin_cq
+                .as_ref()
+                .map(|cq| (Pointer::CqHead(ADMIN_QUEUE_ID), cq.head)),
+        ];
+        let sqs = st.io_sqs.iter().enumerate().map(|(idx, sq)| {
+            sq.as_ref().map(|sq| (Pointer::SqTail(idx as u16 + 1), sq.tail))
+        });
+        let cqs = st.io_cqs.iter().enumerate().map(|(idx, cq)| {
+            cq.as_ref().map(|cq| (Pointer::CqHead(idx as u16 + 1), cq.head))
+        });
+        for (which, at) in admin.into_iter().chain(sqs).chain(cqs).flatten() {
+            let written = bufs
+                .set_driver(which, at)
+                .and_then(|()| bufs.set_eventidx(which, at));
+            // A page the controller cannot write is no doorbell buffer.
+            if written.is_err() {
+                return (SC_INVALID_FIELD | SC_DNR, 0);
+            }
+        }
+        st.dbbuf = Some(bufs);
+        (SC_SUCCESS, 0)
+    }
+
+    /// Start a new queue's shadow pointer and EventIdx from zero. The
+    /// slot may hold what a deleted queue left there.
+    fn start_shadow(st: &mut NvmeState, which: Pointer) -> bool {
+        let Some(bufs) = st.dbbuf.as_mut() else {
+            return true;
+        };
+        bufs.set_driver(which, 0)
+            .and_then(|()| bufs.set_eventidx(which, 0))
+            .is_ok()
+    }
+
     /// Create I/O Completion Queue.
     pub(super) fn admin_create_io_cq(
         &self,
@@ -351,7 +438,9 @@ impl NvmeController {
         if !self.queue_base_ok(prp1, qsize.into(), CQE_SIZE) {
             return (SC_INVALID_FIELD | SC_DNR, 0);
         }
-
+        if !Self::start_shadow(st, Pointer::CqHead(qid)) {
+            return (SC_INTERNAL_ERROR, 0);
+        }
         let instance = st.next_instance();
         st.set_cq(
             idx,
@@ -408,7 +497,9 @@ impl NvmeController {
         if !self.queue_base_ok(prp1, qsize.into(), SQE_SIZE) {
             return (SC_INVALID_FIELD | SC_DNR, 0);
         }
-
+        if !Self::start_shadow(st, Pointer::SqTail(qid)) {
+            return (SC_INTERNAL_ERROR, 0);
+        }
         let instance = st.next_instance();
         st.set_sq(
             idx,

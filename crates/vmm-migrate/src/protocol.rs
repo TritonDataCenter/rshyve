@@ -10,6 +10,11 @@
 
 /// Protocol identifier for the RON migration format.
 ///
+/// v15 carries the shadow doorbell pages a driver gave an NVMe
+/// controller. A build before it takes no Doorbell Buffer Config, and
+/// would resume the guest waiting for doorbell writes its driver no
+/// longer makes, so a VM with an NVMe disk moves only on v15.
+///
 /// v14 carries what an NVMe controller reported in Identify and what a
 /// virtio-blk disk answers GET_ID with, which a destination must report
 /// too. Builds before it reported NVMe 1.0 with no namespace IDs and a
@@ -67,7 +72,11 @@
 /// v4 named the store under each NVMe namespace. v3 carried held NVMe
 /// completions and the namespace shape. v2 carried the CQ
 /// interrupt-enable bit. v1 put device identity on the wire.
-pub const PROTOCOL_RON: &str = "vmm-migrate-ron/14";
+pub const PROTOCOL_RON: &str = "vmm-migrate-ron/15";
+
+/// The version that added an NVMe controller's shadow doorbells. A
+/// literal, so a later bump of [`PROTOCOL_RON`] does not move it.
+pub const PROTOCOL_RON_V15: &str = "vmm-migrate-ron/15";
 
 /// The version that added the NVMe identity, and the first whose disks
 /// report the identity they do now. A literal, so a later bump of
@@ -102,8 +111,9 @@ pub const PROTOCOL_RON_V7: &str = "vmm-migrate-ron/7";
 pub const PROTOCOL_RON_V6: &str = "vmm-migrate-ron/6";
 
 /// What a source offers, newest first.
-pub const SOURCE_OFFER: [&str; 8] = [
+pub const SOURCE_OFFER: [&str; 9] = [
     PROTOCOL_RON,
+    PROTOCOL_RON_V14,
     PROTOCOL_RON_V13,
     PROTOCOL_RON_V12,
     PROTOCOL_RON_V10,
@@ -189,8 +199,8 @@ pub fn protocol_blocker(
         ),
         (
             has(NVME_KIND),
-            PROTOCOL_RON_V14,
-            format!("{NVME_KIND}'s identity"),
+            PROTOCOL_RON_V15,
+            format!("{NVME_KIND}'s shadow doorbells"),
         ),
         (
             has(BLOCK_KIND),
@@ -448,24 +458,41 @@ mod tests {
     /// of the disk's own. A guest moved across that change would see its
     /// disks change under it.
     #[test]
-    fn disks_move_only_on_v14() {
+    fn a_virtio_blk_disk_moves_only_on_v14() {
         let without = devices(&["virtio-net"]);
-        for kind in [NVME_KIND, BLOCK_KIND] {
-            let with = devices(&["virtio-net", kind]);
-            assert_eq!(protocol_blocker(PROTOCOL_RON, &with, &[]), None);
-            assert_eq!(protocol_blocker(PROTOCOL_RON_V14, &with, &[]), None);
-            for old in [PROTOCOL_RON_V13, PROTOCOL_RON_V12, PROTOCOL_RON_V6] {
-                let why = protocol_blocker(old, &with, &[]).expect(old);
-                assert!(why.contains(kind), "{why}");
-                assert!(why.contains(PROTOCOL_RON_V14), "{why}");
-                assert_eq!(protocol_blocker(old, &without, &[]), None);
-            }
+        let with = devices(&["virtio-net", BLOCK_KIND]);
+        assert_eq!(protocol_blocker(PROTOCOL_RON, &with, &[]), None);
+        assert_eq!(protocol_blocker(PROTOCOL_RON_V14, &with, &[]), None);
+        for old in [PROTOCOL_RON_V13, PROTOCOL_RON_V12, PROTOCOL_RON_V6] {
+            let why = protocol_blocker(old, &with, &[]).expect(old);
+            assert!(why.contains(BLOCK_KIND), "{why}");
+            assert!(why.contains(PROTOCOL_RON_V14), "{why}");
+            assert_eq!(protocol_blocker(old, &without, &[]), None);
         }
-        assert_eq!(PROTOCOL_RON, PROTOCOL_RON_V14);
         assert_eq!(
             select_protocol(&offer(&[PROTOCOL_RON_V13])),
             Some(PROTOCOL_RON_V13),
             "a v13 peer still moves a VM without disks",
+        );
+    }
+
+    /// A driver that named shadow doorbell pages stops writing most
+    /// doorbell registers. A build before v15 knows nothing of the
+    /// pages and would wait for the writes.
+    #[test]
+    fn an_nvme_disk_moves_only_on_v15() {
+        let with = devices(&["virtio-net", NVME_KIND]);
+        assert_eq!(protocol_blocker(PROTOCOL_RON, &with, &[]), None);
+        assert_eq!(PROTOCOL_RON, PROTOCOL_RON_V15);
+        for old in [PROTOCOL_RON_V14, PROTOCOL_RON_V13, PROTOCOL_RON_V6] {
+            let why = protocol_blocker(old, &with, &[]).expect(old);
+            assert!(why.contains(NVME_KIND), "{why}");
+            assert!(why.contains(PROTOCOL_RON_V15), "{why}");
+        }
+        assert_eq!(
+            select_protocol(&offer(&[PROTOCOL_RON_V14])),
+            Some(PROTOCOL_RON_V14),
+            "a v14 peer still moves a VM without an NVMe disk",
         );
     }
 
@@ -515,7 +542,7 @@ mod tests {
     fn the_offer_is_newest_first() {
         let versions: Vec<u32> =
             SOURCE_OFFER.iter().map(|p| version(p)).collect();
-        assert_eq!(versions, [14, 13, 12, 10, 9, 8, 7, 6]);
+        assert_eq!(versions, [15, 14, 13, 12, 10, 9, 8, 7, 6]);
         assert_eq!(version("garbage"), 0);
     }
 

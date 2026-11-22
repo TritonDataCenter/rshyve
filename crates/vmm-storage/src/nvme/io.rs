@@ -13,6 +13,7 @@ use vmm_devices::blkdev::DiskSync;
 
 use super::backend::{BlockOp, BlockRequest, GuestData, Liveness, RequestId};
 use super::bits::*;
+use super::dbbuf::Pointer;
 use super::inflight::Admitted;
 use super::prp;
 use super::queues::{io_queue_index, NvmeState};
@@ -104,14 +105,44 @@ impl NvmeController {
             return;
         };
         let mut st = self.lock();
+        let shadowed = st.dbbuf.is_some();
         let Some(sq) = st.io_sqs[idx].as_mut() else {
             return;
         };
-        if new_tail >= sq.size {
-            return;
+        // With shadow doorbells the write only says to look. The tail
+        // is the driver's own copy, which may already be past a value
+        // written here, and an empty queue cannot tell an old value
+        // from a full lap of new commands.
+        if !shadowed {
+            if new_tail >= sq.size {
+                return;
+            }
+            sq.tail = new_tail;
         }
-        sq.tail = new_tail;
         self.admit(&mut st, idx);
+    }
+
+    /// With shadow doorbells, look for commands the driver queued
+    /// without a doorbell write. When there are none and the backend
+    /// could start another command at once, the driver is asked to
+    /// write the doorbell for its next. Returns whether the tail moved.
+    fn refill(&self, st: &mut NvmeState, idx: usize) -> bool {
+        let busy = st.in_flight() >= self.parallelism;
+        let NvmeState { dbbuf, io_sqs, .. } = st;
+        let (Some(bufs), Some(sq)) = (dbbuf.as_mut(), io_sqs[idx].as_mut())
+        else {
+            return false;
+        };
+        let which = Pointer::SqTail(idx as u16 + 1);
+        if bufs.driver(which).is_some_and(|tail| sq.advance_tail(tail)) {
+            return true;
+        }
+        // A command in flight looks at every queue when it completes.
+        if busy {
+            return false;
+        }
+        bufs.arm(which, sq.tail)
+            .is_some_and(|tail| sq.advance_tail(tail))
     }
 
     /// The checks and the submit run under the state lock, which closing
@@ -119,38 +150,57 @@ impl NvmeController {
     /// is never overtaken. A command not admitted stays in the guest's
     /// queue with the head on it.
     pub(super) fn admit(&self, st: &mut NvmeState, idx: usize) {
+        self.admit_burst(st, idx, usize::MAX);
+    }
+
+    /// [`Self::admit`] for at most `burst` commands. Returns whether it
+    /// stopped there, with the queue not known to be empty.
+    pub(super) fn admit_burst(
+        &self,
+        st: &mut NvmeState,
+        idx: usize,
+        burst: usize,
+    ) -> bool {
         if !st.admission.is_open() || st.fence_failed {
-            return;
+            return false;
         }
         st.throttled &= !(1u16 << idx);
         let mem = MemCtx::new(Arc::clone(&self.physmap));
+        let mut taken = 0;
         loop {
-            let Some(sq) = st.io_sqs[idx].as_ref() else {
-                return;
-            };
-            if sq.head == sq.tail {
-                return;
+            if taken == burst {
+                return true;
             }
+            let Some(sq) = st.io_sqs[idx].as_ref() else {
+                return false;
+            };
             let (cq_id, sq_instance) = (sq.cq_id, sq.instance);
+            if sq.head == sq.tail {
+                if self.refill(st, idx) {
+                    continue;
+                }
+                return false;
+            }
             // Nothing submitted here can complete without its CQ.
             let Some((cq_idx, cq_instance)) =
                 io_queue_index(cq_id).and_then(|cq_idx| {
                     st.io_cqs[cq_idx].as_ref().map(|cq| (cq_idx, cq.instance))
                 })
             else {
-                return;
+                return false;
             };
             if !st.inflight[idx].has_room(self.depth) {
                 st.throttled |= 1u16 << idx;
-                return;
+                return false;
             }
 
             let Some(sq) = st.io_sqs[idx].as_mut() else {
-                return;
+                return false;
             };
             let entry =
                 sq.base.checked_add(u64::from(sq.head) * SQE_SIZE as u64);
             sq.head = (sq.head + 1) % sq.size;
+            taken += 1;
             let mut sqe = [0u8; SQE_SIZE];
             if entry.is_none_or(|gpa| mem.read(gpa, &mut sqe).is_err()) {
                 continue;
@@ -168,7 +218,7 @@ impl NvmeController {
                 cq_instance,
             };
             let Some(tag) = st.inflight[idx].admit(self.depth, admitted) else {
-                return;
+                return false;
             };
             self.counts.admitted();
             let id = RequestId {
@@ -241,9 +291,11 @@ impl NvmeController {
     }
 
     pub(super) fn admit_all(&self, st: &mut NvmeState) {
+        let shadowed = st.dbbuf.is_some();
         for idx in 0..MAX_IO_QUEUES {
-            let pending =
-                st.io_sqs[idx].as_ref().is_some_and(|sq| sq.head != sq.tail);
+            let pending = st.io_sqs[idx]
+                .as_ref()
+                .is_some_and(|sq| shadowed || sq.head != sq.tail);
             if pending {
                 self.admit(st, idx);
             }

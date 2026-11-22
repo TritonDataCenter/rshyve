@@ -18,6 +18,7 @@ mod admin;
 mod complete;
 mod config;
 mod cq;
+mod dbbuf;
 mod identity;
 mod inflight;
 mod io;
@@ -156,6 +157,8 @@ pub struct NvmeController {
     read_only: bool,
     /// The most commands one I/O SQ may have admitted at once.
     depth: u16,
+    /// [`AsyncBackend::parallelism`].
+    parallelism: u32,
     indicator: Indicator,
     counts: Counts,
     pub(super) fences: FenceBudgets,
@@ -310,6 +313,7 @@ impl NvmeController {
             // completions for, a state this controller made would not
             // restore.
             let depth = backend.queue_depth().clamp(1, MAX_QUEUE_SIZE);
+            let parallelism = backend.parallelism().max(1);
             let state = initial_state(
                 backend.as_ref(),
                 geometry,
@@ -334,6 +338,7 @@ impl NvmeController {
                 geometry,
                 read_only,
                 depth,
+                parallelism,
                 indicator: Indicator::new(),
                 counts: Counts::default(),
                 fences,

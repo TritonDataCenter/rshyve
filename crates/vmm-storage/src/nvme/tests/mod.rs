@@ -32,6 +32,7 @@ use super::{
 mod admin;
 mod backend;
 mod barrier;
+mod dbbuf;
 mod handover;
 mod held;
 mod identity;
@@ -321,6 +322,7 @@ struct Manual {
     migratable: bool,
     /// What `attached` reports; `attach` and `detach` set it.
     attached: AtomicBool,
+    parallelism: u32,
 }
 
 impl Manual {
@@ -360,6 +362,7 @@ impl Manual {
             store: NvmeMigrateBackend::File,
             migratable: true,
             attached: AtomicBool::new(true),
+            parallelism: u32::MAX,
         }
     }
 
@@ -439,6 +442,10 @@ impl AsyncBackend for ManualBackend {
 
     fn durable_writes(&self) -> bool {
         self.0.durable
+    }
+
+    fn parallelism(&self) -> u32 {
+        self.0.parallelism
     }
 
     fn identity(&self) -> NvmeMigrateBackend {
