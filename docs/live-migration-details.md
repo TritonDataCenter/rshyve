@@ -39,7 +39,7 @@ The VMM is a Rust userspace process that runs inside a bhyve zone on illumos.
 It emulates the following devices:
 
 - **NVMe disk controller** -- an async storage backend; by default 8 worker
-  threads performing `preadv`/`pwritev` against a ZFS zvol block device
+  threads, and up to 24 more while the store is slow, performing `preadv`/`pwritev` against a ZFS zvol block device
 - **Virtio-net via viona** -- kernel-accelerated networking where the illumos
   kernel owns the ring threads and processes packets directly
 - **Virtio-blk** -- userspace virtio block device using a hybrid sync/async

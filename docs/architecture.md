@@ -123,7 +123,7 @@ vm_run() -> VmExit -> dispatch:
 
 ```
 guest writes a doorbell -> MMIO exit -> NvmeController
-  -> one of eight worker threads
+  -> a worker thread (8, and up to 32 while requests wait on the store)
   -> preadv/pwritev straight into guest memory
   -> completion entry posted to the CQ
   -> MSI-X interrupt

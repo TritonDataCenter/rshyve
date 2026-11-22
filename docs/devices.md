@@ -98,7 +98,8 @@ their state for live migration.
 - I/O goes through an async storage backend. The controller admits a
   command to the backend, which completes it later from its own thread.
   The default backend is 8 worker threads that read and write guest
-  memory directly.
+  memory directly, and 24 more that run only while requests wait on
+  the store.
 - Pause, reset, flush and export wait for every command in flight.
   Commands that the guest queues in that time stay in the submission
   queue until resume.

@@ -298,8 +298,8 @@ For a file or a zvol, only `ro`, `ser=` and `eui64=` have an effect.
 namespace has 512-byte logical blocks and a volatile write cache.
 
 - Reports NVMe 1.4, as C bhyve does. One namespace (NSID 1). The default
-  backend is 8 worker threads that read and write guest memory directly
-  with `preadv`/`pwritev`.
+  backend is 8 worker threads and 24 standby ones that read and write
+  guest memory directly with `preadv`/`pwritev`.
 - MDTS 9 (2 MiB). Up to 15 I/O queue pairs of up to 4096 entries.
 - Admin commands: Identify (CNS 0 and 1, the active namespace list and
   the namespace descriptor list, CNS 2 and 3), Create and Delete I/O SQ
@@ -322,6 +322,8 @@ Identify reports C bhyve's forms except for the namespace IDs, the serial's padd
 The migration payload carries what Identify reported: the NVMe version, serial, model, firmware revision, CNTLID, NGUID, EUI-64 and SUBNQN. The destination reports them in place of what its own command line would give, until the guest's next cold boot, since a guest names its disks after them and Linux drops a namespace whose identifiers change across a reset. It refuses a version other than 1.4, which its VS register cannot report. A controller the guest has disabled carries them too, since a driver resetting it has already read them. A virtio-blk disk moves only on `vmm-migrate-ron/14` or newer: older builds reported NVMe 1.0 with no namespace IDs and a constant virtio-blk ID, and carried neither identity. An NVMe disk moves only on `vmm-migrate-ron/15`, which carries its shadow doorbell pages.
 
 The controller takes Doorbell Buffer Config (OACS bit 8). A driver that uses it, as Linux does, keeps its queue pointers in a page of its own and writes a doorbell register only when the controller asks through the EventIdx page. The controller asks for a submission doorbell only while a worker is free to start the command at once; under load the workers find new commands as they complete others, and the guest takes no exit for them. It asks for a completion doorbell only while a completion waits for space in a full queue. Interrupts are the same with and without the buffers: one for each completion queue that a report of finished commands wrote to. A worker with a backlog of more than sixteen requests behind it runs several before it reports, up to sixteen, so those cost one interrupt; a flush or a discard is always reported alone.
+
+Eight workers serve a store that answers from memory, where more threads only add wake-ups. A store that makes each request wait for a device goes as fast as the number of requests inside it, so a worker whose request took longer than 50 microseconds reports it at once and calls one of 24 standby workers for what is queued behind it. A standby worker parks again after a request that was quick, or after a millisecond with nothing to run.
 
 ### AHCI CD-ROM (rshyve)
 
@@ -856,7 +858,7 @@ manifest, the emitted command line and the exit codes.
 | Bootrom file | 4 KiB to 16 MiB, a multiple of 4096. ROM plus variable store at most 16 MiB |
 | Variable store file | 4 KiB to 16 MiB, page-aligned, a regular file, locked |
 | virtio-blk | 128-entry rings, 1 to 8 queues, 8 workers for one queue, 2 per queue for more |
-| NVMe | 1 namespace, 512-byte blocks (4 KiB on a MantaBlock volume), 15 I/O queue pairs of up to 4096, MDTS 2 MiB, 8 workers |
+| NVMe | 1 namespace, 512-byte blocks (4 KiB on a MantaBlock volume), 15 I/O queue pairs of up to 4096, MDTS 2 MiB, 8 workers and 24 standby |
 | ahci-cd | 1 port, 1 ISO, 512 PRD entries, 1 MiB per transfer |
 | viona | 1 to 8 queue pairs. 2 queues of 256 per pair, and a control queue with more than one pair. One MSI-X vector per queue and one for config |
 | virtio-console | 2 queues of 128, 64 KiB of host input, 250 ms client write, 1 client |
