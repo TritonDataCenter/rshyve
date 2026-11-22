@@ -145,14 +145,17 @@ fn a_worker_that_will_not_start_fails_the_attach_and_a_retry_takes_it() {
     h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
     h.ctrl.pause();
 
-    super::super::pool::FAIL_SPAWN.with(|f| f.set(Some(3)));
-    let error = h
-        .ctrl
-        .attach_backing(&attach_by(Instant::now()))
-        .expect_err("a worker did not start");
-    super::super::pool::FAIL_SPAWN.with(|f| f.set(None));
-    assert!(error.to_string().contains("did not start"), "{error}");
-    assert!(!h.ctrl.backing_attached());
+    // One of the first workers, then the last of the standby ones.
+    for worker in [3, crate::nvme::ALL_WORKERS - 1] {
+        super::super::pool::FAIL_SPAWN.with(|f| f.set(Some(worker)));
+        let error = h
+            .ctrl
+            .attach_backing(&attach_by(Instant::now()))
+            .expect_err("a worker did not start");
+        super::super::pool::FAIL_SPAWN.with(|f| f.set(None));
+        assert!(error.to_string().contains("did not start"), "{error}");
+        assert!(!h.ctrl.backing_attached());
+    }
 
     h.ctrl
         .attach_backing(&attach_by(Instant::now()))

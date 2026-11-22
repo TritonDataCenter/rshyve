@@ -65,7 +65,7 @@ use pool::WorkerPool;
 use queues::NvmeState;
 
 #[cfg(test)]
-use pool::NUM_WORKERS;
+use pool::{ALL_WORKERS, NUM_WORKERS};
 
 /// How long a controller transition waits for the commands in flight.
 #[derive(Clone, Copy)]
