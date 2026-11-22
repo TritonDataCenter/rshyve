@@ -80,15 +80,14 @@ pub use state::{
     GpuMigrateResource, GpuMigrateScanout, GpuMigrateState, HypervMigrateState,
     MemHotplugMigrateState, MigratePciState, NetMigrateState,
     NvmeMigrateBackend, NvmeMigrateCq, NvmeMigrateCqe,
-    NvmeMigrateDoorbellBuffers, NvmeMigrateIdentity,
-    NvmeMigrateNamespace, NvmeMigrateQueueCounts, NvmeMigrateSq,
-    NvmeMigrateState, PlatformIdentity, PlatformStatePayload,
-    Ps2KbdMigrateState, Ps2MigrateState, Ps2MouseMigrateState,
-    SoundMigrateState, TestFaultMigrateState, UartMigrateState,
-    VirtioDeviceMigrateState, VirtioMigrateQueue, VirtioMigrateState,
-    VsockMigrateState, WireBdf, XhciMigrateEventRing, XhciMigrateRing,
-    XhciMigrateState, XhciMigrateTablet, BLOCK_KIND, GPU_KIND, NET_KIND,
-    NVME_KIND, SOUND_KIND, VSOCK_KIND,
+    NvmeMigrateDoorbellBuffers, NvmeMigrateIdentity, NvmeMigrateNamespace,
+    NvmeMigrateQueueCounts, NvmeMigrateSq, NvmeMigrateState, PlatformIdentity,
+    PlatformStatePayload, Ps2KbdMigrateState, Ps2MigrateState,
+    Ps2MouseMigrateState, SoundMigrateState, TestFaultMigrateState,
+    UartMigrateState, VirtioDeviceMigrateState, VirtioMigrateQueue,
+    VirtioMigrateState, VsockMigrateState, WireBdf, XhciMigrateEventRing,
+    XhciMigrateRing, XhciMigrateState, XhciMigrateTablet, BLOCK_KIND, GPU_KIND,
+    NET_KIND, NVME_KIND, SOUND_KIND, VSOCK_KIND,
 };
 
 /// General trait for emulated devices in the system.

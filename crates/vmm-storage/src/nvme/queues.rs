@@ -47,8 +47,7 @@ impl SubQueue {
         } else {
             self.head - 1
         };
-        if ahead(self.tail, tail, self.size)
-            > ahead(self.tail, last, self.size)
+        if ahead(self.tail, tail, self.size) > ahead(self.tail, last, self.size)
         {
             return false;
         }

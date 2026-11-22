@@ -237,9 +237,9 @@ impl NvmeController {
             // An I/O CQ of a driver with shadow doorbells is read from
             // the driver's own head, which a pause may have left ahead.
             let flushed = match idx {
-                Some(io) if st.dbbuf.is_some() => {
-                    st.io_cq_head(&mem, io).and_then(|()| st.drain_held(&mem, io))
-                }
+                Some(io) if st.dbbuf.is_some() => st
+                    .io_cq_head(&mem, io)
+                    .and_then(|()| st.drain_held(&mem, io)),
                 _ => st.flush_held(&mem, idx),
             };
             if let Err(error) = flushed {
@@ -334,8 +334,7 @@ impl NvmeController {
         // pending bits under it would leave one set for a driver that
         // is gone.
         self.drain(st, budget, |st| {
-            st.in_flight() > 0
-                || self.counts.raising.load(Ordering::SeqCst) > 0
+            st.in_flight() > 0 || self.counts.raising.load(Ordering::SeqCst) > 0
         })
     }
 

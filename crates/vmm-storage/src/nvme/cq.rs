@@ -207,10 +207,9 @@ impl NvmeState {
     ) -> io::Result<()> {
         let qid = idx as u16 + 1;
         let Self { io_cqs, dbbuf, .. } = self;
-        let (Some(bufs), Some(cq)) = (
-            dbbuf.as_mut(),
-            io_cqs.get_mut(idx).and_then(Option::as_mut),
-        ) else {
+        let (Some(bufs), Some(cq)) =
+            (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
+        else {
             return Ok(());
         };
         let moved = bufs
@@ -234,10 +233,9 @@ impl NvmeState {
         loop {
             self.flush_held(mem, Some(idx))?;
             let Self { io_cqs, dbbuf, .. } = self;
-            let (Some(bufs), Some(cq)) = (
-                dbbuf.as_mut(),
-                io_cqs.get_mut(idx).and_then(Option::as_mut),
-            ) else {
+            let (Some(bufs), Some(cq)) =
+                (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
+            else {
                 return Ok(());
             };
             if cq.held.is_empty() {
