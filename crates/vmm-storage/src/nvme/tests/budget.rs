@@ -139,13 +139,18 @@ fn feed(
         let (mut cq_head, mut phase) = (0u16, true);
         while !stop.load(Ordering::Relaxed) {
             let at = BIG_CQ + u64::from(cq_head) * CQE_SIZE as u64;
-            let mut raw = [0u8; CQE_SIZE];
-            mem.read(at, &mut raw).expect("CQE");
-            let cqe = Cqe::decode(&raw);
-            if cqe.phase != phase {
+            let mut status = [0u8; 1];
+            mem.read(at + CQE_STATUS as u64, &mut status).expect("CQE");
+            if (status[0] & 1 != 0) != phase {
                 std::hint::spin_loop();
                 continue;
             }
+            // The controller stores the phase last, so the entry is
+            // whole once it shows.
+            std::sync::atomic::fence(Ordering::Acquire);
+            let mut raw = [0u8; CQE_SIZE];
+            mem.read(at, &mut raw).expect("CQE");
+            let cqe = Cqe::decode(&raw);
             let old_head = cq_head;
             cq_head += 1;
             if cq_head == DEPTH {
