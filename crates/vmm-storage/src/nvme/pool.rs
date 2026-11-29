@@ -359,6 +359,27 @@ impl Shared {
         }
     }
 
+    fn report_at_once(&self, on: bool) {
+        if on {
+            self.at_once.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        // A pool that started between the two calls of a pair gets
+        // only the second.
+        let mut calls = self.at_once.load(Ordering::SeqCst);
+        while calls > 0 {
+            match self.at_once.compare_exchange_weak(
+                calls,
+                calls - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(now) => calls = now,
+            }
+        }
+    }
+
     fn take_finished(&self) -> Finished {
         let mut all = Vec::new();
         for held in &self.finished {
@@ -505,18 +526,7 @@ impl AsyncBackend for WorkerPool {
     }
 
     fn report_at_once(&self, on: bool) {
-        if on {
-            self.shared.at_once.fetch_add(1, Ordering::SeqCst);
-        } else {
-            // A pool that started between the two calls of a pair
-            // gets only the second.
-            self.shared
-                .at_once
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |calls| {
-                    calls.checked_sub(1)
-                })
-                .ok();
-        }
+        self.shared.report_at_once(on);
     }
 
     fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
@@ -908,13 +918,27 @@ mod tests {
     }
 
     #[test]
+    fn report_at_once_calls_nest_and_an_end_with_no_start_does_nothing() {
+        let shared = Shared::default();
+        let calls = || shared.at_once.load(Ordering::SeqCst);
+        shared.report_at_once(false);
+        assert_eq!(calls(), 0);
+        shared.report_at_once(true);
+        shared.report_at_once(true);
+        shared.report_at_once(false);
+        assert_eq!(calls(), 1);
+        shared.report_at_once(false);
+        assert_eq!(calls(), 0);
+    }
+
+    #[test]
     fn nothing_is_held_back_while_a_drain_waits() {
         let mem = guest_ram();
         let requests = (0..60)
             .map(|tag| request(&mem, tag, BlockOp::Read, 0))
             .collect();
         let shared = Arc::new(Shared::default());
-        shared.at_once.fetch_add(1, Ordering::SeqCst);
+        shared.report_at_once(true);
         let reports = Arc::new(Reports::default());
         let sink = Arc::clone(&reports) as Arc<dyn CompletionSink>;
         let (_io, worker) = start(&shared, requests, sink);
