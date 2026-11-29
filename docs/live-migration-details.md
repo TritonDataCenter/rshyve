@@ -488,14 +488,16 @@ the kernel sees 227 immediately available rx buffers.
 ## NVMe Controller State Migration
 
 The NVMe controller is fully emulated in userspace. Its I/O goes to an
-async storage backend, by default 8 worker threads per controller. After
+async storage backend, by default 8 worker threads per controller and
+up to 24 more while the store is slow. After
 migration, the controller must resume from the source's exact state.
 
 ### Drain Before Export
 
 Pause closes the controller's admission barrier: the SQ doorbell records
 the tail and takes nothing, leaving the head on the first command not
-admitted. The device reports quiesced once every admitted command has
+admitted. For a driver with shadow doorbells the tail stays in the
+driver's own page and the doorbell write records nothing. The device reports quiesced once every admitted command has
 completed and its MSI is raised. Export closes admission again and waits
 for the same thing, so no command is inside a backend, out of its SQ
 and with no CQE, when the state is read.

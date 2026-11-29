@@ -119,12 +119,11 @@ impl DoorbellBuffers {
     }
 }
 
-/// How far `to` is ahead of `from` in a ring of `size` entries. Both
-/// are below `size`.
-pub(super) fn ahead(from: u16, to: u16, size: u16) -> u16 {
-    if to >= from {
-        to - from
-    } else {
-        size - from + to
+/// How far `to` is ahead of `from` in a ring of `size` entries. `None`
+/// when `from` is no position in the ring.
+pub(super) fn ahead(from: u16, to: u16, size: u16) -> Option<u16> {
+    match to.checked_sub(from) {
+        Some(step) => Some(step),
+        None => size.checked_sub(from)?.checked_add(to),
     }
 }

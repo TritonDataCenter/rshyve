@@ -47,8 +47,13 @@ impl SubQueue {
         } else {
             self.head - 1
         };
-        if ahead(self.tail, tail, self.size) > ahead(self.tail, last, self.size)
-        {
+        let (Some(step), Some(room)) = (
+            ahead(self.tail, tail, self.size),
+            ahead(self.tail, last, self.size),
+        ) else {
+            return false;
+        };
+        if step > room {
             return false;
         }
         self.tail = tail;
@@ -84,9 +89,13 @@ impl CompQueue {
         if head >= self.size || head == self.head {
             return false;
         }
-        if ahead(self.head, head, self.size)
-            > ahead(self.head, self.tail, self.size)
-        {
+        let (Some(step), Some(room)) = (
+            ahead(self.head, head, self.size),
+            ahead(self.head, self.tail, self.size),
+        ) else {
+            return false;
+        };
+        if step > room {
             return false;
         }
         self.head = head;
