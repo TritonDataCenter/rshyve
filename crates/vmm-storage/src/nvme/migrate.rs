@@ -547,6 +547,12 @@ pub(super) fn check_nvme_state(
                 "the shadow doorbell page is also the EventIdx page",
             ));
         }
+        if mig.admin_sq.is_none() {
+            return Err(DeviceStateError::invalid(
+                "doorbell buffer pages with no admin SQ to have named \
+                 them on",
+            ));
+        }
     }
 
     if !(1..=MAX_IO_QUEUES as u16).contains(&mig.num_io_queues) {

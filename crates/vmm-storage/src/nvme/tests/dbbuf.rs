@@ -529,3 +529,52 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_payload_with_buffers_and_no_admin_queue_is_refused() {
+    use vmm_devices::lifecycle::NvmeMigrateDoorbellBuffers;
+    use vmm_devices::DeviceMigrateState;
+
+    let src = Harness::new();
+    let state = src
+        .ctrl
+        .export_migrate_state()
+        .expect("export")
+        .expect("a disabled controller has state too");
+    let DeviceMigrateState::Nvme(mut payload) = state else {
+        panic!("an NVMe payload");
+    };
+    assert!(payload.admin_sq.is_none());
+    let dst = Harness::new();
+    dst.ctrl
+        .restore_migrate_state(&DeviceMigrateState::Nvme(payload.clone()))
+        .expect("a disabled controller restores");
+
+    payload.doorbell_buffers = Some(NvmeMigrateDoorbellBuffers {
+        shadow: SHADOW,
+        eventidx: EVENTIDX,
+    });
+    let error = Harness::new()
+        .ctrl
+        .restore_migrate_state(&DeviceMigrateState::Nvme(payload))
+        .expect_err("buffers with no admin queue");
+    assert!(error.to_string().contains("no admin SQ"), "{error}");
+}
+
+#[test]
+fn enabling_the_controller_leaves_no_buffers_behind() {
+    use super::super::dbbuf::DoorbellBuffers;
+
+    let manual = Manual::new(IO_QDEPTH);
+    let mut h = Harness::manual(&manual);
+    h.ctrl.state.lock().expect("state lock").dbbuf = Some(
+        DoorbellBuffers::new(Arc::clone(&h.physmap), SHADOW, EVENTIDX),
+    );
+
+    h.enable();
+    assert!(h.ctrl.state.lock().expect("state lock").dbbuf.is_none());
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+    let mut tail = 0;
+    submit_on(&h, 1, SQ1, &mut tail, Sqe::read(0, 1, DATA, 0), 1);
+    assert_eq!(manual.queued(), 1, "the register is the tail");
+}
