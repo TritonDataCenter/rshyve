@@ -180,6 +180,8 @@ struct BackendState {
     started: usize,
     /// Transfers inside the backend now, held ones included.
     in_flight: usize,
+    /// The most that were inside at once.
+    peak: usize,
 }
 
 impl TestBackend {
@@ -224,6 +226,10 @@ impl TestBackend {
         self.state.lock().expect("backend lock").in_flight
     }
 
+    fn peak(&self) -> usize {
+        self.state.lock().expect("backend lock").peak
+    }
+
     /// Block until `n` transfers are inside the backend.
     fn wait_in_flight(&self, n: usize) {
         let mut st = self.state.lock().expect("backend lock");
@@ -248,6 +254,7 @@ impl TestBackend {
         let mut st = self.state.lock().expect("backend lock");
         st.started += 1;
         st.in_flight += 1;
+        st.peak = st.peak.max(st.in_flight);
         self.cv.notify_all();
         while st.held {
             st = self.cv.wait(st).expect("backend lock");
