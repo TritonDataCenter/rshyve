@@ -31,7 +31,7 @@ use vmm_devices::{FlushError, FlushIntent};
 
 use super::backend::{
     AsyncBackend, BackendFactory, BlockOp, BlockRequest, BlockStatus,
-    CompletionSink,
+    CompletionSink, RequestId,
 };
 use super::bits::MAX_QUEUE_SIZE;
 use super::io::IoBackend;
@@ -43,7 +43,6 @@ pub(super) const NUM_WORKERS: usize = 8;
 const STANDBY_WORKERS: usize = 24;
 
 /// Every thread of a pool.
-#[cfg(test)]
 pub(super) const ALL_WORKERS: usize = NUM_WORKERS + STANDBY_WORKERS;
 
 /// A request the store took longer than this over waited for a device.
@@ -104,7 +103,9 @@ struct Pending {
     stopped: bool,
 }
 
-#[derive(Default)]
+/// Requests that have finished, with what each came to.
+type Finished = Vec<(RequestId, BlockStatus)>;
+
 struct Shared {
     pending: Mutex<Pending>,
     ready: Condvar,
@@ -115,6 +116,27 @@ struct Shared {
     queued: AtomicUsize,
     asleep: AtomicUsize,
     spare: AtomicUsize,
+    /// What each worker has finished and not reported. A worker waits
+    /// on the store with its own lock free, so a drain can take what
+    /// it holds.
+    finished: [Mutex<Finished>; ALL_WORKERS],
+    /// The `report_at_once` calls in force.
+    at_once: AtomicUsize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            ready: Condvar::new(),
+            called: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            asleep: AtomicUsize::new(0),
+            spare: AtomicUsize::new(0),
+            finished: std::array::from_fn(|_| Mutex::default()),
+            at_once: AtomicUsize::new(0),
+        }
+    }
 }
 
 thread_local! {
@@ -298,6 +320,52 @@ impl Shared {
         self.ready.notify_all();
         self.called.notify_all();
     }
+
+    fn finished(&self, worker: usize) -> MutexGuard<'_, Finished> {
+        self.finished[worker].lock().expect("nvme: finished lock")
+    }
+
+    /// Note a request `worker` finished. Returns how many it holds
+    /// now, or `None` when it may hold none back.
+    ///
+    /// The count of `report_at_once` calls is read after the request
+    /// is where `take_finished` finds it, and `take_finished` runs
+    /// after that count was raised, so one of the two sees the other.
+    fn finish(
+        &self,
+        worker: usize,
+        done: (RequestId, BlockStatus),
+    ) -> Option<usize> {
+        let held = {
+            let mut finished = self.finished(worker);
+            finished.push(done);
+            finished.len()
+        };
+        (self.at_once.load(Ordering::SeqCst) == 0).then_some(held)
+    }
+
+    /// Give the sink what `worker` holds. `spare` comes back as the
+    /// buffer just reported, emptied.
+    fn report(
+        &self,
+        worker: usize,
+        sink: &dyn CompletionSink,
+        spare: &mut Finished,
+    ) {
+        std::mem::swap(&mut *self.finished(worker), spare);
+        if !spare.is_empty() {
+            sink.complete(spare);
+            spare.clear();
+        }
+    }
+
+    fn take_finished(&self) -> Finished {
+        let mut all = Vec::new();
+        for held in &self.finished {
+            all.append(&mut held.lock().expect("nvme: finished lock"));
+        }
+        all
+    }
 }
 
 pub(super) struct WorkerPool {
@@ -347,7 +415,7 @@ impl WorkerPool {
             let sink = Arc::clone(&sink);
             let standby = i >= NUM_WORKERS;
             let started = spawn_worker(i, move || {
-                worker(&queue, io.as_ref(), sink.as_ref(), standby)
+                worker(&queue, io.as_ref(), sink.as_ref(), standby, i)
             });
             match started {
                 Ok(handle) => workers.push(handle),
@@ -436,6 +504,25 @@ impl AsyncBackend for WorkerPool {
         self.shared.wake();
     }
 
+    fn report_at_once(&self, on: bool) {
+        if on {
+            self.shared.at_once.fetch_add(1, Ordering::SeqCst);
+        } else {
+            // A pool that started between the two calls of a pair
+            // gets only the second.
+            self.shared
+                .at_once
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |calls| {
+                    calls.checked_sub(1)
+                })
+                .ok();
+        }
+    }
+
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        self.shared.take_finished()
+    }
+
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError> {
         vmm_devices::quiesce::sync_file(&self.disk, intent, "nvme")
     }
@@ -463,13 +550,18 @@ fn is_transfer(op: BlockOp) -> bool {
 /// finished waits on a store known to be slow. A standby worker runs
 /// while its requests are held up like that, and parks again after one
 /// that was not or when none comes.
+///
+/// What a worker has finished and not reported is in its place in
+/// `Shared::finished`, where a drain finds it while the worker waits
+/// on the store for the next request of the batch.
 fn worker(
     shared: &Shared,
     io: &dyn IoBackend,
     sink: &dyn CompletionSink,
     standby: bool,
+    me: usize,
 ) {
-    let mut done = Vec::with_capacity(BATCH_MAX);
+    let mut spare = Vec::with_capacity(BATCH_MAX);
     loop {
         if standby && !shared.park() {
             return;
@@ -485,25 +577,25 @@ fn worker(
             let mut next = Some(first);
             while let Some(req) = next.take() {
                 let transfer = is_transfer(req.op());
-                if !transfer && !done.is_empty() {
-                    sink.complete(&done);
-                    done.clear();
+                if !transfer {
+                    shared.report(me, sink, &mut spare);
                 }
                 let began = Instant::now();
-                done.push((req.id(), run(&req, io)));
+                let done = (req.id(), run(&req, io));
                 held_up = began.elapsed() > HELD_UP;
                 // The request is done with guest memory before its
                 // completion lets the driver have the pages back.
                 drop(req);
+                let held = shared.finish(me, done);
                 if held_up {
                     shared.call_standby();
-                } else if transfer && done.len() < batch {
+                } else if transfer && held.is_some_and(|held| held < batch) {
                     next = shared.take_queued();
                 }
             }
             let stay = held_up || !standby;
-            handed = shared.reporting(stay, || sink.complete(&done));
-            done.clear();
+            handed =
+                shared.reporting(stay, || shared.report(me, sink, &mut spare));
             if !stay {
                 break;
             }
@@ -671,7 +763,7 @@ mod tests {
         let io = Arc::new(Scripted::default());
         let (queue, store) = (Arc::clone(shared), Arc::clone(&io));
         let worker = thread::spawn(move || {
-            worker(&queue, store.as_ref(), sink.as_ref(), false)
+            worker(&queue, store.as_ref(), sink.as_ref(), false, 0)
         });
         (io, worker)
     }
@@ -765,6 +857,73 @@ mod tests {
     #[test]
     fn a_reporting_worker_leaves_the_next_behind_what_waits() {
         assert_eq!(resubmit(&[0, 1], 2), (vec![0, 1, 2], vec![2]));
+    }
+
+    /// Run a quick read and then a gated one on a worker with a
+    /// backlog, and take what the worker holds while it waits at the
+    /// gate. Returns the tags taken.
+    fn take_at_the_gate() -> Vec<u16> {
+        let mem = guest_ram();
+        let read = |tag, block| request(&mem, tag, BlockOp::Read, block);
+        // A backlog deep enough for a batch of two.
+        let mut requests = vec![read(0, 0), read(1, GATED)];
+        requests.extend((2..40).map(|tag| read(tag, 0)));
+        let (shared, io, reports, worker) = one_worker(requests);
+
+        let start = Instant::now();
+        while io.at_the_gate.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < WAIT, "the gated read never started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // A machine that held the first read up had it reported.
+        let early = reports.0.lock().expect("reports").concat();
+        let taken: Vec<u16> = shared
+            .take_finished()
+            .iter()
+            .map(|(id, _)| id.tag())
+            .collect();
+        assert_eq!([early, taken.clone()].concat(), [0]);
+        assert!(shared.take_finished().is_empty());
+
+        *io.open.lock().expect("gate") = true;
+        io.opened.notify_all();
+        shared.stop();
+        worker.join().expect("worker");
+        // Each request once: what was taken is reported no more.
+        let mut all = reports.0.lock().expect("reports").concat();
+        all.extend(taken.iter().copied());
+        all.sort_unstable();
+        assert_eq!(all, (0..40).collect::<Vec<u16>>());
+        taken
+    }
+
+    /// A worker waits on the store with a finished request of its
+    /// batch unreported. A drain has to reach that one.
+    #[test]
+    fn what_a_worker_holds_can_be_taken_while_it_waits_on_the_store() {
+        // A run in which the machine held the quick read up has
+        // nothing to take, so it is tried again.
+        let held = (0..50).any(|_| take_at_the_gate() == [0]);
+        assert!(held, "the worker never held a finished request");
+    }
+
+    #[test]
+    fn nothing_is_held_back_while_a_drain_waits() {
+        let mem = guest_ram();
+        let requests = (0..60)
+            .map(|tag| request(&mem, tag, BlockOp::Read, 0))
+            .collect();
+        let shared = Arc::new(Shared::default());
+        shared.at_once.fetch_add(1, Ordering::SeqCst);
+        let reports = Arc::new(Reports::default());
+        let sink = Arc::clone(&reports) as Arc<dyn CompletionSink>;
+        let (_io, worker) = start(&shared, requests, sink);
+        shared.stop();
+        worker.join().expect("worker");
+
+        let reports = reports.0.lock().expect("reports");
+        assert_eq!(reports.len(), 60, "{reports:?}");
+        assert!(reports.iter().all(|report| report.len() == 1));
     }
 
     #[test]

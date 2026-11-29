@@ -15,6 +15,7 @@ use vmm_devices::{FlushError, FlushIntent};
 
 use super::backend::{
     AsyncBackend, BackendFactory, BlockRequest, BlockStatus, CompletionSink,
+    RequestId,
 };
 use super::bits::MAX_QUEUE_SIZE;
 use super::io::IoBackend;
@@ -104,6 +105,20 @@ impl AsyncBackend for LateFile {
                 self.sink.complete(&[(req.id(), BlockStatus::Internal)]);
             }
         }
+    }
+
+    fn report_at_once(&self, on: bool) {
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = pool.as_ref() {
+            pool.report_at_once(on);
+        }
+    }
+
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        pool.as_ref()
+            .map(WorkerPool::take_finished)
+            .unwrap_or_default()
     }
 
     fn parallelism(&self) -> u32 {

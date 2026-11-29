@@ -343,6 +343,22 @@ pub trait AsyncBackend: Send + Sync + 'static {
     /// what it was given does it here.
     fn kick(&self) {}
 
+    /// While `on`, a finished request is reported at once and none is
+    /// kept back for a later report. Each `true` is followed by one
+    /// `false`, and the calls nest.
+    ///
+    /// Called with the controller lock held, so it reports nothing
+    /// itself: what is already kept back stays for
+    /// [`Self::take_finished`].
+    fn report_at_once(&self, _on: bool) {}
+
+    /// The requests that have finished and that the backend kept back
+    /// to report together. The caller completes them; the backend
+    /// reports them no more. Called with the controller lock held.
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        Vec::new()
+    }
+
     /// Called with nothing in flight.
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError>;
 

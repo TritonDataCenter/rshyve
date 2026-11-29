@@ -318,6 +318,18 @@ impl NvmeController {
         let deadline = Instant::now() + budget;
         st.drain_waiters += 1;
         self.counts.drain_waiters.fetch_add(1, Ordering::SeqCst);
+        // A worker can wait on the store for one queue's request with
+        // a finished one of another queue not yet reported.
+        self.backend.report_at_once(true);
+        let held = self.backend.take_finished();
+        if !held.is_empty() {
+            let mem = MemCtx::new(Arc::clone(&self.physmap));
+            self.finish_all(&mut st, &mem, &held);
+            self.after_finish(&mut st);
+            // A caller that finds the drain done takes the device as
+            // quiet, with no interrupt owed.
+            st.settle_now();
+        }
         let done = loop {
             if !busy(&st) {
                 break true;
@@ -328,6 +340,7 @@ impl NvmeController {
             }
             st.wait(left);
         };
+        self.backend.report_at_once(false);
         st.drain_waiters -= 1;
         self.counts.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         (st, done)

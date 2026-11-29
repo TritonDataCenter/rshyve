@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use vmm_devices::{FlushError, FlushIntent, Lifecycle, QuiesceGate};
 
 use super::backend::{
     AsyncBackend, BackendFactory, BlockOp, BlockRequest, BlockStatus,
-    CompletionSink,
+    CompletionSink, RequestId,
 };
 use super::bits::*;
 use super::pool::WorkerPool;
@@ -332,6 +332,11 @@ struct Manual {
     /// What `attached` reports; `attach` and `detach` set it.
     attached: AtomicBool,
     parallelism: u32,
+    /// Finished and kept back, as a worker pool keeps a batch.
+    kept: Mutex<Vec<(RequestId, BlockStatus)>>,
+    /// The `report_at_once` calls in force, and how many there were.
+    at_once: AtomicUsize,
+    at_once_calls: AtomicUsize,
 }
 
 impl Manual {
@@ -372,7 +377,17 @@ impl Manual {
             migratable: true,
             attached: AtomicBool::new(true),
             parallelism: u32::MAX,
+            kept: Mutex::new(Vec::new()),
+            at_once: AtomicUsize::new(0),
+            at_once_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Finish what is queued and keep the results unreported.
+    fn finish_and_keep(&self) {
+        let reqs = self.take();
+        let done = reqs.iter().map(|req| (req.id(), self.run(req)));
+        self.kept.lock().expect("kept lock").extend(done);
     }
 
     fn factory(self: &Arc<Self>) -> BackendFactory {
@@ -483,6 +498,19 @@ impl AsyncBackend for ManualBackend {
             return;
         }
         self.0.queued.lock().expect("queued lock").push(req);
+    }
+
+    fn report_at_once(&self, on: bool) {
+        if on {
+            self.0.at_once.fetch_add(1, Ordering::SeqCst);
+            self.0.at_once_calls.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.0.at_once.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        std::mem::take(&mut *self.0.kept.lock().expect("kept lock"))
     }
 
     fn attached(&self) -> bool {

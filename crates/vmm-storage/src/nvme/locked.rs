@@ -91,6 +91,11 @@ impl Locked<'_> {
         true
     }
 
+    /// Raise the MSIs this hold owes now, and keep the lock.
+    pub(super) fn settle_now(&mut self) {
+        self.settle(true);
+    }
+
     /// Returns at once when settling what was owed released the lock:
     /// a completion may have come in that gap, so the caller looks
     /// again before it sleeps.
