@@ -48,6 +48,10 @@ impl IoBackend for DiskSync {
     }
 }
 
+/// Commands taken from the submission queues under one hold of the
+/// state lock. The admitter thread takes what is left.
+pub(super) const ADMIT_BUDGET: usize = 1024;
+
 struct NvmCmd {
     opcode: u8,
     cdw10: u32,
@@ -154,7 +158,9 @@ impl NvmeController {
     }
 
     /// [`Self::admit`] for at most `burst` commands. Returns whether it
-    /// stopped there, with the queue not known to be empty.
+    /// stopped there, with the queue not known to be empty. It also
+    /// stops, and returns false, once this hold of the lock has taken
+    /// [`ADMIT_BUDGET`] commands.
     pub(super) fn admit_burst(
         &self,
         st: &mut NvmeState,
@@ -170,6 +176,10 @@ impl NvmeController {
         loop {
             if taken == burst {
                 return true;
+            }
+            if st.admit_spent >= ADMIT_BUDGET {
+                st.admit_owed = true;
+                return false;
             }
             let Some(sq) = st.io_sqs[idx].as_ref() else {
                 return false;
@@ -201,6 +211,7 @@ impl NvmeController {
                 sq.base.checked_add(u64::from(sq.head) * SQE_SIZE as u64);
             sq.head = (sq.head + 1) % sq.size;
             taken += 1;
+            st.admit_spent += 1;
             let mut sqe = [0u8; SQE_SIZE];
             if entry.is_none_or(|gpa| mem.read(gpa, &mut sqe).is_err()) {
                 continue;

@@ -203,6 +203,11 @@ pub(super) struct NvmeState {
     /// finished during it that calls for another.
     pub(super) polling: bool,
     pub(super) repoll: bool,
+    /// Commands taken from the SQs since the lock was taken.
+    pub(super) admit_spent: usize,
+    /// Admission stopped at its budget, and the rest is for the
+    /// admitter thread.
+    pub(super) admit_owed: bool,
 }
 
 impl NvmeState {
@@ -219,6 +224,7 @@ impl NvmeState {
         self.aers_held = 0;
         // 5.7: not kept across a controller reset.
         self.dbbuf = None;
+        self.admit_owed = false;
     }
 
     /// Hold an Asynchronous Event Request, if the limit allows.
@@ -368,6 +374,8 @@ impl Default for NvmeState {
             dbbuf: None,
             polling: false,
             repoll: false,
+            admit_spent: 0,
+            admit_owed: false,
         }
     }
 }

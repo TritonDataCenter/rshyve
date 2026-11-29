@@ -32,6 +32,7 @@ use super::{
 mod admin;
 mod backend;
 mod barrier;
+mod budget;
 mod dbbuf;
 mod handover;
 mod held;

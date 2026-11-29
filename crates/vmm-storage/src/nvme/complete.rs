@@ -292,6 +292,18 @@ impl NvmeController {
         st.polling = false;
     }
 
+    /// One pass over the SQs for a hold of the lock that stopped at its
+    /// budget. Returns whether this pass stopped there too.
+    pub(super) fn admit_owed(&self) -> bool {
+        let mut st = self.lock();
+        if st.dbbuf.is_some() {
+            self.after_finish(&mut st);
+        } else {
+            self.admit_all(&mut st);
+        }
+        st.admit_owed
+    }
+
     /// Wait, with the state lock released, until `busy` turns false or
     /// `budget` passes. Returns the lock and whether `busy` turned
     /// false.

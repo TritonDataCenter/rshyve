@@ -15,6 +15,7 @@ pub mod backend;
 pub mod bits;
 
 mod admin;
+mod admitter;
 mod complete;
 mod config;
 mod cq;
@@ -57,6 +58,7 @@ pub use bits::NsHints;
 pub use config::{LbaSize, MsiPolicy, NvmeConfig};
 pub use identity::NvmeIdentity;
 
+use admitter::Admitter;
 use backend::{AsyncBackend, BackendFactory};
 use bits::*;
 use complete::Completions;
@@ -121,6 +123,9 @@ struct Counts {
     paused: AtomicBool,
     /// Lets a test tell a drain from the idle short cut.
     drains: AtomicUsize,
+    /// The most commands one hold of the state lock took from the
+    /// SQs, for a test of the budget.
+    most_taken: AtomicUsize,
 }
 
 impl Counts {
@@ -146,6 +151,7 @@ pub struct NvmeController {
     /// returns.
     deferred: Mutex<Vec<(backend::RequestId, backend::BlockStatus)>>,
     backend: Arc<dyn AsyncBackend>,
+    admitter: Arc<Admitter>,
     pub(super) physmap: Arc<PhysMap>,
     pub(super) bus_mmio: Arc<MmioBus>,
     pub(super) registered_bar0: Mutex<Option<u64>>,
@@ -294,6 +300,7 @@ impl NvmeController {
         let msix = Arc::new(MsixTable::new(NVME_MSIX_COUNT, msi));
         let pci_state = pci_header(&msix);
 
+        let admitter = Arc::new(Admitter::default());
         let mut unbuilt = None;
         let ctrl = Arc::new_cyclic(|weak| {
             let backend = match backend(Arc::new(Completions(weak.clone()))) {
@@ -329,6 +336,7 @@ impl NvmeController {
                 drained: Condvar::new(),
                 deferred: Mutex::new(Vec::new()),
                 backend,
+                admitter: Arc::clone(&admitter),
                 physmap,
                 bus_mmio,
                 registered_bar0: Mutex::new(None),
@@ -347,6 +355,9 @@ impl NvmeController {
         });
         if let Some(e) = unbuilt {
             anyhow::bail!("nvme: the backend did not start: {e}");
+        }
+        if let Err(e) = admitter.start(Arc::downgrade(&ctrl)) {
+            anyhow::bail!("nvme: the admission thread did not start: {e}");
         }
         // Dropping the controller here halts the backend it built.
         if !config.volatile_write_cache && !ctrl.backend.durable_writes() {
@@ -465,6 +476,7 @@ impl Drop for NvmeController {
         // Nothing else releases the backing fd or lets `DiskSync` turn
         // off a zvol write cache it turned on.
         self.backend.halt();
+        self.admitter.stop();
     }
 }
 
@@ -616,6 +628,7 @@ impl Lifecycle for NvmeController {
         self.indicator.halt();
         self.lock().admission.halted = true;
         self.backend.halt();
+        self.admitter.stop();
     }
 
     /// Admission stays closed across the drain and the flush, so the

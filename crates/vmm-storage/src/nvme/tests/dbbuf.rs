@@ -7,29 +7,29 @@
 
 use super::*;
 
-const SHADOW: u64 = 0x70000;
-const EVENTIDX: u64 = 0x71000;
-const DATA: u64 = 0x50000;
+pub(super) const SHADOW: u64 = 0x70000;
+pub(super) const EVENTIDX: u64 = 0x71000;
+pub(super) const DATA: u64 = 0x50000;
 
-fn sq_slot(qid: u16) -> u64 {
+pub(super) fn sq_slot(qid: u16) -> u64 {
     u64::from(qid) * 8
 }
 
-fn cq_slot(qid: u16) -> u64 {
+pub(super) fn cq_slot(qid: u16) -> u64 {
     u64::from(qid) * 8 + 4
 }
 
-fn word(h: &Harness, gpa: u64) -> u32 {
+pub(super) fn word(h: &Harness, gpa: u64) -> u32 {
     u32::from_le_bytes(h.read_guest(gpa, 4).try_into().expect("four bytes"))
 }
 
-fn set_word(h: &Harness, gpa: u64, value: u32) {
+pub(super) fn set_word(h: &Harness, gpa: u64, value: u32) {
     h.mem()
         .write(gpa, &value.to_le_bytes())
         .expect("write word");
 }
 
-fn config(h: &mut Harness, shadow: u64, eventidx: u64) -> Cqe {
+pub(super) fn config(h: &mut Harness, shadow: u64, eventidx: u64) -> Cqe {
     h.admin(Sqe {
         opcode: ADMIN_OPC_DBBUF_CONFIG,
         prp1: shadow,
