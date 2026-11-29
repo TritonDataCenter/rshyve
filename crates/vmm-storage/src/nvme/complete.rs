@@ -24,8 +24,9 @@ use super::NvmeController;
 /// the backend, alive.
 pub(super) struct Completions(pub(super) Weak<NvmeController>);
 
-/// Commands taken from one I/O SQ before the next is looked at, so a
-/// queue with a backlog does not keep the others waiting.
+/// Commands a completion takes from one I/O SQ before it looks at the
+/// next, so a queue with a backlog does not keep the others waiting.
+/// A doorbell write takes its own queue whole.
 const ARBITRATION_BURST: usize = 8;
 
 thread_local! {

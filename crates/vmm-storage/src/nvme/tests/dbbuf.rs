@@ -446,21 +446,64 @@ fn a_reset_forgets_the_buffers() {
     assert_eq!(word(&h, EVENTIDX + sq_slot(1)), 0xAA);
 }
 
-/// The real pool: only the first command comes with a register write,
-/// and each worker finds the rest as it reports the one before.
+/// The real pool: the driver writes the register once, while a worker
+/// is free. What it queues after that, with every worker busy, comes
+/// with no register write, and each worker finds it as it reports.
 #[test]
 fn the_worker_pool_drains_a_queue_it_was_told_of_once() {
-    let mut h = Harness::new();
+    let (mut h, backend) = Harness::held();
     h.enable();
     assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
     h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
 
+    let hold = backend.hold_scope();
     let mut tail = 0;
-    queue_quietly(&h, &mut tail, 40);
-    h.sq_doorbell(1, 1);
+    queue_quietly(&h, &mut tail, crate::nvme::NUM_WORKERS as u16);
+    h.sq_doorbell(1, tail);
+    backend.wait_in_flight(crate::nvme::NUM_WORKERS);
+    assert_eq!(word(&h, EVENTIDX + sq_slot(1)), 0, "no worker is free");
+
+    queue_quietly(&h, &mut tail, 32);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(backend.started(), crate::nvme::NUM_WORKERS);
+
+    drop(hold);
     for slot in 0..40 {
         assert_eq!(h.wait_cqe(CQ1, slot, true).status(), Status::SUCCESS);
     }
+}
+
+/// A completion that finds commands in two queues takes eight from one
+/// and then eight from the other, and comes back for what is left.
+#[test]
+fn a_completion_takes_eight_from_a_queue_before_the_next() {
+    let manual = Arc::new(Manual {
+        parallelism: 1,
+        ..Manual::bare(IO_QDEPTH, false)
+    });
+    let mut h = Harness::manual(&manual);
+    h.enable();
+    assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+    h.create_io_queues(2, IO_QDEPTH, SQ2, CQ2);
+
+    let mut tail = 0;
+    queue_quietly(&h, &mut tail, 1);
+    h.sq_doorbell(1, tail);
+    queue_quietly(&h, &mut tail, 20);
+    for slot in 0..20 {
+        put_sqe(&h, SQ2, slot, Sqe::read(0, 1, DATA, 0), 0x200 + slot);
+    }
+    set_word(&h, SHADOW + sq_slot(2), 20);
+    assert_eq!(manual.queued(), 1, "the backend is busy");
+
+    manual.complete_all();
+    let turns = [(1, 8), (2, 8), (1, 8), (2, 8), (1, 4), (2, 4)];
+    let want: Vec<u16> = turns
+        .into_iter()
+        .flat_map(|(qid, count)| std::iter::repeat_n(qid, count))
+        .collect();
+    assert_eq!(manual.submitted_queues()[1..], want);
 }
 
 #[test]

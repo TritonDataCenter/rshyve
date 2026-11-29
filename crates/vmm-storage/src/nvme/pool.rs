@@ -654,22 +654,122 @@ mod tests {
         thread::JoinHandle<()>,
     ) {
         let shared = Arc::new(Shared::default());
+        let reports = Arc::new(Reports::default());
+        let sink = Arc::clone(&reports) as Arc<dyn CompletionSink>;
+        let (io, worker) = start(&shared, requests, sink);
+        (shared, io, reports, worker)
+    }
+
+    fn start(
+        shared: &Arc<Shared>,
+        requests: Vec<BlockRequest>,
+        sink: Arc<dyn CompletionSink>,
+    ) -> (Arc<Scripted>, thread::JoinHandle<()>) {
         for req in requests {
             assert!(shared.queue(req).is_none());
         }
         let io = Arc::new(Scripted::default());
-        let reports = Arc::new(Reports::default());
-        let (queue, store, sink) =
-            (Arc::clone(&shared), Arc::clone(&io), Arc::clone(&reports));
+        let (queue, store) = (Arc::clone(shared), Arc::clone(&io));
         let worker = thread::spawn(move || {
             worker(&queue, store.as_ref(), sink.as_ref(), false)
         });
-        (shared, io, reports, worker)
+        (io, worker)
+    }
+
+    fn guest_ram() -> Arc<PhysMap> {
+        Arc::new(PhysMap::new_anon(0, 1 << 20).expect("guest RAM"))
+    }
+
+    #[test]
+    fn a_batch_grows_with_the_backlog() {
+        assert_eq!(batch_for(0), 1);
+        assert_eq!(batch_for(2 * NUM_WORKERS - 1), 1);
+        assert_eq!(batch_for(2 * NUM_WORKERS), 2);
+        assert_eq!(batch_for(2 * NUM_WORKERS * (BATCH_MAX - 1)), BATCH_MAX);
+        assert_eq!(batch_for(usize::MAX), BATCH_MAX);
+    }
+
+    #[test]
+    fn a_flush_is_reported_alone() {
+        let mem = guest_ram();
+        let write = |tag| request(&mem, tag, BlockOp::Write { fua: false }, 0);
+        let mut requests = vec![write(0), write(1)];
+        requests.push(request(&mem, 2, BlockOp::Flush, 0));
+        requests.extend((3..60).map(write));
+        let (shared, _io, reports, worker) = one_worker(requests);
+        shared.stop();
+        worker.join().expect("worker");
+
+        let reports = reports.0.lock().expect("reports");
+        let all: Vec<u16> = reports.iter().flatten().copied().collect();
+        assert_eq!(all, (0..60).collect::<Vec<u16>>());
+        assert!(reports.contains(&vec![2]), "{reports:?}");
+    }
+
+    /// Submits `next` from inside a report, as the controller does, and
+    /// notes how many requests wait in the queue after each.
+    struct Resubmit {
+        shared: Arc<Shared>,
+        next: Mutex<Vec<BlockRequest>>,
+        waiting: Mutex<Vec<usize>>,
+        reports: Reports,
+    }
+
+    impl CompletionSink for Resubmit {
+        fn complete(&self, done: &[(RequestId, BlockStatus)]) {
+            self.reports.complete(done);
+            if let Some(req) = self.next.lock().expect("next").pop() {
+                assert!(self.shared.push(req).is_none());
+                let waiting = self.shared.queued.load(Ordering::SeqCst);
+                self.waiting.lock().expect("waiting").push(waiting);
+            }
+        }
+    }
+
+    /// Run `queued` on one worker whose first report submits `next`.
+    /// Returns the tags in the order reported, and how many requests
+    /// waited in the queue once `next` was submitted.
+    fn resubmit(queued: &[u16], next: u16) -> (Vec<u16>, Vec<usize>) {
+        let mem = guest_ram();
+        let read = |tag: &u16| request(&mem, *tag, BlockOp::Read, 0);
+        let shared = Arc::new(Shared::default());
+        let sink = Arc::new(Resubmit {
+            shared: Arc::clone(&shared),
+            next: Mutex::new(vec![read(&next)]),
+            waiting: Mutex::default(),
+            reports: Reports::default(),
+        });
+        let requests = queued.iter().map(read).collect();
+        let (_io, worker) = start(&shared, requests, Arc::clone(&sink) as _);
+
+        let reported = || -> Vec<u16> {
+            let reports = sink.reports.0.lock().expect("reports");
+            reports.iter().flatten().copied().collect()
+        };
+        let start = Instant::now();
+        while reported().len() <= queued.len() {
+            assert!(start.elapsed() < WAIT, "reported {:?}", reported());
+            thread::sleep(Duration::from_millis(1));
+        }
+        shared.stop();
+        worker.join().expect("worker");
+        let waiting = sink.waiting.lock().expect("waiting").clone();
+        (reported(), waiting)
+    }
+
+    #[test]
+    fn a_reporting_worker_takes_the_next_request_itself() {
+        assert_eq!(resubmit(&[0], 1), (vec![0, 1], vec![0]));
+    }
+
+    #[test]
+    fn a_reporting_worker_leaves_the_next_behind_what_waits() {
+        assert_eq!(resubmit(&[0, 1], 2), (vec![0, 1, 2], vec![2]));
     }
 
     #[test]
     fn after_a_request_the_store_held_up_the_next_is_reported_alone() {
-        let mem = Arc::new(PhysMap::new_anon(0, 1 << 20).expect("guest RAM"));
+        let mem = guest_ram();
         let read = |tag, block| request(&mem, tag, BlockOp::Read, block);
         // A backlog deep enough for a batch of two.
         let mut requests = vec![read(0, SLOW), read(1, 0), read(2, GATED)];
