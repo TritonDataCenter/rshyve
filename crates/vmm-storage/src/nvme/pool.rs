@@ -458,7 +458,9 @@ fn is_transfer(op: BlockOp) -> bool {
 /// holds no finished one back, and is reported alone.
 ///
 /// A request the store held up is reported at once, and a standby
-/// worker is called for what waits behind it. A standby worker runs
+/// worker is called for what waits behind it. The request after it is
+/// reported alone too, as is the first of a standby worker, so nothing
+/// finished waits on a store known to be slow. A standby worker runs
 /// while its requests are held up like that, and parks again after one
 /// that was not or when none comes.
 fn worker(
@@ -473,10 +475,14 @@ fn worker(
             return;
         }
         let mut handed = None;
+        let mut held_up = standby;
         while let Some(first) = handed.take().or_else(|| shared.take(standby)) {
-            let batch = batch_for(shared.queued.load(Ordering::Acquire));
+            let batch = if held_up {
+                1
+            } else {
+                batch_for(shared.queued.load(Ordering::Acquire))
+            };
             let mut next = Some(first);
-            let mut held_up = false;
             while let Some(req) = next.take() {
                 let transfer = is_transfer(req.op());
                 if !transfer && !done.is_empty() {
@@ -546,5 +552,141 @@ fn run(req: &BlockRequest, io: &dyn IoBackend) -> BlockStatus {
         BlockOp::Deallocate | BlockOp::WriteZeroes { .. } => {
             BlockStatus::Unsupported
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vmm_core::mem::{GuestIoVec, MemCtx, PhysMap};
+
+    use super::super::backend::{GuestData, Liveness, RequestId};
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const SLOW: u64 = 1;
+    const GATED: u64 = 2;
+
+    /// A store that answers at once, except that block `SLOW` takes a
+    /// millisecond and block `GATED` waits for the gate.
+    #[derive(Default)]
+    struct Scripted {
+        open: Mutex<bool>,
+        opened: Condvar,
+        at_the_gate: AtomicUsize,
+    }
+
+    impl IoBackend for Scripted {
+        fn read_at(&self, _: &GuestIoVec, offset: u64) -> io::Result<usize> {
+            match offset / 512 {
+                SLOW => thread::sleep(Duration::from_millis(1)),
+                GATED => {
+                    self.at_the_gate.fetch_add(1, Ordering::SeqCst);
+                    let mut open = self.open.lock().expect("gate");
+                    while !*open {
+                        open = self.opened.wait(open).expect("gate");
+                    }
+                }
+                _ => {}
+            }
+            Ok(512)
+        }
+
+        fn write_at(&self, _: &GuestIoVec, _: u64) -> io::Result<usize> {
+            Ok(512)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The tags of each call to the sink.
+    #[derive(Default)]
+    struct Reports(Mutex<Vec<Vec<u16>>>);
+
+    impl CompletionSink for Reports {
+        fn complete(&self, done: &[(RequestId, BlockStatus)]) {
+            let tags = done.iter().map(|(id, _)| id.tag()).collect();
+            self.0.lock().expect("reports").push(tags);
+        }
+    }
+
+    fn request(
+        mem: &Arc<PhysMap>,
+        tag: u16,
+        op: BlockOp,
+        block: u64,
+    ) -> BlockRequest {
+        BlockRequest {
+            id: RequestId {
+                queue: 1,
+                tag,
+                serial: u64::from(tag),
+            },
+            op,
+            lba: block,
+            blocks: 1,
+            byte_offset: block * 512,
+            zero: Vec::new(),
+            data: GuestData {
+                mem: MemCtx::new(Arc::clone(mem)),
+                prp1: 0x1000,
+                prp2: 0,
+                len: 512,
+                live: Liveness {
+                    epochs: Arc::default(),
+                    sq: 0,
+                    sq_instance: 0,
+                    cq: 0,
+                    cq_instance: 0,
+                },
+            },
+        }
+    }
+
+    /// One worker over `requests`, all queued before it starts.
+    fn one_worker(
+        requests: Vec<BlockRequest>,
+    ) -> (
+        Arc<Shared>,
+        Arc<Scripted>,
+        Arc<Reports>,
+        thread::JoinHandle<()>,
+    ) {
+        let shared = Arc::new(Shared::default());
+        for req in requests {
+            assert!(shared.queue(req).is_none());
+        }
+        let io = Arc::new(Scripted::default());
+        let reports = Arc::new(Reports::default());
+        let (queue, store, sink) =
+            (Arc::clone(&shared), Arc::clone(&io), Arc::clone(&reports));
+        let worker = thread::spawn(move || {
+            worker(&queue, store.as_ref(), sink.as_ref(), false)
+        });
+        (shared, io, reports, worker)
+    }
+
+    #[test]
+    fn after_a_request_the_store_held_up_the_next_is_reported_alone() {
+        let mem = Arc::new(PhysMap::new_anon(0, 1 << 20).expect("guest RAM"));
+        let read = |tag, block| request(&mem, tag, BlockOp::Read, block);
+        // A backlog deep enough for a batch of two.
+        let mut requests = vec![read(0, SLOW), read(1, 0), read(2, GATED)];
+        requests.extend((3..40).map(|tag| read(tag, 0)));
+        let (shared, io, reports, worker) = one_worker(requests);
+
+        let start = Instant::now();
+        while io.at_the_gate.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < WAIT, "the gated read never started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The worker now waits on the store with nothing unreported.
+        assert_eq!(*reports.0.lock().expect("reports"), [vec![0], vec![1]]);
+
+        *io.open.lock().expect("gate") = true;
+        io.opened.notify_all();
+        shared.stop();
+        worker.join().expect("worker");
     }
 }
