@@ -246,6 +246,47 @@ fn a_second_config_keeps_what_the_driver_queued_quietly() {
     }
 }
 
+const OTHER: u64 = 0x72000;
+
+#[test]
+fn a_config_that_keeps_the_shadow_page_does_not_write_it() {
+    let (mut h, manual) = shadowed(u32::MAX);
+    // Values no sample of the page takes for a pointer, so only a
+    // write of the controller's own pointers would change them.
+    set_word(&h, SHADOW + cq_slot(1), 7);
+    set_word(&h, SHADOW + sq_slot(ADMIN_QUEUE_ID), 0xAAAA);
+
+    assert_eq!(config(&mut h, SHADOW, OTHER).status(), Status::SUCCESS);
+    assert_eq!(word(&h, SHADOW + cq_slot(1)), 7);
+    assert_eq!(word(&h, SHADOW + sq_slot(ADMIN_QUEUE_ID)), 0xAAAA);
+    assert_eq!(
+        word(&h, OTHER + sq_slot(ADMIN_QUEUE_ID)),
+        u32::from(h.admin_tail),
+        "the new EventIdx page starts from the pointers held here"
+    );
+
+    let mut tail = 0;
+    queue_quietly(&h, &mut tail, 1);
+    h.sq_doorbell(1, tail);
+    assert_eq!(manual.queued(), 1);
+    assert_eq!(word(&h, OTHER + sq_slot(1)), 1);
+    assert_eq!(word(&h, EVENTIDX + sq_slot(1)), 0, "the old page is left");
+}
+
+#[test]
+fn a_config_that_keeps_the_eventidx_page_does_not_start_it_over() {
+    let (mut h, manual) = shadowed(u32::MAX);
+    let mut tail = 0;
+    queue_quietly(&h, &mut tail, 2);
+    h.sq_doorbell(1, tail);
+    assert_eq!(manual.queued(), 2);
+    set_word(&h, EVENTIDX + cq_slot(1), 0xAA);
+
+    assert_eq!(config(&mut h, OTHER, EVENTIDX).status(), Status::SUCCESS);
+    assert_eq!(word(&h, OTHER + sq_slot(1)), 2, "the new shadow page");
+    assert_eq!(word(&h, EVENTIDX + cq_slot(1)), 0xAA);
+}
+
 /// A CQ of two entries with one completion written, one held, and the
 /// driver's head already past the written one in its own copy only.
 fn held_behind_a_moved_head() -> (Harness, Arc<Manual>) {

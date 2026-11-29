@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use vmm_core::mem::{MemCtx, PhysMap};
+use vmm_core::mem::MemCtx;
 
 use super::bits::*;
 use super::cq::{post_or_hold, Cqe};
@@ -353,9 +353,11 @@ impl NvmeController {
         }
         // A driver that names pages a second time has its pointers in
         // the first ones, ahead of what was last read there.
-        let mut same = false;
+        let (mut new_shadow, mut new_eventidx) = (true, true);
         if let Some(old) = st.dbbuf.as_mut() {
-            same = old.pages() == (shadow, eventidx);
+            let (was_shadow, was_eventidx) = old.pages();
+            new_shadow = was_shadow != shadow;
+            new_eventidx = was_eventidx != eventidx;
             for (idx, sq) in st.io_sqs.iter_mut().enumerate() {
                 let which = Pointer::SqTail(idx as u16 + 1);
                 if let (Some(sq), Some(tail)) = (sq, old.driver(which)) {
@@ -369,11 +371,17 @@ impl NvmeController {
                 }
             }
         }
-        // The driver may be moving its pointers in pages it named
-        // before, and a value written back there could be an older one.
-        if !same {
+        // The driver may be moving its pointers in a shadow page it
+        // named before, and a value written back there could be an
+        // older one.
+        if new_shadow || new_eventidx {
+            let pages = DoorbellBuffers::new(
+                Arc::clone(&self.physmap),
+                shadow,
+                eventidx,
+            );
             if let Err(status) =
-                Self::start_buffers(st, &self.physmap, shadow, eventidx)
+                Self::start_buffers(st, pages, new_shadow, new_eventidx)
             {
                 return (status, 0);
             }
@@ -391,16 +399,14 @@ impl NvmeController {
         (SC_SUCCESS, 0)
     }
 
-    /// Put every queue's pointers in new doorbell buffer pages and use
-    /// those pages from here on.
+    /// Put every queue's pointers in whichever of the two pages of
+    /// `bufs` is new, and use `bufs` from here on.
     fn start_buffers(
         st: &mut NvmeState,
-        physmap: &Arc<PhysMap>,
-        shadow: u64,
-        eventidx: u64,
+        mut bufs: DoorbellBuffers,
+        new_shadow: bool,
+        new_eventidx: bool,
     ) -> Result<(), u16> {
-        let mut bufs =
-            DoorbellBuffers::new(Arc::clone(physmap), shadow, eventidx);
         let admin = [
             st.admin_sq
                 .as_ref()
@@ -418,10 +424,10 @@ impl NvmeController {
                 .map(|cq| (Pointer::CqHead(idx as u16 + 1), cq.head))
         });
         for (which, at) in admin.into_iter().chain(sqs).chain(cqs).flatten() {
-            let written = bufs
-                .set_driver(which, at)
-                .and_then(|()| bufs.set_eventidx(which, at));
-            if written.is_err() {
+            if new_shadow && bufs.set_driver(which, at).is_err() {
+                return Err(SC_INVALID_FIELD | SC_DNR);
+            }
+            if new_eventidx && bufs.set_eventidx(which, at).is_err() {
                 return Err(SC_INVALID_FIELD | SC_DNR);
             }
         }
