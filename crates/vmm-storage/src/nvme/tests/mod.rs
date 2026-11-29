@@ -36,6 +36,7 @@ mod budget;
 mod dbbuf;
 mod handover;
 mod held;
+mod hostile;
 mod identity;
 mod io;
 mod late;
