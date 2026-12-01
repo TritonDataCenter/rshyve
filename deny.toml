@@ -39,6 +39,18 @@ ignore = [
     # reached only through async-dnssd, which sspi depends on for macOS
     # and iOS targets alone. sspi 0.23 keeps the dependency.
     { id = "RUSTSEC-2026-0441", reason = "Remote display maintainers; review by 2026-12-31; unmaintained, reached only via IronRDP's sspi/async-dnssd on macOS/iOS targets, no fixed release" },
+    # curve25519-dalek 5.0.0-rc.1 is pinned by picky, which IronRDP's
+    # connector and sspi pin in turn; ironrdp-server 0.13 has no release on
+    # a newer connector. The bug is in the AVX-512 backend, which this
+    # version builds only on nightly with
+    # `--cfg curve25519_dalek_backend="unstable_avx512"`. This tree builds on
+    # stable and sets no such cfg.
+    { id = "RUSTSEC-2026-0620", reason = "Remote display maintainers; review by 2026-12-31; AVX-512 backend is not built on stable, version pinned by IronRDP's picky" },
+    # Owner: VMM maintainers. Review by 2027-01-31. chrono is reached only
+    # through slog-term, the terminal log drain, whose newest release still
+    # depends on it. The advisory reports no defect, only the lack of a
+    # maintainer.
+    { id = "RUSTSEC-2026-0543", reason = "VMM maintainers; review by 2027-01-31; unmaintained, reached only via slog-term, which has no release without it" },
 ]
 
 [licenses]
