@@ -16,10 +16,16 @@ paths = [
   # Pinned upstream artifact digests, not credentials.
   '''^THIRD_PARTY\.md$''',
   '''^tools/fetch-edk2-bhyve\.sh$''',
+  # A throwaway self-signed key the RDP server's tests load for TLS.
+  # Nothing trusts it, and it guards nothing.
+  '''^crates/vmm-rdp/tests/fixtures/test-key\.pem$''',
 ]
 
 regexes = [
   # docs/mdata.md uses a fixed MAC in its example NIC. It is not a
   # credential and it is not routable off the test network.
   '''02:08:20:aa:bb:cc''',
+  # The kernel patch assigns vmm's x2apic_state field, whose name holds
+  # "api", an enum value. It is C, not a key.
+  '''X2APIC_DISABLED''',
 ]

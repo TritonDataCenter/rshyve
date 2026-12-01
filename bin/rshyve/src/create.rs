@@ -96,7 +96,7 @@ pub fn create_machine(
         );
     }
 
-    let version = crate::version_string();
+    let version = crate::build_info().short();
     let opts = MachineOpts {
         vm_name: &cli.vm_name,
         num_cpus,
@@ -105,6 +105,7 @@ pub fn create_machine(
             force: true,
             use_reservoir: cli.use_reservoir(),
             track_dirty: !cli.no_track_dirty,
+            ram_image: None,
         },
         banner: "rshyve starting",
         version: &version,
@@ -140,11 +141,11 @@ pub fn create_machine(
     // replays it.
     let (hyperv, cpuid) = if cli.hyperv {
         let tsc_freq_hz = cli.tsc_freq_hz.unwrap_or_else(|| {
-            host_tsc_frequency_hz().unwrap_or_else(|| {
-                warn!(log, "host TSC freq probe failed, reference-TSC page will be invalid; \
-                            pass --tsc-freq-hz to override");
-                0
-            })
+            reference_tsc_hz(
+                vmm_vmstate::kernel::guest_tsc_frequency_hz(machine.hdl()),
+                host_tsc_frequency_hz(),
+                log,
+            )
         });
         let features = vmm_hyperv::Features {
             reference_tsc: tsc_freq_hz != 0,
@@ -280,6 +281,32 @@ pub fn create_machine(
     })
 }
 
+/// The TSC rate the Hyper-V reference clock is scaled by: the rate the
+/// kernel runs the guest's TSC at, or CPUID's nominal one where the
+/// kernel's cannot be read. A guest on the nominal rate keeps time a
+/// quarter of a percent slow on a host whose TSC runs under it.
+fn reference_tsc_hz<E: std::fmt::Display>(
+    kernel: Result<u64, E>,
+    nominal: Option<u64>,
+    log: &Logger,
+) -> u64 {
+    match kernel {
+        Ok(hz) if hz != 0 => return hz,
+        Ok(_) => warn!(log, "the kernel reports no guest TSC frequency"),
+        Err(error) => {
+            warn!(log, "guest TSC frequency not read"; "error" => %error)
+        }
+    }
+    nominal.unwrap_or_else(|| {
+        warn!(
+            log,
+            "host TSC freq probe failed, reference-TSC page will be invalid; \
+                    pass --tsc-freq-hz to override"
+        );
+        0
+    })
+}
+
 /// Load the bootrom image into guest memory (pre-finalize).
 fn load_bootrom(
     setup: &mut MachineSetup,
@@ -306,4 +333,45 @@ fn load_bootrom(
             Ok((file, gpa))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference_tsc_hz;
+
+    fn log() -> slog::Logger {
+        slog::Logger::root(slog::Discard, slog::o!())
+    }
+
+    /// A Xeon Gold 6240 names 2600 MHz in CPUID and runs its TSC at
+    /// 2593.75 MHz. Scaled by the first, a Windows guest's clock lost
+    /// 234 ms in 100 s.
+    #[test]
+    fn the_reference_clock_takes_the_kernels_tsc_rate() {
+        let kernel: Result<u64, String> = Ok(2_593_751_147);
+        assert_eq!(
+            reference_tsc_hz(kernel, Some(2_600_000_000), &log()),
+            2_593_751_147
+        );
+    }
+
+    #[test]
+    fn the_nominal_rate_stands_in_when_the_kernel_gives_none() {
+        let failed: Result<u64, String> = Err("EINVAL".into());
+        assert_eq!(
+            reference_tsc_hz(failed, Some(2_600_000_000), &log()),
+            2_600_000_000
+        );
+        let zero: Result<u64, String> = Ok(0);
+        assert_eq!(
+            reference_tsc_hz(zero, Some(2_600_000_000), &log()),
+            2_600_000_000
+        );
+    }
+
+    #[test]
+    fn no_rate_at_all_leaves_the_reference_clock_off() {
+        let failed: Result<u64, String> = Err("EINVAL".into());
+        assert_eq!(reference_tsc_hz(failed, None, &log()), 0);
+    }
 }

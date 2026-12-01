@@ -286,6 +286,8 @@ impl Passthrough {
         Ok(stat_to_attr(&st))
     }
 
+    // The statvfs field widths differ by platform.
+    #[allow(clippy::unnecessary_cast)]
     pub fn statfs(&self, nodeid: u64) -> PtResult<FuseStatfsOut> {
         let fd = self.with_inode(nodeid, |ino| {
             ino.fd.ok_or_else(|| errno(libc::EBADF))
@@ -484,9 +486,15 @@ impl Passthrough {
                 // The FUSE client supplies these itself.
                 continue;
             }
+            if name_bytes == b".zfs" {
+                // A lookup of it is refused, so do not list it.
+                continue;
+            }
+            // `d_name` is NUL-terminated, so the copy cannot hold an
+            // interior NUL.
             let entry = DirSnapshot {
                 name: name_cstr.to_owned(),
-                ino: dirent.d_ino as u64,
+                ino: dirent_ino(dirent),
             };
             bytes = bytes.saturating_add(entry.cost());
             if bytes > budget {
@@ -699,4 +707,14 @@ impl Drop for Passthrough {
             }
         }
     }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn dirent_ino(dirent: &libc::dirent) -> u64 {
+    dirent.d_ino
+}
+
+#[cfg(target_os = "freebsd")]
+fn dirent_ino(dirent: &libc::dirent) -> u64 {
+    dirent.d_fileno
 }

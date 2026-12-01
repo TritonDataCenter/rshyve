@@ -224,6 +224,12 @@ pub const VIRTIO_DEV_TYPE_BALLOON: u16 = 5;
 pub const VIRTIO_DEV_TYPE_FS: u16 = 26;
 /// virtio-vsock (VIRTIO 1.3 5.10). Modern id only, like virtio-fs.
 pub const VIRTIO_DEV_TYPE_VSOCK: u16 = 19;
+/// virtio-gpu (VIRTIO 1.3 5.7). Modern id only, like virtio-fs.
+pub const VIRTIO_DEV_TYPE_GPU: u16 = 16;
+/// virtio-sound (VIRTIO 1.3 5.14). Modern id only, like virtio-fs.
+pub const VIRTIO_DEV_TYPE_SOUND: u16 = 25;
+/// virtio-input (VIRTIO 1.3 5.8). Modern id only, like virtio-fs.
+pub const VIRTIO_DEV_TYPE_INPUT: u16 = 18;
 
 // ---------------------------------------------------------------------------
 // Transitional PCI device IDs (virtio 1.3 section 4.1.2.1)
@@ -282,6 +288,22 @@ pub const fn pci_class_for(dev_type: u16) -> (u8, u8) {
         // 0xFF, matching QEMU's virtio-rng-pci and the class the legacy
         // virtio table gives virtio-entropy.
         VIRTIO_DEV_TYPE_RNG => (vmm_devices::pci::bits::CLASS_OTHERS, 0),
+        // Display/other, matching QEMU's virtio-gpu-pci. Not VGA: the
+        // device decodes no legacy VGA ranges.
+        VIRTIO_DEV_TYPE_GPU => (
+            vmm_devices::pci::bits::CLASS_DISPLAY,
+            vmm_devices::pci::bits::SUBCLASS_DISPLAY_OTHER,
+        ),
+        // Multimedia/audio, as QEMU's virtio-sound-pci sets it.
+        VIRTIO_DEV_TYPE_SOUND => (
+            vmm_devices::pci::bits::CLASS_MULTIMEDIA,
+            vmm_devices::pci::bits::SUBCLASS_MULTIMEDIA_AUDIO,
+        ),
+        // Input/other, matching QEMU's virtio-input-pci.
+        VIRTIO_DEV_TYPE_INPUT => (
+            vmm_devices::pci::bits::CLASS_INPUT,
+            vmm_devices::pci::bits::SUBCLASS_INPUT_OTHER,
+        ),
         // Communication/other, matching QEMU's vhost-vsock-pci.
         VIRTIO_DEV_TYPE_VSOCK => (
             vmm_devices::pci::bits::CLASS_COMMUNICATION,
@@ -409,10 +431,49 @@ mod tests {
         assert_eq!(transitional_device_id(VIRTIO_DEV_TYPE_VSOCK), 0x1053);
     }
 
-    /// Linux skips a device whose class is 0 when it assigns BARs. On a
-    /// direct kernel boot no firmware places the BARs, so an
-    /// unclassified device cannot be enabled. Thus every device type
-    /// that either catalog can attach needs a class.
+    #[test]
+    fn gpu_is_a_modern_display_device() {
+        // 0x1040 + 16. virtio-gpu has no transitional id.
+        assert_eq!(transitional_device_id(VIRTIO_DEV_TYPE_GPU), 0x1050);
+        assert_eq!(
+            pci_class_for(VIRTIO_DEV_TYPE_GPU),
+            (
+                vmm_devices::pci::bits::CLASS_DISPLAY,
+                vmm_devices::pci::bits::SUBCLASS_DISPLAY_OTHER
+            )
+        );
+    }
+
+    #[test]
+    fn input_is_a_modern_input_device() {
+        // 0x1040 + 18. virtio-input has no transitional id.
+        assert_eq!(transitional_device_id(VIRTIO_DEV_TYPE_INPUT), 0x1052);
+        assert_eq!(
+            pci_class_for(VIRTIO_DEV_TYPE_INPUT),
+            (
+                vmm_devices::pci::bits::CLASS_INPUT,
+                vmm_devices::pci::bits::SUBCLASS_INPUT_OTHER
+            )
+        );
+    }
+
+    #[test]
+    fn sound_is_a_modern_audio_device() {
+        // 0x1040 + 25. virtio-sound has no transitional id.
+        assert_eq!(transitional_device_id(VIRTIO_DEV_TYPE_SOUND), 0x1059);
+        assert_eq!(
+            pci_class_for(VIRTIO_DEV_TYPE_SOUND),
+            (
+                vmm_devices::pci::bits::CLASS_MULTIMEDIA,
+                vmm_devices::pci::bits::SUBCLASS_MULTIMEDIA_AUDIO
+            )
+        );
+    }
+
+    /// Linux skips a device whose class is 0 when it assigns BARs, so an
+    /// unclassified device cannot be enabled on a direct kernel boot,
+    /// where no firmware has placed the BARs already. Every device type
+    /// either catalog can attach must therefore carry a class.
     #[test]
     fn no_attachable_device_type_is_unclassified() {
         for dev_type in [
@@ -422,6 +483,8 @@ mod tests {
             VIRTIO_DEV_TYPE_FS,
             VIRTIO_DEV_TYPE_RNG,
             VIRTIO_DEV_TYPE_VSOCK,
+            VIRTIO_DEV_TYPE_GPU,
+            VIRTIO_DEV_TYPE_SOUND,
         ] {
             let (class, _) = pci_class_for(dev_type);
             assert_ne!(

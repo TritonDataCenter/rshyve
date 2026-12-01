@@ -22,10 +22,10 @@ const TPM2_TABLE_LEN: u32 = 76;
 
 const SIGNATURE: &[u8; 4] = b"TPM2";
 const REVISION: u8 = 4;
-const OEM_ID: &[u8; 6] = b"VMMNEW";
-const OEM_TABLE_ID: &[u8; 8] = b"VMMTPM2 ";
+const OEM_ID: &[u8; 6] = b"RSHYVE";
+const OEM_TABLE_ID: &[u8; 8] = b"RSHVTPM2";
 const OEM_REVISION: u32 = 1;
-const CREATOR_ID: &[u8; 4] = b"VMM ";
+const CREATOR_ID: &[u8; 4] = b"RSHV";
 const CREATOR_REVISION: u32 = 1;
 
 const PLATFORM_CLASS_CLIENT: u16 = 0;

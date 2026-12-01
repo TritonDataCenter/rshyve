@@ -31,6 +31,9 @@ impl Lifecycle for VirtioVsock {
     fn pause(&self) {
         self.indicator.pause();
         self.shared.gate.pause();
+        // A delivery that passed its pause check before the gate shut
+        // still writes the ring; a save must not copy RAM under it.
+        drop(self.shared.delivery.lock().expect("delivery lock"));
     }
 
     fn is_quiesced(&self) -> bool {

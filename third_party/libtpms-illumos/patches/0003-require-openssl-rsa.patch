@@ -5,7 +5,7 @@
  #include <assert.h>	 // libtpms added
  #include <openssl/rsa.h> // libtpms added
 +
-+/* rust-bhyve: the reference RSA code below is affected by
++/* rshyve: the reference RSA code below is affected by
 + * CVE-2026-6727 (OaepDecode timing). Refuse to compile it. */
 +#if !USE_OPENSSL_FUNCTIONS_RSA
 +#error "USE_OPENSSL_FUNCTIONS_RSA must be 1: the reference RSA path is affected by CVE-2026-6727"

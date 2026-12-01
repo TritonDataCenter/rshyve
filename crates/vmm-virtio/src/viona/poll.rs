@@ -16,20 +16,25 @@ use std::sync::Arc;
 
 use viona_api::{IntrWait, LinkOps};
 
+use super::ctrl::UsePairs;
 use super::{VirtioViona, NET_NUM_QUEUES};
 use crate::pci::intr::IntrSlot;
 
-// The poll thread raises one interrupt per ring, and the transport has
-// one MSI-X vector per queue. A ring with no queue would raise on no
-// vector: silence on MSI-X, and an INTx line that nothing lowers.
-const _: () = assert!(viona_api::VIONA_VQ_MAX as usize == NET_NUM_QUEUES);
+// The poll thread raises one interrupt per ring, and the transport
+// holds one MSI-X vector per queue. A kernel that grew more rings than
+// this device has queues would raise on a queue with no vector, which
+// on an MSI-X guest is silence and on INTx is a line nobody lowers.
 
 impl VirtioViona {
     /// Start the interrupt polling thread.
     ///
-    /// The thread clears each pending ring interrupt and raises the
-    /// per-queue interrupt (0=rx, 1=tx), so the PCI transport selects
-    /// the MSI-X vector.
+    /// Viona completes I/O in-kernel and signals readiness on the
+    /// device fd. This thread waits for that signal, discovers which
+    /// queues have pending interrupts, clears them, and raises the
+    /// per-queue interrupt so the guest processes the used ring.
+    ///
+    /// The raise carries the queue index so the PCI transport can
+    /// route via the correct MSI-X vector.
     pub fn start_intr_poll(&self, log: slog::Logger) {
         let mut inner = self.inner.lock().expect("viona lock");
         inner.log = Some(log.clone());
@@ -66,10 +71,17 @@ impl VirtioViona {
         // The thread holds the link, not a bare descriptor, so a device
         // dropped without a halt cannot close the fd under it.
         let link = inner.link();
+        let use_pairs = Arc::clone(&inner.use_pairs);
         let thread = std::thread::Builder::new()
             .name("viona-intr-poll".into())
             .spawn(move || {
-                viona_intr_poll_loop(link.as_ref(), stop, &intr, log);
+                viona_intr_poll_loop(
+                    link.as_ref(),
+                    stop,
+                    &intr,
+                    &use_pairs,
+                    log,
+                );
             })
             .expect("failed to spawn viona-intr-poll thread");
         inner.poller = Some(super::halt::Poller { wake, thread });
@@ -109,10 +121,17 @@ impl VirtioViona {
         let intr = Arc::clone(&self.interrupt);
         Self::poller_start(&mut inner, intr, log);
 
-        // Setting the ring state sets the indices but may not wake the
-        // kernel ring worker. A kick after the poll thread starts makes
-        // the worker process available entries.
-        for ring in 0..NET_NUM_QUEUES as u16 {
+        // Under the gate the rings are reset, and the gate kicks them
+        // when it starts them.
+        if inner.stopped.is_some() {
+            return;
+        }
+
+        // Re-kick all rings after starting the poll thread. Programming
+        // the ring state sets the indices but may not activate the
+        // kernel ring worker. A second kick after the poll thread is
+        // running makes the worker process available entries.
+        for ring in 0..inner.rings() {
             if inner.ring_state[ring as usize] != RingState::Ready {
                 continue;
             }
@@ -137,6 +156,7 @@ impl VirtioViona {
 pub(super) fn deliver_pending(
     link: &dyn LinkOps,
     slot: &IntrSlot,
+    use_pairs: &UsePairs,
     log: &slog::Logger,
 ) {
     let Some(intr) = slot.get() else {
@@ -145,7 +165,15 @@ pub(super) fn deliver_pending(
     };
     let session = intr.session();
 
-    let status = match link.intr_status() {
+    // The kernel signals for the rings of the pairs in use and
+    // answers for no others (`viona_main.c`, `viona_chpoll` and
+    // `viona_ioc_intr_poll_mq`). The count is read under its lock, so
+    // a driver that changes it meanwhile waits for this answer.
+    let status = {
+        let used = use_pairs.lock().expect("viona pairs lock");
+        link.intr_status(*used * NET_NUM_QUEUES as u16)
+    };
+    let status = match status {
         Ok(status) => status,
         Err(err) => {
             slog::warn!(log, "VNA_IOC_INTR_POLL failed"; "error" => %err);
@@ -153,15 +181,11 @@ pub(super) fn deliver_pending(
         }
     };
 
-    // Raise per ring so the PCI transport selects the MSI-X vector, or
-    // uses shared INTx.
-    for (ring, pending) in status.iter().enumerate() {
-        if *pending == 0 {
-            continue;
-        }
-        let ring = ring as u16;
-        // Until this clear, the kernel signals the same interrupt again
-        // and this loop spins.
+    // Fire per ring so the PCI transport routes via the correct MSI-X
+    // vector, or falls back to shared INTx.
+    for ring in status.pending() {
+        // Until this clears, the kernel signals the same interrupt
+        // again and this loop spins.
         if let Err(err) = link.ring_intr_clr(ring) {
             slog::warn!(log, "viona interrupt clear failed";
                 "ring" => ring, "error" => %err);
@@ -178,11 +202,14 @@ pub(super) fn viona_intr_poll_loop(
     link: &dyn LinkOps,
     stop: std::io::PipeReader,
     slot: &IntrSlot,
+    use_pairs: &UsePairs,
     log: slog::Logger,
 ) {
     loop {
         match link.wait_intr(&stop) {
-            Ok(IntrWait::Pending) => deliver_pending(link, slot, &log),
+            Ok(IntrWait::Pending) => {
+                deliver_pending(link, slot, use_pairs, &log);
+            }
             // The halt closed the stop pipe, or the link is gone.
             Ok(IntrWait::Stopped) => return,
             // The descriptor is closed or the error is fatal. Another

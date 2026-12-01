@@ -49,6 +49,10 @@ impl Lifecycle for TestVirtioDevice {
     }
 }
 
+/// What BAR0 offers from [`make_test_device`]: its features less
+/// EVENT_IDX.
+const LEGACY_OFFERED: u32 = 0x42 | bits::VIRTIO_F_RING_INDIRECT_DESC_U32;
+
 fn make_test_device() -> Arc<VirtioPciDevice<TestVirtioDevice>> {
     make_device_of_type(bits::VIRTIO_DEV_TYPE_BLOCK)
 }
@@ -123,8 +127,17 @@ struct TrackingVirtioDeviceState {
     notify_addrs: Vec<(u16, u64)>,
     restored_rings: Vec<RestoreRingCall>,
     reset_all_rings: usize,
+    /// Ring restores and notify programming, in call order.
+    order: Vec<&'static str>,
     /// The queue index of every kick the transport let through.
     notified: Vec<u16>,
+    /// What the device exports as its own state.
+    exports: Option<vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+    /// Every device state a restore handed over.
+    restored_device:
+        Vec<Option<vmm_devices::lifecycle::VirtioDeviceMigrateState>>,
+    /// The features of every payload the transport asked about.
+    checked_features: Vec<u64>,
 }
 
 /// The step of a restore whose backend refuses it.
@@ -132,6 +145,8 @@ struct TrackingVirtioDeviceState {
 enum RefusedStep {
     ResetRings,
     RingState,
+    DeviceState,
+    DeviceCheck,
 }
 
 struct TrackingVirtioDevice {
@@ -206,30 +221,66 @@ impl VirtioDevice for TrackingVirtioDevice {
         msix_addr: u64,
         msix_data: u32,
     ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
-        self.state
-            .lock()
-            .expect("tracking state lock")
-            .restored_rings
-            .push(RestoreRingCall {
-                queue_idx,
-                size,
-                desc,
-                avail,
-                used,
-                avail_idx,
-                used_idx,
-                msix_addr,
-                msix_data,
-            });
+        let mut st = self.state.lock().expect("tracking state lock");
+        st.order.push("ring");
+        st.restored_rings.push(RestoreRingCall {
+            queue_idx,
+            size,
+            desc,
+            avail,
+            used,
+            avail_idx,
+            used_idx,
+            msix_addr,
+            msix_data,
+        });
         self.refusal(RefusedStep::RingState)
     }
 
     fn set_notify_addrs(&self, pio_port: u16, mmio_addr: u64) {
+        let mut st = self.state.lock().expect("tracking state lock");
+        st.order.push("notify");
+        st.notify_addrs.push((pio_port, mmio_addr));
+    }
+
+    fn export_device_state(
+        &self,
+    ) -> Result<
+        Option<vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        vmm_devices::lifecycle::DeviceStateError,
+    > {
+        Ok(self
+            .state
+            .lock()
+            .expect("tracking state lock")
+            .exports
+            .clone())
+    }
+
+    fn check_device_state(
+        &self,
+        _state: Option<&vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        features: u64,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
         self.state
             .lock()
             .expect("tracking state lock")
-            .notify_addrs
-            .push((pio_port, mmio_addr));
+            .checked_features
+            .push(features);
+        self.refusal(RefusedStep::DeviceCheck)
+    }
+
+    fn restore_device_state(
+        &self,
+        state: Option<&vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        _physmap: &PhysMap,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
+        self.state
+            .lock()
+            .expect("tracking state lock")
+            .restored_device
+            .push(state.cloned());
+        self.refusal(RefusedStep::DeviceState)
     }
 
     fn reset(&self) {}
@@ -574,9 +625,7 @@ fn device_features_read() {
         ro.buf()[2],
         ro.buf()[3],
     ]);
-    // The legacy transport strips EVENT_IDX and INDIRECT_DESC from the
-    // offer, which leaves 0x42.
-    assert_eq!(val, 0x42);
+    assert_eq!(val, LEGACY_OFFERED);
 }
 
 #[test]
@@ -708,6 +757,7 @@ fn guest_features_masked_to_offered() {
     use vmm_core::common::{ReadOp, WriteOp};
     let dev = make_test_device();
 
+    // Write 0xFFFFFFFF, which must be masked to the offered features
     let wo = WriteOp::from_buf(&[0xFF, 0xFF, 0xFF, 0xFF]);
     dev.bar_rw(BarN::BAR0, 0x04, RWOp::Write(&wo));
 
@@ -719,7 +769,7 @@ fn guest_features_masked_to_offered() {
         ro.buf()[2],
         ro.buf()[3],
     ]);
-    assert_eq!(val, 0x42, "guest features should be masked to offered 0x42");
+    assert_eq!(val, LEGACY_OFFERED, "guest features masked to offered");
 }
 
 #[test]
@@ -758,6 +808,49 @@ fn device_config_offset_msix_constant() {
         bits::LEGACY_REG_DEVICE_CONFIG_MSIX - bits::LEGACY_REG_DEVICE_CONFIG,
         4,
     );
+}
+
+/// A legacy driver is offered INDIRECT_DESC and not EVENT_IDX, and a
+/// driver that asks for everything gets no more than that.
+#[test]
+fn legacy_offers_indirect_and_not_event_idx() {
+    let dev = make_test_device();
+    let offered = dev.bar_read(bits::LEGACY_REG_DEVICE_FEATURES, 4);
+    assert_ne!(offered & bits::VIRTIO_F_RING_INDIRECT_DESC_U32, 0);
+    assert_eq!(offered & bits::VIRTIO_F_RING_EVENT_IDX_U32, 0);
+
+    dev.bar_write(bits::LEGACY_REG_GUEST_FEATURES, u32::MAX, 4);
+    let vs = dev.virtio_state.lock().unwrap();
+    assert_eq!(vs.guest_features_u32(), offered);
+    assert!(vs.queues[0].indirect_supported());
+}
+
+/// A queue refuses indirect chains from a legacy driver that did not
+/// accept the feature.
+#[test]
+fn a_legacy_driver_may_decline_indirect() {
+    let dev = make_test_device();
+    dev.bar_write(bits::LEGACY_REG_GUEST_FEATURES, u32::MAX, 4);
+    assert!(dev.virtio_state.lock().unwrap().queues[0].indirect_supported());
+
+    dev.bar_write(bits::LEGACY_REG_GUEST_FEATURES, 0x42, 4);
+    let vs = dev.virtio_state.lock().unwrap();
+    assert_eq!(vs.guest_features_u32(), 0x42);
+    assert!(!vs.queues[0].indirect_supported());
+}
+
+/// A reset ends the negotiation, so the next driver's rings do not
+/// start with the last driver's ring features.
+#[test]
+fn a_reset_clears_the_ring_features() {
+    let dev = make_test_device();
+    dev.bar_write(bits::LEGACY_REG_GUEST_FEATURES, u32::MAX, 4);
+    assert!(dev.virtio_state.lock().unwrap().queues[0].indirect_supported());
+
+    dev.bar_write(bits::LEGACY_REG_DEVICE_STATUS, 0, 1);
+    let vs = dev.virtio_state.lock().unwrap();
+    assert_eq!(vs.guest_features_u32(), 0);
+    assert!(!vs.queues[0].indirect_supported());
 }
 
 /// The legacy layout follows the MSI-X enable bit, not the presence of
@@ -969,8 +1062,11 @@ fn device_features_write_ignored() {
         ro.buf()[2],
         ro.buf()[3],
     ]);
-    assert_eq!(val, 0x42, "device features should be read-only");
+    assert_eq!(val, LEGACY_OFFERED, "device features should be read-only");
 }
 
+mod handoff;
 mod modern;
+mod notify;
+mod route;
 mod wired;

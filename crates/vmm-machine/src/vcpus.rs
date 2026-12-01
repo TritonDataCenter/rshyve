@@ -165,8 +165,8 @@ pub struct VcpuSetup {
     pub boot_cpus: u32,
     /// Whether the boot path set `VM_CAP_HALT_EXIT`.
     pub vmexit_on_hlt: bool,
-    /// The table `apply_cpuid_table` programmed at boot, or `None` for
-    /// a pure host-passthrough VM that programmed nothing.
+    /// The table `apply_cpuid_table` programmed at boot, or `None`
+    /// where the boot vCPUs were left on the kernel's own CPUID.
     pub cpuid: Option<CpuidTable>,
 }
 
@@ -306,6 +306,18 @@ impl VcpuRegistry {
 
     pub fn is_online(&self, id: u32) -> bool {
         self.book.lock().expect(BOOK_POISONED).online.contains(&id)
+    }
+
+    /// The exit counters of every CPU added since boot, in id order.
+    /// The boot set's counters live on the fleet.
+    pub fn added_metrics(&self) -> Vec<(u32, Arc<VcpuMetrics>)> {
+        self.book
+            .lock()
+            .expect(BOOK_POISONED)
+            .metrics
+            .iter()
+            .map(|(id, metrics)| (*id, Arc::clone(metrics)))
+            .collect()
     }
 
     /// Bring one CPU online on the running VM.

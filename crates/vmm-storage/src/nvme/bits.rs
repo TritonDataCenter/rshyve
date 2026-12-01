@@ -4,8 +4,10 @@
 
 //! NVMe register, command, and data structure definitions.
 //!
-//! Layouts follow NVMe 1.0e. All multi-byte fields are little-endian,
-//! the x86 native byte order.
+//! The controller reports NVMe 1.4, as C bhyve does, and implements
+//! the part of it guests use; sections cited without a version are
+//! NVMe 1.0e. All multi-byte fields are little-endian, matching x86
+//! native byte order.
 
 // ── Controller register offsets (BAR0) ──────────────────────────
 
@@ -20,7 +22,8 @@ pub const REG_ASQ: usize = 0x28; // Admin Submission Queue Base (8 bytes)
 pub const REG_ACQ: usize = 0x30; // Admin Completion Queue Base (8 bytes)
 pub const REG_DOORBELL_BASE: usize = 0x1000; // Start of doorbell registers
 
-pub const NVME_VS_1_0: u32 = 0x0001_0000;
+/// NVMe version 1.4
+pub const NVME_VS_1_4: u32 = 0x0001_0400;
 
 // ── CAP register fields ────────────────────────────────────────
 
@@ -98,17 +101,43 @@ pub const ADMIN_OPC_IDENTIFY: u8 = 0x06;
 pub const ADMIN_OPC_ABORT: u8 = 0x08;
 pub const ADMIN_OPC_SET_FEATURES: u8 = 0x09;
 pub const ADMIN_OPC_GET_FEATURES: u8 = 0x0A;
+pub const ADMIN_OPC_ASYNC_EVENT_REQUEST: u8 = 0x0C;
+
+/// AERL in Identify Controller: the Asynchronous Event Requests the
+/// controller holds at once, 0-based.
+pub const AER_LIMIT: u8 = 0;
 
 // ── NVM I/O command opcodes ────────────────────────────────────
 
 pub const NVM_OPC_FLUSH: u8 = 0x00;
 pub const NVM_OPC_WRITE: u8 = 0x01;
 pub const NVM_OPC_READ: u8 = 0x02;
+pub const NVM_OPC_WRITE_ZEROES: u8 = 0x08;
+pub const NVM_OPC_DSM: u8 = 0x09;
+
+/// Write Zeroes CDW12: the blocks may be deallocated.
+pub const WZ_DEAC: u32 = 1 << 25;
+/// Dataset Management CDW11: deallocate the ranges.
+pub const DSM_AD: u32 = 1 << 2;
+/// Bytes of one Dataset Management range.
+pub const DSM_RANGE_BYTES: usize = 16;
+
+/// ONCS: Dataset Management and Write Zeroes.
+pub const ONCS_DSM: u16 = 1 << 2;
+pub const ONCS_WRITE_ZEROES: u16 = 1 << 3;
+
+/// DLFEAT: deallocated blocks read as zeros, and Write Zeroes takes the
+/// deallocate bit.
+pub const DLFEAT_ZEROES_DEAC: u8 = 0x09;
 
 // ── Identify CNS values ────────────────────────────────────────
 
 pub const IDENTIFY_CNS_NAMESPACE: u8 = 0x00;
 pub const IDENTIFY_CNS_CONTROLLER: u8 = 0x01;
+/// Active Namespace ID list, NVMe 1.1.
+pub const IDENTIFY_CNS_ACTIVE_NS_LIST: u8 = 0x02;
+/// Namespace Identification Descriptor list, NVMe 1.3.
+pub const IDENTIFY_CNS_NS_DESC_LIST: u8 = 0x03;
 
 // ── Log page identifiers, NVMe 1.0e section 5.10 ───────────────
 
@@ -128,6 +157,10 @@ pub const LOG_FIRMWARE_SIZE: usize = 512;
 /// Zero reads as absolute zero and puts some drivers into a thermal
 /// warning path.
 pub const LOG_SMART_TEMP_K: u16 = 300;
+
+/// The warning and critical temperature thresholds Identify Controller
+/// reports, in Kelvin, as C bhyve reports them.
+pub const TEMP_THRESHOLD_K: u16 = 0x157;
 
 /// Build log page `lid`, or `None` when this controller has no such log.
 pub fn build_log_page(lid: u8) -> Option<Vec<u8>> {
@@ -171,8 +204,14 @@ pub const SC_INVALID_FIELD: u16 = 0x0002;
 pub const SC_DATA_XFER_ERROR: u16 = 0x0004;
 pub const SC_INTERNAL_ERROR: u16 = 0x0006;
 pub const SC_INVALID_NS: u16 = 0x000B;
-/// I/O command set specific generic status, NVMe 1.4 figure 127.
+// I/O command set specific generic status.
+pub const SC_LBA_OUT_OF_RANGE: u16 = 0x0080;
+pub const SC_CAPACITY_EXCEEDED: u16 = 0x0081;
 pub const SC_WRITE_TO_RO_RANGE: u16 = 0x0082;
+
+// Media and data integrity errors, SCT=2.
+pub const SC_WRITE_FAULT: u16 = 0x0280;
+pub const SC_UNRECOVERED_READ: u16 = 0x0281;
 
 // Command specific status, NVMe 1.4 figure 128. Bits 10:8 carry the
 // status code type, so these read as SCT=1, SC=n.
@@ -180,10 +219,14 @@ pub const SC_CQ_INVALID: u16 = 0x0100;
 pub const SC_INVALID_QUEUE_ID: u16 = 0x0101;
 pub const SC_INVALID_QUEUE_SIZE: u16 = 0x0102;
 pub const SC_INVALID_INTR_VECTOR: u16 = 0x0108;
+pub const SC_AER_LIMIT_EXCEEDED: u16 = 0x0105;
 pub const SC_INVALID_LOG_PAGE: u16 = 0x0109;
 
 /// Do Not Retry flag in status
 pub const SC_DNR: u16 = 1 << 14;
+
+/// The widest status a CQE holds: bit 0 of the field is the phase tag.
+pub const CQE_STATUS_MAX: u16 = 0x7FFF;
 
 // ── Submission Queue Entry (64 bytes) ──────────────────────────
 
@@ -257,16 +300,34 @@ pub const PCI_PROGIF_NVME: u8 = 0x02;
 
 pub const IDENT_CTRL_SIZE: usize = 4096;
 
+/// Bytes in the Identify Controller SUBNQN field (bytes 768-1023).
+pub const SUBNQN_LEN: usize = 256;
+
+/// Where Identify Controller holds the fields a guest names a
+/// controller by.
+pub const IDENT_CTRL_SN: std::ops::Range<usize> = 4..24;
+pub const IDENT_CTRL_MN: std::ops::Range<usize> = 24..64;
+pub const IDENT_CTRL_FR: std::ops::Range<usize> = 64..72;
+pub const IDENT_CTRL_CNTLID: std::ops::Range<usize> = 78..80;
+pub const IDENT_CTRL_VER: std::ops::Range<usize> = 80..84;
+pub const IDENT_CTRL_SUBNQN: std::ops::Range<usize> = 768..768 + SUBNQN_LEN;
+
+/// CNTRLTYPE 1: an I/O controller.
+pub const CNTRLTYPE_IO: u8 = 1;
+
 /// Build an Identify Controller data structure.
 ///
 /// `cntlid` must be unique within the subsystem.
 pub fn build_identify_controller(
-    serial: &str,
+    serial: &[u8; 20],
+    subnqn: &[u8; SUBNQN_LEN],
     model: &str,
     firmware: &str,
     max_namespaces: u32,
     mdts: u8,
     cntlid: u16,
+    volatile_write_cache: bool,
+    oncs: u16,
 ) -> [u8; IDENT_CTRL_SIZE] {
     let mut data = [0u8; IDENT_CTRL_SIZE];
 
@@ -275,20 +336,25 @@ pub fn build_identify_controller(
     // PCI Subsystem Vendor ID (bytes 2-3)
     data[2..4].copy_from_slice(&PCI_VENDOR_ID.to_le_bytes());
 
-    // Serial Number (bytes 4-23, ASCII, space-padded)
-    let sn = format!("{:<20}", serial);
-    data[4..24].copy_from_slice(&sn.as_bytes()[..20]);
+    // Serial Number (bytes 4-23), padded by the caller
+    data[IDENT_CTRL_SN].copy_from_slice(serial);
 
     // Model Number (bytes 24-63, ASCII, space-padded)
     let mn = format!("{:<40}", model);
-    data[24..64].copy_from_slice(&mn.as_bytes()[..40]);
+    data[IDENT_CTRL_MN].copy_from_slice(&mn.as_bytes()[..40]);
 
     // Firmware Revision (bytes 64-71, ASCII, space-padded)
     let fr = format!("{:<8}", firmware);
-    data[64..72].copy_from_slice(&fr.as_bytes()[..8]);
+    data[IDENT_CTRL_FR].copy_from_slice(&fr.as_bytes()[..8]);
 
     // CNTLID - Controller ID (bytes 78-79)
-    data[78..80].copy_from_slice(&cntlid.to_le_bytes());
+    data[IDENT_CTRL_CNTLID].copy_from_slice(&cntlid.to_le_bytes());
+
+    // VER - Version (bytes 80-83), the value the VS register reports
+    data[IDENT_CTRL_VER].copy_from_slice(&NVME_VS_1_4.to_le_bytes());
+
+    // CNTRLTYPE - Controller Type (byte 111)
+    data[111] = CNTRLTYPE_IO;
 
     // MDTS - Maximum Data Transfer Size (byte 77)
     data[77] = mdts;
@@ -296,6 +362,24 @@ pub fn build_identify_controller(
     // OACS - Optional Admin Command Support (bytes 256-257)
     // 0 = no optional admin commands
     data[256..258].copy_from_slice(&0u16.to_le_bytes());
+
+    // AERL - Asynchronous Event Request Limit (byte 259)
+    data[259] = AER_LIMIT;
+
+    // WCTEMP and CCTEMP - Warning and Critical Composite Temperature
+    // Thresholds (bytes 266-269), which NVMe 1.2 and later require.
+    // C bhyve's 343 K, above the temperature the SMART log reports.
+    data[266..268].copy_from_slice(&TEMP_THRESHOLD_K.to_le_bytes());
+    data[268..270].copy_from_slice(&TEMP_THRESHOLD_K.to_le_bytes());
+
+    // SANICAP - Sanitize Capabilities (bytes 328-331). No Sanitize
+    // command, so 0h, NODMMAS included, as NVMe 1.4c requires. C bhyve
+    // reports NODMMAS 01b.
+    data[328..332].copy_from_slice(&0u32.to_le_bytes());
+
+    // SUBNQN - NVM Subsystem NVMe Qualified Name (bytes 768-1023),
+    // NUL-padded by the caller
+    data[IDENT_CTRL_SUBNQN].copy_from_slice(subnqn);
 
     // SQES - Submission Queue Entry Size (byte 512)
     // Required = 6 (64 bytes), Maximum = 6
@@ -305,12 +389,15 @@ pub fn build_identify_controller(
     // Required = 4 (16 bytes), Maximum = 4
     data[513] = (CQE_SIZE_LOG2 as u8) | ((CQE_SIZE_LOG2 as u8) << 4);
 
+    // ONCS - Optional NVM Command Support (bytes 520-521)
+    data[520..522].copy_from_slice(&oncs.to_le_bytes());
+
     // NN - Number of Namespaces (bytes 516-519)
     data[516..520].copy_from_slice(&max_namespaces.to_le_bytes());
 
     // VWC - Volatile Write Cache (byte 525)
     // Bit 0 = volatile write cache present
-    data[525] = 1;
+    data[525] = u8::from(volatile_write_cache);
 
     data
 }
@@ -319,11 +406,31 @@ pub fn build_identify_controller(
 
 pub const IDENT_NS_SIZE: usize = 4096;
 
+/// Where Identify Namespace holds the NGUID (bytes 104-119).
+pub const IDENT_NS_NGUID: std::ops::Range<usize> = 104..120;
+
+/// Where Identify Namespace holds the EUI64 (bytes 120-127).
+pub const IDENT_NS_EUI64: std::ops::Range<usize> = 120..128;
+
+/// The physical block and best write size a namespace reports, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NsHints {
+    /// The atomic unit and preferred write, deallocate granularity and
+    /// alignment.
+    pub physical_bytes: u32,
+    /// The optimal write size.
+    pub optimal_write_bytes: u32,
+}
+
 /// Build an Identify Namespace data structure.
 pub fn build_identify_namespace(
     total_blocks: u64,
     block_size: u32,
     read_only: bool,
+    hints: Option<NsHints>,
+    deallocate: bool,
+    nguid: [u8; 16],
+    eui64: [u8; 8],
 ) -> [u8; IDENT_NS_SIZE] {
     let mut data = [0u8; IDENT_NS_SIZE];
 
@@ -352,12 +459,99 @@ pub fn build_identify_namespace(
     let lbads = block_size.trailing_zeros() as u8; // e.g., 512 → 9, 4096 → 12
     data[128..132].copy_from_slice(&(u32::from(lbads) << 16).to_le_bytes());
 
+    if deallocate {
+        data[33] = DLFEAT_ZEROES_DEAC;
+    }
+
+    // NGUID and EUI64, written as the caller orders them
+    data[IDENT_NS_NGUID].copy_from_slice(&nguid);
+    data[IDENT_NS_EUI64].copy_from_slice(&eui64);
+    if let Some(h) = hints {
+        // 0-based counts of logical blocks.
+        let lbas = |bytes: u32| {
+            u16::try_from((bytes / block_size.max(1)).max(1) - 1)
+                .unwrap_or(u16::MAX)
+                .to_le_bytes()
+        };
+        let phys = lbas(h.physical_bytes);
+        // NSFEAT bit 1: NAWUN, NAWUPF and NACWU hold; bit 4: NPWG to NOWS.
+        data[24] = (1 << 1) | (1 << 4);
+        // NAWUN, NAWUPF; NACWU stays 0.
+        data[34..36].copy_from_slice(&phys);
+        data[36..38].copy_from_slice(&phys);
+        // NABSN, NABSPF: atomic writes do not cross a physical block;
+        // NABO stays 0.
+        data[40..42].copy_from_slice(&phys);
+        data[44..46].copy_from_slice(&phys);
+        // NPWG, NPWA, NPDG, NPDA, NOWS.
+        data[64..66].copy_from_slice(&phys);
+        data[66..68].copy_from_slice(&phys);
+        data[68..70].copy_from_slice(&phys);
+        data[70..72].copy_from_slice(&phys);
+        data[72..74].copy_from_slice(&lbas(h.optimal_write_bytes));
+    }
+
+    data
+}
+
+// ── Identify lists (4096 bytes) ─────────────────────────────────
+
+pub const IDENT_LIST_SIZE: usize = 4096;
+
+/// The one namespace a controller has.
+pub const NSID_ONLY: u32 = 1;
+
+/// NSIDs FFFFFFFEh and up: reserved, and the broadcast value.
+pub const NSID_RESERVED_MIN: u32 = 0xFFFF_FFFE;
+
+/// Build an Active Namespace ID list: the active NSIDs above `after`,
+/// ascending, the rest zero.
+pub fn build_active_ns_list(after: u32) -> [u8; IDENT_LIST_SIZE] {
+    let mut data = [0u8; IDENT_LIST_SIZE];
+    if after < NSID_ONLY {
+        data[0..4].copy_from_slice(&NSID_ONLY.to_le_bytes());
+    }
+    data
+}
+
+/// Build a Namespace Identification Descriptor list for the namespace
+/// `ns_ident` describes: a descriptor for its EUI-64 and one for its
+/// NGUID, each only if it is not zero, then zeros.
+pub fn build_ns_desc_list(
+    ns_ident: &[u8; IDENT_NS_SIZE],
+) -> [u8; IDENT_LIST_SIZE] {
+    /// NIDT 1: IEEE Extended Unique Identifier.
+    const NIDT_EUI64: u8 = 1;
+    /// NIDT 2: Namespace Globally Unique Identifier.
+    const NIDT_NGUID: u8 = 2;
+    let ids = [
+        (NIDT_EUI64, &ns_ident[IDENT_NS_EUI64]),
+        (NIDT_NGUID, &ns_ident[IDENT_NS_NGUID]),
+    ];
+    let mut data = [0u8; IDENT_LIST_SIZE];
+    let mut at = 0;
+    for (nidt, id) in ids {
+        if id.iter().all(|&b| b == 0) {
+            continue;
+        }
+        // NIDT, NIDL, two reserved bytes, then the identifier.
+        data[at] = nidt;
+        data[at + 1] = id.len() as u8;
+        data[at + 4..at + 4 + id.len()].copy_from_slice(id);
+        at += 4 + id.len();
+    }
     data
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serial(text: &str) -> [u8; 20] {
+        let mut sn = [b' '; 20];
+        sn[..text.len()].copy_from_slice(text.as_bytes());
+        sn
+    }
 
     #[test]
     fn sqe_cqe_sizes() {
@@ -369,32 +563,141 @@ mod tests {
 
     #[test]
     fn identify_controller_cntlid_survives_a_one_character_serial() {
-        let data = build_identify_controller("X", "VMM NVMe", "1.0", 1, 5, 7);
+        let data = build_identify_controller(
+            &serial("X"),
+            &[0; SUBNQN_LEN],
+            "VMM NVMe",
+            "1.0",
+            1,
+            5,
+            7,
+            true,
+            0,
+        );
         let cntlid = u16::from_le_bytes(data[78..80].try_into().unwrap());
         assert_eq!(cntlid, 7);
     }
 
+    /// NVMe 1.2 and later need both thresholds; C bhyve reports 343 K
+    /// for each. The SMART log's composite temperature stays below.
+    #[test]
+    fn identify_controller_reports_temperature_thresholds() {
+        let data = build_identify_controller(
+            &serial("X"),
+            &[0; SUBNQN_LEN],
+            "VMM NVMe",
+            "1.0",
+            1,
+            5,
+            7,
+            true,
+            0,
+        );
+        let wctemp = u16::from_le_bytes([data[266], data[267]]);
+        let cctemp = u16::from_le_bytes([data[268], data[269]]);
+        assert_eq!((wctemp, cctemp), (0x157, 0x157));
+        assert!(LOG_SMART_TEMP_K < wctemp);
+    }
+
     #[test]
     fn identify_controller_serial() {
-        let data =
-            build_identify_controller("SN001", "VMM NVMe", "1.0", 1, 5, 2);
+        let data = build_identify_controller(
+            &serial("SN001"),
+            &[0; SUBNQN_LEN],
+            "VMM NVMe",
+            "1.0",
+            1,
+            5,
+            2,
+            true,
+            0,
+        );
         let sn = std::str::from_utf8(&data[4..24]).unwrap();
         assert!(sn.starts_with("SN001"));
     }
 
     #[test]
     fn identify_namespace_capacity() {
-        let data = build_identify_namespace(1000, 512, false);
+        let data = build_identify_namespace(
+            1000, 512, false, None, false, [0; 16], [0; 8],
+        );
         let nsze = u64::from_le_bytes(data[0..8].try_into().unwrap());
         assert_eq!(nsze, 1000);
     }
 
     #[test]
     fn identify_namespace_block_size() {
-        let data = build_identify_namespace(1000, 4096, false);
+        let data = build_identify_namespace(
+            1000, 4096, false, None, false, [0; 16], [0; 8],
+        );
         let lbaf0 = u32::from_le_bytes(data[128..132].try_into().unwrap());
         let lbads = (lbaf0 >> 16) & 0xFF;
         assert_eq!(lbads, 12); // log2(4096) = 12
+    }
+
+    fn u16_at(d: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([d[at], d[at + 1]])
+    }
+
+    #[test]
+    fn a_512e_namespace_reports_its_4k_physical_block() {
+        let hints = NsHints {
+            physical_bytes: 4096,
+            optimal_write_bytes: 32 * 4096,
+        };
+        let d = build_identify_namespace(
+            1000,
+            512,
+            false,
+            Some(hints),
+            true,
+            [0; 16],
+            [0; 8],
+        );
+        assert_eq!(d[24], 0x12);
+        assert_eq!(d[33], 0x09);
+        for at in [34, 36, 40, 44, 64, 66, 68, 70] {
+            assert_eq!(u16_at(&d, at), 7, "byte {at}");
+        }
+        assert_eq!(u16_at(&d, 38), 0);
+        assert_eq!(u16_at(&d, 42), 0);
+        assert_eq!(u16_at(&d, 72), 255);
+        let lbaf0 = u32::from_le_bytes(d[128..132].try_into().unwrap());
+        assert_eq!((lbaf0 >> 16) & 0xff, 9);
+        // 4Kn: one block is the unit, so the 0-based counts are 0.
+        let d = build_identify_namespace(
+            1000,
+            4096,
+            false,
+            Some(hints),
+            false,
+            [0; 16],
+            [0; 8],
+        );
+        assert_eq!((d[24], d[33]), (0x12, 0));
+        assert_eq!(u16_at(&d, 36), 0);
+        assert_eq!(u16_at(&d, 72), 31);
+        // No hints: none of it.
+        let d = build_identify_namespace(
+            1000, 512, false, None, false, [0; 16], [0; 8],
+        );
+        assert!(d[24..74].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn oncs_is_reported() {
+        let d = build_identify_controller(
+            &serial("S"),
+            &[0; SUBNQN_LEN],
+            "M",
+            "1.0",
+            1,
+            5,
+            2,
+            false,
+            ONCS_DSM | ONCS_WRITE_ZEROES,
+        );
+        assert_eq!(u16_at(&d, 520), 0x0c);
     }
 
     #[test]

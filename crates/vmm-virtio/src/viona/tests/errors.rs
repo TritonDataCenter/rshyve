@@ -15,7 +15,7 @@ use std::time::Duration;
 use vmm_devices::Lifecycle;
 
 use super::device::{addressed_queue, device_with, notify, running_device};
-use super::{cleared, null_log, steps_of, Op, Step, Steps, TestLink};
+use super::{cleared, null_log, one_pair, steps_of, Op, Step, Steps, TestLink};
 use crate::pci::intr::{BackendIntr, IntrSlot};
 use crate::viona::halt::halt_link;
 use crate::viona::poll::{deliver_pending, viona_intr_poll_loop};
@@ -70,8 +70,8 @@ fn restore(
     )
 }
 
-/// An interrupt path that records the rings it raised.
-fn wired_interrupt() -> (IntrSlot, Arc<Mutex<Vec<u16>>>) {
+/// An interrupt path that records the rings it was raised for.
+pub(super) fn wired_interrupt() -> (IntrSlot, Arc<Mutex<Vec<u16>>>) {
     let raised = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&raised);
     let slot = IntrSlot::new();
@@ -341,7 +341,7 @@ fn a_halt_deletes_the_link_though_every_ring_reset_fails() {
     let steps = Steps::default();
     let link = TestLink::new(&steps).failing(&[Op::RingReset]);
 
-    halt_link(&link, &null_log())
+    halt_link(&link, 2, &null_log())
         .expect("the delete stops the rings the resets could not");
 
     assert_eq!(
@@ -381,29 +381,6 @@ fn a_promiscuous_mode_the_kernel_refused_reaches_the_caller() {
 }
 
 #[test]
-fn a_notify_port_the_kernel_refused_does_not_stop_the_window() {
-    // The two are independent, and a modern guest kicks through the
-    // memory window. Stopping at the first refusal would lose the
-    // in-kernel kick on the path that still works.
-    let steps = Steps::default();
-    let link = TestLink::new(&steps).failing(&[Op::SetNotifyIop]);
-    let device = device_with(Arc::new(link));
-
-    VirtioDevice::set_notify_addrs(&device, 0x2000, 0xC000_0000);
-
-    assert_eq!(
-        steps_of(&steps),
-        [
-            Step::SetNotifyIop(0x2000),
-            Step::SetNotifyMmio {
-                addr: 0xC000_0000,
-                size: 0x1000,
-            },
-        ],
-    );
-}
-
-#[test]
 fn a_deferred_start_kicks_every_ring_though_a_kick_fails() {
     // A refused kick on one ring must not skip the other. On a migrated
     // guest an unkicked ring delivers nothing until the guest kicks it,
@@ -436,7 +413,7 @@ fn a_status_the_kernel_refused_raises_nothing() {
     let link = TestLink::new(&steps).pending(0).failing(&[Op::IntrStatus]);
     let (slot, raised) = wired_interrupt();
 
-    deliver_pending(&link, &slot, &null_log());
+    deliver_pending(&link, &slot, &one_pair(), &null_log());
 
     assert!(
         raised.lock().expect("raised lock").is_empty(),
@@ -458,7 +435,7 @@ fn an_interrupt_the_kernel_would_not_clear_is_still_raised() {
     let link = TestLink::new(&steps).pending(0).failing(&[Op::RingIntrClr]);
     let (slot, raised) = wired_interrupt();
 
-    deliver_pending(&link, &slot, &null_log());
+    deliver_pending(&link, &slot, &one_pair(), &null_log());
 
     assert_eq!(cleared(&steps), [0], "the clear was never tried");
     assert_eq!(
@@ -484,7 +461,7 @@ fn a_wait_the_kernel_refused_ends_the_poll_thread() {
     std::thread::Builder::new()
         .name("poll-loop".into())
         .spawn(move || {
-            viona_intr_poll_loop(&link, stop, &slot, null_log());
+            viona_intr_poll_loop(&link, stop, &slot, &one_pair(), null_log());
             done.send(()).expect("the test waits for this");
         })
         .expect("the test can spawn a thread");

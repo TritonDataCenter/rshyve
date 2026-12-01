@@ -30,7 +30,7 @@ fn enable_sets_rdy_and_identify_lands_through_prp1_and_prp2() {
     assert_eq!(h.msi_count(), 1, "one MSI for the admin CQ");
 
     let first = h.read_guest(prp1, 0x800);
-    assert_eq!(&first[4..24], b"TRITON-NVME-0001    ");
+    assert_eq!(&first[4..24], b"NVME-1-0            ");
     assert_eq!(first[77], MDTS_LOG2_PAGES);
     assert_eq!(
         first[512],
@@ -247,6 +247,136 @@ fn create_io_queue_past_the_allocation_is_rejected() {
 }
 
 #[test]
+fn more_sqs_than_cqs_can_all_be_created() {
+    // Windows' stornvme asks for 8 SQs on 4 CQs. Holding both counts
+    // to the smaller one refused SQ 5 to 8, and the driver failed to
+    // start: INACCESSIBLE_BOOT_DEVICE on an NVMe boot disk.
+    let mut h = Harness::new();
+    h.enable();
+    let granted = 7 | (3 << 16);
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_SET_FEATURES,
+        cdw10: u32::from(FEAT_NUM_QUEUES),
+        cdw11: granted,
+        ..Sqe::default()
+    });
+    assert_eq!((cqe.status(), cqe.dw0), (Status::SUCCESS, granted));
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_GET_FEATURES,
+        cdw10: u32::from(FEAT_NUM_QUEUES),
+        ..Sqe::default()
+    });
+    assert_eq!((cqe.status(), cqe.dw0), (Status::SUCCESS, granted));
+
+    let size = u32::from(IO_QDEPTH - 1) << 16;
+    let create_cq = |h: &mut Harness, qid: u32| {
+        h.admin(Sqe {
+            opcode: ADMIN_OPC_CREATE_IO_CQ,
+            prp1: CQ1 + u64::from(qid) * 0x1000,
+            cdw10: qid | size,
+            cdw11: (1 << 16) | CQ_IEN | CQ_PC,
+            ..Sqe::default()
+        })
+        .status()
+    };
+    let create_sq = |h: &mut Harness, qid: u32| {
+        h.admin(Sqe {
+            opcode: ADMIN_OPC_CREATE_IO_SQ,
+            prp1: SQ1 + u64::from(qid) * 0x1000,
+            cdw10: qid | size,
+            cdw11: ((((qid - 1) % 4) + 1) << 16) | CQ_PC,
+            ..Sqe::default()
+        })
+        .status()
+    };
+    for qid in 1..=4 {
+        assert_eq!(create_cq(&mut h, qid), Status::SUCCESS, "CQ {qid}");
+    }
+    assert_eq!(
+        create_cq(&mut h, 5),
+        Status::of(SC_INVALID_QUEUE_ID | SC_DNR),
+        "only four CQs were granted"
+    );
+    for qid in 1..=8 {
+        assert_eq!(create_sq(&mut h, qid), Status::SUCCESS, "SQ {qid}");
+    }
+    assert_eq!(
+        create_sq(&mut h, 9),
+        Status::of(SC_INVALID_QUEUE_ID | SC_DNR),
+        "only eight SQs were granted"
+    );
+}
+
+fn aer() -> Sqe {
+    Sqe {
+        opcode: ADMIN_OPC_ASYNC_EVENT_REQUEST,
+        ..Sqe::default()
+    }
+}
+
+#[test]
+fn an_async_event_request_is_held_without_a_completion() {
+    // Windows resubmits an AER the moment it completes. Failing it with
+    // Invalid Opcode pinned a vCPU on the admin queue.
+    let mut h = Harness::new();
+    h.enable();
+    h.submit_admin(aer());
+    assert_ne!(h.next_admin_cqe().phase, h.admin_phase, "no completion");
+
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_GET_FEATURES,
+        cdw10: u32::from(FEAT_NUM_QUEUES),
+        ..Sqe::default()
+    });
+    assert_eq!(cqe.status(), Status::SUCCESS, "the queue moves on");
+}
+
+#[test]
+fn an_async_event_request_past_the_limit_is_refused() {
+    let mut h = Harness::new();
+    h.enable();
+    for _ in 0..=AER_LIMIT {
+        h.submit_admin(aer());
+    }
+    let cqe = h.admin(aer());
+    assert_eq!(cqe.status(), Status::of(SC_AER_LIMIT_EXCEEDED));
+}
+
+#[test]
+fn a_controller_reset_drops_the_held_requests() {
+    let mut h = Harness::new();
+    h.enable();
+    for _ in 0..=AER_LIMIT {
+        h.submit_admin(aer());
+    }
+    h.reg_write32(REG_CC, 0);
+    h.enable();
+    for _ in 0..=AER_LIMIT {
+        h.submit_admin(aer());
+    }
+    let cqe = h.admin(aer());
+    assert_eq!(
+        cqe.status(),
+        Status::of(SC_AER_LIMIT_EXCEEDED),
+        "the new controller holds a full set, and no more"
+    );
+}
+
+#[test]
+fn identify_reports_the_aer_limit() {
+    let mut h = Harness::new();
+    h.enable();
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_IDENTIFY,
+        prp1: 0x20000,
+        cdw10: u32::from(IDENTIFY_CNS_CONTROLLER),
+        ..Sqe::default()
+    });
+    assert_eq!(cqe.status(), Status::SUCCESS);
+    assert_eq!(h.read_guest(0x20000 + 259, 1), [AER_LIMIT]);
+}
+
+#[test]
 fn create_io_sq_naming_the_admin_cq_is_rejected() {
     let mut h = Harness::new();
     h.enable();
@@ -296,10 +426,42 @@ fn num_queues_max_request_stays_nonzero() {
 
     let allocated = (MAX_IO_QUEUES as u32) - 1;
     assert_eq!(set_result, (SC_SUCCESS, allocated | (allocated << 16)));
-    assert_eq!(state.num_io_queues, MAX_IO_QUEUES as u16);
-    assert_ne!(state.num_io_queues, 0);
+    assert_eq!(state.num_io_sqs, MAX_IO_QUEUES as u16);
+    assert_eq!(state.num_io_cqs, MAX_IO_QUEUES as u16);
     assert_eq!(
-        NvmeController::admin_get_features(&state, u32::from(FEAT_NUM_QUEUES),),
+        NvmeController::admin_get_features(
+            &state,
+            u32::from(FEAT_NUM_QUEUES),
+            0
+        ),
         set_result
     );
+}
+
+/// Get Features Temperature Threshold for `cdw11`'s sensor and
+/// threshold type: the status and the threshold in Kelvin.
+fn temperature_threshold(h: &mut Harness, cdw11: u32) -> (Status, u32) {
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_GET_FEATURES,
+        cdw10: u32::from(FEAT_TEMP_THRESHOLD),
+        cdw11,
+        ..Sqe::default()
+    });
+    (cqe.status(), cqe.dw0)
+}
+
+/// Linux shows the over and under thresholds as the disk's maximum and
+/// minimum. The over threshold is the WCTEMP Identify reports; 0 K
+/// read as -273.15 C.
+#[test]
+fn the_temperature_thresholds_are_the_ones_identify_reports() {
+    const UNDER: u32 = 1 << 20;
+    let mut h = Harness::new();
+    h.enable();
+    let over = temperature_threshold(&mut h, 0);
+    assert_eq!(over, (Status::SUCCESS, u32::from(TEMP_THRESHOLD_K)));
+    assert_eq!(temperature_threshold(&mut h, UNDER), (Status::SUCCESS, 0));
+    // The composite temperature is the one sensor this controller has.
+    let (status, _) = temperature_threshold(&mut h, 1 << 16);
+    assert_eq!(status, Status::of(SC_INVALID_FIELD | SC_DNR));
 }

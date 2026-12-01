@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::testlog::CountingDrain;
 
 const INDIRECT_TABLE_GPA: u64 = 0x1000;
 
@@ -42,6 +43,37 @@ fn pop_avail_failing_lookup_does_not_advance_last_avail_idx() {
     let before = queue.last_avail_idx();
     assert_eq!(queue.pop_avail(&physmap), None);
     assert_eq!(queue.last_avail_idx(), before);
+}
+
+/// The default drain is capped on the entries it uses up. Capped on
+/// the heads it hands on, a ring of refused entries is never done.
+#[test]
+fn a_ring_of_refused_entries_stops_the_drain_at_its_cap() {
+    const BASE: u64 = 0x10000;
+    const SIZE: u16 = 8;
+    let physmap = PhysMap::new_anon(BASE, 0x3000).expect("guest memory");
+    let mut queue = VirtQueue::new(SIZE);
+    queue.set_addr_modern(BASE, BASE + 0x1000, BASE + 0x2000);
+    let put = |offset: u64, value: u16| {
+        physmap
+            .lookup(BASE + 0x1000 + offset, 2)
+            .expect("mapped avail ring")
+            .write::<u16>(&value)
+            .expect("write avail ring");
+    };
+    for slot in 0..SIZE {
+        put(4 + 2 * u64::from(slot), SIZE);
+    }
+    // Three rings' worth, as a second vCPU would keep adding.
+    put(2, 3 * SIZE);
+
+    let mut handed = 0;
+    let popped = queue.drain_avail(&physmap, usize::from(SIZE), |_, _| {
+        handed += 1;
+    });
+
+    assert_eq!((popped, handed), (0, 0), "a refused head was handed on");
+    assert_eq!(queue.last_avail_idx(), SIZE, "the cap did not hold");
 }
 
 #[test]
@@ -584,23 +616,6 @@ fn a_ring_inside_guest_memory_still_pops() {
 
     assert_eq!(queue.pop_avail(&physmap), Some(0));
     assert_eq!(queue.last_avail_idx(), 1);
-}
-
-/// Counts records, so a test can show a guest cannot drive the log.
-struct CountingDrain(Arc<std::sync::atomic::AtomicUsize>);
-
-impl slog::Drain for CountingDrain {
-    type Ok = ();
-    type Err = slog::Never;
-
-    fn log(
-        &self,
-        _record: &slog::Record<'_>,
-        _values: &slog::OwnedKVList,
-    ) -> Result<(), slog::Never> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
 }
 
 /// The refusal is reported, and reported once: a guest that keeps

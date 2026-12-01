@@ -8,7 +8,7 @@ Propolis is the upstream reference: https://github.com/oxidecomputer/propolis
 ### Virtio devices
 - The `VirtioDevice` trait uses **u64** feature bits. The legacy transport truncates them to u32.
 - **Transitional PCI transport**: BAR0 (PIO) holds the legacy registers. BAR2 (MMIO, 16 KiB) holds the modern structures. PCI capabilities at 0x40 and above point to them. BAR4 (MMIO) holds the MSI-X table and PBA.
-- Devices include **EVENT_IDX** (bit 29) and **INDIRECT_DESC** (bit 28) in `device_features()`. The legacy transport (`pci/legacy.rs`) strips both. Modern (VERSION_1) guests get them. Viona strips EVENT_IDX because the kernel handles its rings.
+- Devices include **EVENT_IDX** (bit 29) and **INDIRECT_DESC** (bit 28) in `device_features()`. The legacy transport (`pci/legacy.rs`) strips EVENT_IDX and offers INDIRECT_DESC. Modern (VERSION_1) guests get both. Viona strips EVENT_IDX because the kernel handles its rings.
 - EVENT_IDX locations: the device reads `used_event` from the **avail ring**, and writes `avail_event` to the **used ring**. Do not swap them.
 - `collect_chain()` collects a descriptor chain, direct or indirect.
 - Asynchronous completions go through `VirtioCompletion`, one `Mutex<u16>` used-ring writer per queue (the Propolis pattern). virtio-blk creates one per queue on the first notification of that queue.

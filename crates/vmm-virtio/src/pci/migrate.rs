@@ -8,20 +8,22 @@
 //! This module owns the restore order. Each step depends on the one
 //! before it:
 //!
-//! 1. Config space first. Its BAR writes put the device back on the
-//!    PIO and MMIO buses. A queue programmed before them belongs to a
-//!    device that decodes nothing.
-//! 2. Features next, applied to every queue. A guest does this in the
-//!    feature register handler, which a restore does not call. A queue
-//!    without INDIRECT_DESC silently drops every indirect chain, and
-//!    all Linux virtio-blk I/O uses them.
-//! 3. Ring addresses and indices, then the MSI-X table. The backend
-//!    restores a ring only after both, because it programs hardware
-//!    from them.
-//! 4. An interrupt on each live queue, last. A driver whose rings are
-//!    caught up has nothing to poll for. Without the interrupt it
-//!    posts no new receive buffers, and the kernel viona driver drops
-//!    arriving packets with "no_space".
+//! 0. The device's own state, which the device checks whole before it
+//!    takes any of it. It reads nothing the steps below program.
+//! 1. Config space first. The BAR writes it replays are what put the
+//!    device back on the PIO and MMIO buses. A queue programmed
+//!    before them belongs to a device that decodes nothing.
+//! 2. Features next, pushed into every queue. A guest does this in the
+//!    feature register handler, and a restore does not go through that
+//!    handler. A queue that never learns INDIRECT_DESC drops every
+//!    indirect chain in silence, which is all Linux virtio-blk I/O.
+//! 3. Ring addresses and indices, then the MSI-X table. The backend is
+//!    told to restore a ring only after both, because it programs
+//!    hardware from them.
+//! 4. An interrupt on each live queue, last. A driver that comes back
+//!    with its rings caught up has nothing to poll for. Without the
+//!    wake it posts no new receive buffers, and the kernel viona
+//!    driver drops arriving packets with "no_space".
 //!
 //! Every queue field is checked before any field is applied. The peer
 //! is not authenticated, so a payload the destination cannot hold must
@@ -34,7 +36,6 @@ use vmm_devices::lifecycle::{
     DeviceStateError, MigratePciState, VirtioMigrateQueue, VirtioMigrateState,
 };
 use vmm_devices::pci::device::replay_migrate_pci_state;
-use vmm_devices::pci::BarN;
 
 use super::bits;
 use super::{VirtioDevice, VirtioPciDevice};
@@ -49,7 +50,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             .lock()
             .expect("pci lock")
             .bar_replay_writes(&state.bar_addrs);
-        replay_migrate_pci_state(self, &writes, state.command);
+        replay_migrate_pci_state(self, &writes, state);
     }
 
     /// Snapshot the register file the driver programmed and every queue
@@ -121,6 +122,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             pci: self.pci_state.lock().expect("pci lock").migrate_state(),
             msix: self.msix.as_ref().map(|msix| msix.export_state()),
             queues,
+            device: self.device.export_device_state()?,
         })
     }
 
@@ -146,6 +148,13 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 },
             )));
         }
+        if let (Some(msix), Some(table)) = (self.msix.as_ref(), &state.msix) {
+            msix.check_import_state(table).map_err(|error| {
+                DeviceStateError::invalid(format!("MSI-X table: {error}"))
+            })?;
+        }
+        self.device
+            .check_device_state(state.device.as_ref(), state.features)?;
         check_vector("config", state.config_msix_vector, table_len)?;
 
         let vs = self.virtio_state.lock().expect("virtio lock");
@@ -220,6 +229,10 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         state: &VirtioMigrateState,
     ) -> Result<(), DeviceStateError> {
         self.check_migrate_state(state)?;
+        // The device checks its own state whole before it takes it, so
+        // a payload it refuses fails here with nothing yet applied.
+        self.device
+            .restore_device_state(state.device.as_ref(), &self.physmap)?;
         self.restore_migrate_pci_state(&state.pci);
 
         let mut vs = self.virtio_state.lock().expect("virtio lock");
@@ -255,9 +268,14 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 qs.avail_addr,
                 qs.used_addr,
             );
-            // set_addr_modern zeroes the cursors. The guest continues
-            // from the source's cursors.
-            vs.queues[idx].set_last_avail_idx(qs.avail_idx);
+            // set_addr_modern zeroes the cursors; the guest continues
+            // from where the source left them.
+            let avail_idx = if self.device.holds_chains(qs.queue_idx) {
+                qs.used_idx
+            } else {
+                qs.avail_idx
+            };
+            vs.queues[idx].set_last_avail_idx(avail_idx);
             vs.queues[idx].set_shadow_used_idx(qs.used_idx);
             if idx < vs.queue_desc.len() {
                 vs.queue_desc[idx] = qs.desc_addr;
@@ -293,6 +311,11 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             })?;
         }
 
+        // The BAR replay above gave the backend its notify addresses,
+        // so the hook is in place before any ring is restored and the
+        // backend does not have to stop rings to set it.
+        self.sync_notify_hook();
+
         for qs in &state.queues {
             if !qs.live {
                 continue;
@@ -311,21 +334,6 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             )?;
         }
 
-        let (bar0_port, bar2_addr) = self.notify_bases();
-        if bar0_port != 0 || bar2_addr != 0 {
-            let notify_pio = if bar0_port != 0 {
-                bar0_port + bits::LEGACY_REG_QUEUE_NOTIFY
-            } else {
-                0
-            };
-            let notify_mmio = if bar2_addr != 0 {
-                bar2_addr + bits::MODERN_BAR_NOTIFY_OFFSET as u64
-            } else {
-                0
-            };
-            self.device.set_notify_addrs(notify_pio, notify_mmio);
-        }
-
         // Rings, vectors and notification addresses are all programmed.
         self.device.start_poll_deferred();
 
@@ -336,38 +344,28 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 self.raise_queue_interrupt_current(qs.queue_idx);
             }
         }
+        for qs in &state.queues {
+            if qs.live && self.device.holds_chains(qs.queue_idx) {
+                if let Some(vs) = self.lock_for_write() {
+                    self.notify(vs, qs.queue_idx);
+                }
+            }
+        }
         Ok(())
     }
 
-    /// The MSI-X address and data for a vector, from the restored
-    /// table. `(0, 0)` when the queue has no vector.
+    /// The MSI-X address and data a restored ring gives the kernel,
+    /// after the table has been restored. `(0, 0)` when the queue has
+    /// no vector or the guest holds it masked: a kernel device sends
+    /// whatever it is given.
     fn msix_entry(&self, vector: u16) -> (u64, u32) {
         if vector == bits::VIRTIO_MSI_NO_VECTOR {
             return (0, 0);
         }
-        match self.msix.as_ref() {
-            Some(msix) => {
-                let (addr, data) = msix.read_entry(vector);
-                (addr, data as u32)
-            }
-            None => (0, 0),
-        }
-    }
-
-    /// The PIO port and MMIO base of the notification registers.
-    fn notify_bases(&self) -> (u16, u64) {
-        let pci = self.pci_state.lock().expect("pci lock");
-        let bar0_port = pci
-            .bars()
-            .get(BarN::BAR0)
-            .and_then(|(def, addr)| def.is_pio().then_some(addr as u16))
-            .unwrap_or(0);
-        let bar2_addr = pci
-            .bars()
-            .get(BarN::BAR2)
-            .and_then(|(def, addr)| def.is_mmio().then_some(addr))
-            .unwrap_or(0);
-        (bar0_port, bar2_addr)
+        self.msix
+            .as_ref()
+            .and_then(|msix| msix.route(vector))
+            .map_or((0, 0), |(addr, data)| (addr, data as u32))
     }
 }
 

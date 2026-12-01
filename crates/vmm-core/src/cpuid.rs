@@ -5,11 +5,12 @@
 //! The CPUID table a VM programs through `VM_SET_CPUID`.
 //!
 //! The kernel's own CPUID handling (`vmm_cpuid.c`, the legacy path)
-//! rewrites the leaves that depend on the VM: the APIC IDs, the
-//! topology counts and the XSAVE limits. It does none of that for an
-//! explicit table, so this module has to. The table is built once from
-//! the host, with the topology of this VM in it, and every vCPU gets
-//! a copy with its own APIC ID.
+//! hides the features it does not let a guest use and rewrites the
+//! leaves that depend on the VM: the APIC IDs, the topology counts and
+//! the XSAVE limits. It does none of that for an explicit table. So
+//! the table is built once from the kernel's own answers for this VM,
+//! with the topology and cache sharing of this VM in it, and every
+//! vCPU gets a copy with its own APIC ID.
 //!
 //! A baseline other than `Host` also masks the features above it, for
 //! migration between hosts of different generations.
@@ -59,18 +60,26 @@ type Regs = (u32, u32, u32, u32);
 /// A source of CPUID answers, so a table can be built from a recorded
 /// host in tests.
 pub trait CpuidSource {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> Regs;
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> std::io::Result<Regs>;
+}
 
-    /// The XCR0 bits the host itself has enabled, or `None` where that
-    /// cannot be read. The kernel only lets a guest use those.
-    fn enabled_xcr0(&self) -> Option<u64>;
+/// What the kernel's own CPUID handling answers a vCPU of this VM.
+///
+/// Every vCPU gets the same answers but for its APIC ID, so vCPU 0
+/// stands for all of them.
+pub struct KernelCpu<'a>(pub &'a VmmHdl);
+
+impl CpuidSource for KernelCpu<'_> {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> std::io::Result<Regs> {
+        self.0.legacy_cpuid(0, leaf, subleaf)
+    }
 }
 
 /// The CPU this process runs on.
 pub struct HostCpu;
 
-impl CpuidSource for HostCpu {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> Regs {
+impl HostCpu {
+    pub fn query(leaf: u32, subleaf: u32) -> Regs {
         #[cfg(target_arch = "x86_64")]
         {
             let r = std::arch::x86_64::__cpuid_count(leaf, subleaf);
@@ -80,23 +89,6 @@ impl CpuidSource for HostCpu {
         {
             let _ = (leaf, subleaf);
             (0, 0, 0, 0)
-        }
-    }
-
-    fn enabled_xcr0(&self) -> Option<u64> {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let (_, _, ecx1, _) = self.cpuid(1, 0);
-            if ecx1 & LEAF1_ECX_OSXSAVE == 0 {
-                return None;
-            }
-            // SAFETY: XGETBV(0) only faults when CR4.OSXSAVE is clear,
-            // and the OSXSAVE bit above says the OS has set it.
-            Some(unsafe { std::arch::x86_64::_xgetbv(0) })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
         }
     }
 }
@@ -110,8 +102,6 @@ const LEAF1_ECX_TM2: u32 = 1 << 8;
 const LEAF1_ECX_FMA: u32 = 1 << 12;
 const LEAF1_ECX_PDCM: u32 = 1 << 15;
 const LEAF1_ECX_TSC_DEADLINE: u32 = 1 << 24;
-#[cfg(target_arch = "x86_64")]
-const LEAF1_ECX_OSXSAVE: u32 = 1 << 27;
 const LEAF1_ECX_AVX: u32 = 1 << 28;
 const LEAF1_ECX_F16C: u32 = 1 << 29;
 const LEAF1_ECX_RDRAND: u32 = 1 << 30;
@@ -126,12 +116,24 @@ const LEAF1_EDX_TM: u32 = 1 << 29;
 const LEAF1_EBX_APIC_ID_SHIFT: u32 = 24;
 const LEAF1_EBX_LOGICAL_COUNT_SHIFT: u32 = 16;
 
-/// Leaf 4 EAX: cache level, sharing count and cores per package.
-const LEAF4_EAX_LEVEL_SHIFT: u32 = 5;
-const LEAF4_EAX_SHARING_SHIFT: u32 = 14;
+/// Leaf 4 EAX: the cache's own description and cores per package.
 const LEAF4_EAX_CORES_SHIFT: u32 = 26;
+/// The field is six bits, and the kernel stops at its top as well.
+const LEAF4_EAX_CORES_MAX: u32 = 0x3F;
 const LEAF4_EAX_TYPE_MASK: u32 = 0x1F;
 const LEAF4_EAX_STATIC_MASK: u32 = 0x3FF;
+
+/// The leaves a hypervisor names itself in.
+const HV_LEAF_BASE: u32 = 0x4000_0000;
+const HV_LEAF_LAST: u32 = 0x4000_00FF;
+
+/// The extended leaves.
+const EXT_LEAF_BASE: u32 = 0x8000_0000;
+const EXT_LEAF_LAST: u32 = 0x8000_00FF;
+
+/// Leaf 0x8000_001D EAX: the logical processors sharing a cache, less
+/// one. AMD's counterpart of leaf 4.
+const LEAF_8000_001D_SHARING: u32 = 0xFFF << 14;
 
 /// Leaf 0xB ECX[15:8] level types.
 const LEAF_B_TYPE_SMT: u32 = 1;
@@ -242,24 +244,24 @@ fn build_table(
     host: &dyn CpuidSource,
     baseline: CpuBaseline,
     num_cpus: u32,
-) -> Vec<vcpu_cpuid_entry> {
+) -> std::io::Result<Vec<vcpu_cpuid_entry>> {
     let mask = FeatureMask::for_baseline(baseline);
     let mut entries = Vec::with_capacity(64);
 
-    let leaf0 = host.cpuid(0, 0);
+    let leaf0 = host.cpuid(0, 0)?;
     let max_leaf = leaf0.0;
     let intel = is_intel(leaf0);
     entries.push(entry(0, 0, 0, leaf0));
 
-    entries.push(entry(1, 0, 0, leaf1(host.cpuid(1, 0), &mask, num_cpus)));
+    entries.push(entry(1, 0, 0, leaf1(host.cpuid(1, 0)?, &mask, num_cpus)));
 
     if intel {
-        entries.push(entry(2, 0, 0, host.cpuid(2, 0)));
+        entries.push(entry(2, 0, 0, host.cpuid(2, 0)?));
     }
 
     if intel && max_leaf >= 4 {
         for idx in 0..8u32 {
-            let regs = host.cpuid(4, idx);
+            let regs = host.cpuid(4, idx)?;
             if regs.0 & LEAF4_EAX_TYPE_MASK == 0 {
                 break;
             }
@@ -269,14 +271,14 @@ fn build_table(
     }
 
     if max_leaf >= 5 {
-        entries.push(entry(5, 0, 0, host.cpuid(5, 0)));
+        entries.push(entry(5, 0, 0, host.cpuid(5, 0)?));
     }
     if max_leaf >= 6 {
-        entries.push(entry(6, 0, 0, host.cpuid(6, 0)));
+        entries.push(entry(6, 0, 0, host.cpuid(6, 0)?));
     }
 
     if max_leaf >= 7 {
-        let (eax7, ebx7, ecx7, edx7) = host.cpuid(7, 0);
+        let (eax7, ebx7, ecx7, edx7) = host.cpuid(7, 0)?;
         let regs = (
             eax7,
             ebx7 & !mask.leaf7_ebx,
@@ -285,7 +287,7 @@ fn build_table(
         );
         entries.push(entry(7, 0, VCE_FLAG_MATCH_INDEX, regs));
         if eax7 >= 1 {
-            let (a, b, c, d) = host.cpuid(7, 1);
+            let (a, b, c, d) = host.cpuid(7, 1)?;
             let regs = (a & !mask.leaf7_1_eax, b, c, d);
             entries.push(entry(7, 1, VCE_FLAG_MATCH_INDEX, regs));
         }
@@ -302,30 +304,57 @@ fn build_table(
     }
 
     if max_leaf >= 0xD {
-        entries.extend(leaf_d(host, &mask));
+        entries.extend(leaf_d(host, &mask)?);
     }
 
     if max_leaf >= 0x16 {
-        entries.push(entry(0x16, 0, 0, host.cpuid(0x16, 0)));
+        entries.push(entry(0x16, 0, 0, host.cpuid(0x16, 0)?));
     }
 
-    let (max_ext, _, _, _) = host.cpuid(0x8000_0000, 0);
-    entries.push(entry(0x8000_0000, 0, 0, (max_ext, 0, 0, 0)));
-    for leaf in 0x8000_0001..=0x8000_0007 {
-        if max_ext >= leaf {
-            entries.push(entry(leaf, 0, 0, host.cpuid(leaf, 0)));
+    // The kernel answers a standard leaf above the last one in the
+    // table with that last one, so leaf 0 must not promise more.
+    let highest = entries.iter().map(|e| e.vce_function).max().unwrap_or(0);
+    entries[0].vce_eax = highest;
+
+    let hv0 = host.cpuid(HV_LEAF_BASE, 0)?;
+    if (HV_LEAF_BASE..=HV_LEAF_LAST).contains(&hv0.0) {
+        entries.push(entry(HV_LEAF_BASE, 0, 0, hv0));
+        for leaf in HV_LEAF_BASE + 1..=hv0.0 {
+            entries.push(entry(leaf, 0, 0, host.cpuid(leaf, 0)?));
         }
     }
-    if max_ext >= 0x8000_0008 {
-        let regs = leaf_8000_0008(host.cpuid(0x8000_0008, 0), num_cpus);
-        entries.push(entry(0x8000_0008, 0, 0, regs));
-    }
-    if !intel && max_ext >= 0x8000_001E {
-        entries.push(entry(0x8000_001E, 0, 0, leaf_8000_001e(0)));
+
+    let ext0 = host.cpuid(EXT_LEAF_BASE, 0)?;
+    entries.push(entry(EXT_LEAF_BASE, 0, 0, ext0));
+    for leaf in EXT_LEAF_BASE + 1..=ext0.0.min(EXT_LEAF_LAST) {
+        match leaf {
+            // ECX holds the core count on AMD and is reserved on Intel.
+            0x8000_0008 if !intel => {
+                let regs = leaf_8000_0008(host.cpuid(leaf, 0)?, num_cpus);
+                entries.push(entry(leaf, 0, 0, regs));
+            }
+            0x8000_001D if !intel => {
+                for idx in 0..8u32 {
+                    let (eax, ebx, ecx, edx) = host.cpuid(leaf, idx)?;
+                    if eax & LEAF4_EAX_TYPE_MASK == 0 {
+                        break;
+                    }
+                    let regs = (eax & !LEAF_8000_001D_SHARING, ebx, ecx, edx);
+                    entries.push(entry(leaf, idx, VCE_FLAG_MATCH_INDEX, regs));
+                }
+            }
+            0x8000_001E if !intel => {
+                entries.push(entry(leaf, 0, 0, leaf_8000_001e(0)));
+            }
+            // The topology of the host, which is not this VM's. Without
+            // it a guest reads leaf 0xB and 0x8000_001E.
+            0x8000_0026 => {}
+            _ => entries.push(entry(leaf, 0, 0, host.cpuid(leaf, 0)?)),
+        }
     }
 
     entries.sort_by(vcpu_cpuid_entry::eval_sort);
-    entries
+    Ok(entries)
 }
 
 /// Leaf 1 with the VM's logical processor count, the hypervisor bit,
@@ -358,14 +387,14 @@ fn leaf1(
     (eax, ebx, ecx, edx)
 }
 
-/// Leaf 4 with this VM's sharing: L1 and L2 belong to one core, L3
-/// and above to the whole package.
+/// Leaf 4 with this VM's sharing: every cache belongs to one core.
+///
+/// That includes L3. A Linux guest that sees a cache shared between
+/// vCPUs wakes a task on any idle one of them, and waking a halted
+/// vCPU costs two VM exits.
 fn leaf4((eax, ebx, ecx, edx): Regs, num_cpus: u32) -> Regs {
-    let level = (eax >> LEAF4_EAX_LEVEL_SHIFT) & 0x7;
-    let sharing = if level >= 3 { num_cpus - 1 } else { 0 };
     let eax = (eax & LEAF4_EAX_STATIC_MASK)
-        | (sharing << LEAF4_EAX_SHARING_SHIFT)
-        | ((num_cpus - 1) << LEAF4_EAX_CORES_SHIFT);
+        | ((num_cpus - 1).min(LEAF4_EAX_CORES_MAX) << LEAF4_EAX_CORES_SHIFT);
     (eax, ebx, ecx, edx)
 }
 
@@ -385,7 +414,7 @@ fn leaf_b(num_cpus: u32, vcpuid: u32) -> [Regs; 3] {
     ]
 }
 
-/// Leaf 0x8000_0008 with this VM's core count and APIC ID width.
+/// Leaf 0x8000_0008 on AMD, with this VM's core count and APIC ID width.
 fn leaf_8000_0008((eax, ebx, ecx, edx): Regs, num_cpus: u32) -> Regs {
     let ecx =
         (ecx & !0xF0FF) | ((num_cpus - 1) & 0xFF) | (id_width(num_cpus) << 12);
@@ -406,13 +435,13 @@ fn leaf_8000_001e(vcpuid: u32) -> Regs {
 /// right here. A component the guest can enable but cannot size, or a
 /// maximum too small for the components advertised, makes Linux
 /// disable XSAVE.
-fn leaf_d(host: &dyn CpuidSource, mask: &FeatureMask) -> Vec<vcpu_cpuid_entry> {
-    let (eax0, ebx0, _, edx0) = host.cpuid(0xD, 0);
-    let mut xcr0 = (u64::from(edx0) << 32 | u64::from(eax0)) & !mask.xcr0;
-    if let Some(enabled) = host.enabled_xcr0() {
-        xcr0 &= enabled;
-    }
-    let (eax1, ebx1, ecx1, edx1) = host.cpuid(0xD, 1);
+fn leaf_d(
+    host: &dyn CpuidSource,
+    mask: &FeatureMask,
+) -> std::io::Result<Vec<vcpu_cpuid_entry>> {
+    let (eax0, ebx0, _, edx0) = host.cpuid(0xD, 0)?;
+    let xcr0 = (u64::from(edx0) << 32 | u64::from(eax0)) & !mask.xcr0;
+    let (eax1, ebx1, ecx1, edx1) = host.cpuid(0xD, 1)?;
     let xss = u64::from(edx1) << 32 | u64::from(ecx1);
 
     let mut components = Vec::new();
@@ -422,7 +451,7 @@ fn leaf_d(host: &dyn CpuidSource, mask: &FeatureMask) -> Vec<vcpu_cpuid_entry> {
         if !in_xcr0 && xss & (1 << bit) == 0 {
             continue;
         }
-        let regs = host.cpuid(0xD, bit);
+        let regs = host.cpuid(0xD, bit)?;
         let (size, offset) = (regs.0, regs.1);
         if size == 0 {
             continue;
@@ -443,7 +472,7 @@ fn leaf_d(host: &dyn CpuidSource, mask: &FeatureMask) -> Vec<vcpu_cpuid_entry> {
         entry(0xD, 1, VCE_FLAG_MATCH_INDEX, (eax1, ebx1, ecx1, edx1)),
     ];
     entries.extend(components);
-    entries
+    Ok(entries)
 }
 
 /// Give `entries` the APIC IDs of `vcpuid`.
@@ -481,46 +510,49 @@ pub struct CpuidTable {
 }
 
 impl CpuidTable {
-    /// Build the table for `baseline` plus any vendor-defined `extra`
-    /// entries, or `None` when there is nothing to program.
+    /// Build the table for `baseline` from what the kernel answers a
+    /// vCPU of `hdl`, plus any vendor-defined `extra` entries.
     ///
-    /// `None` means a pure native passthrough: the kernel answers
-    /// CPUID from the host, so no vCPU needs an override.
-    ///
-    /// When `baseline == Host` and `extra` is non-empty, this builds a
-    /// full host table first so the kernel does not lose the standard
-    /// leaves: `set_cpuid` replaces the kernel table wholesale, so a
-    /// partial override cannot be shipped.
+    /// The VM's topology has to be set first: the kernel's answers
+    /// carry it.
     pub fn build(
+        hdl: &VmmHdl,
         baseline: CpuBaseline,
         extra: &[vcpu_cpuid_entry],
         num_cpus: u32,
-    ) -> Option<Self> {
-        Self::build_from(&HostCpu, baseline, extra, num_cpus)
+    ) -> std::io::Result<Self> {
+        Self::build_from(&KernelCpu(hdl), baseline, extra, num_cpus)
     }
 
     /// [`Self::build`] from any CPUID source.
+    ///
+    /// An `extra` entry replaces the entry the source gave for the same
+    /// leaf and subleaf: the kernel refuses a table that names one
+    /// twice.
     pub fn build_from(
         host: &dyn CpuidSource,
         baseline: CpuBaseline,
         extra: &[vcpu_cpuid_entry],
         num_cpus: u32,
-    ) -> Option<Self> {
-        if baseline == CpuBaseline::Host && extra.is_empty() {
-            return None;
-        }
-        let mut entries = build_table(host, baseline, num_cpus.max(1));
+    ) -> std::io::Result<Self> {
+        let mut entries = build_table(host, baseline, num_cpus.max(1))?;
         if !extra.is_empty() {
+            entries.retain(|e| {
+                !extra.iter().any(|x| {
+                    x.vce_function == e.vce_function
+                        && x.vce_index == e.vce_index
+                })
+            });
             entries.extend_from_slice(extra);
             entries.sort_by(vcpu_cpuid_entry::eval_sort);
         }
 
-        let flags = if is_intel(host.cpuid(0, 0)) {
+        let flags = if is_intel(host.cpuid(0, 0)?) {
             VCC_FLAG_INTEL_FALLBACK
         } else {
             0
         };
-        Some(Self { entries, flags })
+        Ok(Self { entries, flags })
     }
 
     pub fn len(&self) -> usize {
@@ -562,6 +594,10 @@ impl CpuidTable {
 
 /// Build the table and program every boot vCPU with it, handing back
 /// the table for the vCPUs that come later.
+///
+/// `None` means the kernel keeps answering CPUID itself: the backend
+/// takes no table, and the host baseline with no extra leaves asks for
+/// nothing a table would add.
 pub fn apply_cpuid_table(
     hdl: &VmmHdl,
     num_cpus: u32,
@@ -569,7 +605,12 @@ pub fn apply_cpuid_table(
     extra: &[vcpu_cpuid_entry],
     log: &slog::Logger,
 ) -> std::io::Result<Option<CpuidTable>> {
-    let Some(table) = CpuidTable::build(baseline, extra, num_cpus) else {
+    let built = CpuidTable::build(hdl, baseline, extra, num_cpus);
+    let Some(table) = table_or_kernel(built, baseline, extra)? else {
+        slog::info!(
+            log,
+            "the kernel answers CPUID; this backend takes no table"
+        );
         return Ok(None);
     };
 
@@ -591,6 +632,27 @@ pub fn apply_cpuid_table(
     }
 
     Ok(Some(table))
+}
+
+/// The table to program, or `None` where a backend that takes no table
+/// can stay on its own CPUID. A masked baseline or an extra leaf needs
+/// the table, so there the backend's refusal stands.
+fn table_or_kernel(
+    built: std::io::Result<CpuidTable>,
+    baseline: CpuBaseline,
+    extra: &[vcpu_cpuid_entry],
+) -> std::io::Result<Option<CpuidTable>> {
+    match built {
+        Ok(table) => Ok(Some(table)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::Unsupported
+                && baseline == CpuBaseline::Host
+                && extra.is_empty() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The host's key feature bits, as a guest on `baseline` sees them.
@@ -615,19 +677,18 @@ pub fn query_masked_features(
 /// The host's key feature bits: (leaf1_ecx, leaf1_edx, leaf7_ebx,
 /// leaf7_ecx, leaf7_edx, xcr0).
 pub fn query_host_features() -> (u32, u32, u32, u32, u32, u32) {
-    let host = HostCpu;
-    let (_, _, ecx1, edx1) = host.cpuid(1, 0);
+    let (_, _, ecx1, edx1) = HostCpu::query(1, 0);
 
-    let (max_leaf, _, _, _) = host.cpuid(0, 0);
+    let (max_leaf, _, _, _) = HostCpu::query(0, 0);
     let (ebx7, ecx7, edx7) = if max_leaf >= 7 {
-        let (_, b, c, d) = host.cpuid(7, 0);
+        let (_, b, c, d) = HostCpu::query(7, 0);
         (b, c, d)
     } else {
         (0, 0, 0)
     };
 
     let xcr0 = if max_leaf >= 0xD {
-        host.cpuid(0xD, 0).0
+        HostCpu::query(0xD, 0).0
     } else {
         XCR0_LEGACY as u32
     };
@@ -645,7 +706,7 @@ mod tests {
     /// components after it.
     struct FakeHost {
         leaves: HashMap<(u32, u32), Regs>,
-        enabled_xcr0: Option<u64>,
+        fails: bool,
     }
 
     impl FakeHost {
@@ -682,7 +743,7 @@ mod tests {
             leaves.insert((0x8000_0008, 0), (0x3030, 0, 0xF0FF, 0));
             Self {
                 leaves,
-                enabled_xcr0: None,
+                fails: false,
             }
         }
 
@@ -696,15 +757,15 @@ mod tests {
     }
 
     impl CpuidSource for FakeHost {
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> Regs {
-            self.leaves
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> std::io::Result<Regs> {
+            if self.fails {
+                return Err(std::io::Error::other("no CPUID answer"));
+            }
+            Ok(self
+                .leaves
                 .get(&(leaf, subleaf))
                 .copied()
-                .unwrap_or_default()
-        }
-
-        fn enabled_xcr0(&self) -> Option<u64> {
-            self.enabled_xcr0
+                .unwrap_or_default())
         }
     }
 
@@ -728,33 +789,185 @@ mod tests {
     }
 
     #[test]
-    fn a_host_baseline_with_no_extra_entries_programs_nothing() {
-        // The kernel answers CPUID from the host, so no vCPU needs an
-        // override and a late vCPU needs no replay either.
-        assert!(CpuidTable::build_from(
-            &FakeHost::intel(),
-            CpuBaseline::Host,
-            &[],
-            2
-        )
-        .is_none());
+    fn a_host_baseline_passes_the_source_features_through() {
+        let host = FakeHost::intel();
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 2).unwrap();
+
+        let l7 = find(&table, 7, 0);
+        assert_eq!(l7.vce_ebx, 0xFFFF_FFFF);
+        assert_eq!(find(&table, 7, 1).vce_eax, 0xFFFF_FFFF);
+        let d0 = find(&table, 0xD, 0);
+        assert_eq!(d0.vce_eax, host.leaves[&(0xD, 0)].0);
     }
 
     #[test]
-    fn a_host_baseline_with_extra_entries_keeps_the_standard_leaves() {
-        // VM_SET_CPUID replaces the kernel table wholesale, so an
-        // extra leaf on its own would hide every standard leaf.
-        let extra = entry(0x4000_0000, 0, 0, (0x4000_0001, 0, 0, 0));
+    fn a_feature_the_source_hides_is_not_advertised() {
+        // The kernel's answers leave out what it does not let a guest
+        // use, such as RDTSCP and XSAVES. Linux uses either as soon as
+        // it is advertised and then faults.
+        let mut host = FakeHost::intel();
+        host.leaves
+            .insert((0x8000_0001, 0), (0, 0, 0x121, 0x2410_0800));
+        host.leaves.insert((0xD, 1), (0x1, 0, 0, 0));
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 2).unwrap();
+
+        const RDTSCP: u32 = 1 << 27;
+        const XSAVES: u32 = 1 << 3;
+        assert_eq!(find(&table, 0x8000_0001, 0).vce_edx & RDTSCP, 0);
+        assert_eq!(find(&table, 0xD, 1).vce_eax & XSAVES, 0);
+        assert!(
+            table
+                .entries
+                .iter()
+                .all(|e| !(e.vce_function == 0xD && e.vce_index == 8)),
+            "no supervisor component without XSS"
+        );
+    }
+
+    #[test]
+    fn leaf_0_names_the_highest_leaf_the_table_defines() {
+        // The recorded host goes to 0x1F. The kernel answers a leaf
+        // above the last entry with that entry, so a guest asking for
+        // 0x1F would be handed leaf 0x16 as its topology.
         let table = CpuidTable::build_from(
             &FakeHost::intel(),
             CpuBaseline::Host,
-            &[extra],
+            &[],
             2,
         )
-        .expect("extra entries need a table");
+        .unwrap();
+        let highest = table
+            .entries
+            .iter()
+            .map(|e| e.vce_function)
+            .filter(|f| *f < HV_LEAF_BASE)
+            .max()
+            .unwrap();
+        assert_eq!(highest, 0x16);
+        assert_eq!(find(&table, 0, 0).vce_eax, highest);
+    }
 
-        assert!(table.len() > 1);
-        assert!(table.entries.iter().any(|e| e.vce_function == 0x4000_0000));
+    #[test]
+    fn an_amd_host_keeps_its_extended_leaves_with_private_caches() {
+        // A Zen guest reads its caches from 0x8000_001D alone, and its
+        // mitigations from 0x8000_0021.
+        let mut host = FakeHost::amd();
+        let vendor = (0x8000_0026, 0x6874_7541, 0x444d_4163, 0x6974_6e65);
+        host.leaves.insert((0x8000_0000, 0), vendor);
+        host.leaves.insert((0x8000_001D, 0), (0x0000_4121, 1, 2, 0));
+        host.leaves.insert((0x8000_001D, 1), (0x0000_4143, 3, 4, 0));
+        host.leaves.insert((0x8000_001D, 2), (0x0003_C163, 5, 6, 0));
+        host.leaves.insert((0x8000_0021, 0), (0x45, 0, 0, 0));
+        host.leaves.insert((0x8000_0026, 0), (1, 2, 0x100, 9));
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 4).unwrap();
+
+        for idx in 0..3 {
+            let cache = find(&table, 0x8000_001D, idx);
+            assert_eq!((cache.vce_eax >> 14) & 0xFFF, 0, "cache {idx}");
+            assert_ne!(cache.vce_flags & VCE_FLAG_MATCH_INDEX, 0);
+        }
+        let l3 = find(&table, 0x8000_001D, 2);
+        assert_eq!((l3.vce_eax & 0x3FFF, l3.vce_ebx), (0x163, 5));
+        assert!(table
+            .entries
+            .iter()
+            .all(|e| !(e.vce_function == 0x8000_001D && e.vce_index > 2)));
+
+        assert_eq!(find(&table, 0x8000_0021, 0).vce_eax, 0x45);
+        let ext0 = find(&table, 0x8000_0000, 0);
+        assert_eq!((ext0.vce_eax, ext0.vce_ebx), (vendor.0, vendor.1));
+        assert!(table.entries.iter().all(|e| e.vce_function != 0x8000_0026));
+        assert_eq!(find_for(&table, 3, 0x8000_001E, 0).vce_eax, 3);
+        // The highest standard leaf an AMD table defines is 0xD.
+        assert_eq!(find(&table, 0, 0).vce_eax, 0xD);
+    }
+
+    #[test]
+    fn a_backend_with_no_table_stays_on_its_own_cpuid_for_the_host_baseline() {
+        // FreeBSD's vmm answers CPUID in the kernel and takes no table.
+        let refused = || {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "none"))
+        };
+        assert!(table_or_kernel(refused(), CpuBaseline::Host, &[])
+            .unwrap()
+            .is_none());
+
+        // A masked baseline or an extra leaf cannot be had without one.
+        assert!(table_or_kernel(refused(), CpuBaseline::Avx2, &[]).is_err());
+        let extra = entry(0x4000_0000, 0, 0, (0x4000_0001, 0, 0, 0));
+        assert!(
+            table_or_kernel(refused(), CpuBaseline::Host, &[extra]).is_err()
+        );
+
+        // Any other failure is a failure.
+        let broken = Err(std::io::Error::other("EFAULT"));
+        assert!(table_or_kernel(broken, CpuBaseline::Host, &[]).is_err());
+
+        let built = CpuidTable::build_from(
+            &FakeHost::intel(),
+            CpuBaseline::Host,
+            &[],
+            2,
+        );
+        assert!(table_or_kernel(built, CpuBaseline::Host, &[])
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn a_source_that_fails_builds_no_table() {
+        let mut host = FakeHost::intel();
+        host.fails = true;
+        assert!(
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 2).is_err()
+        );
+    }
+
+    #[test]
+    fn the_hypervisor_leaves_of_the_source_are_kept() {
+        // Without them Linux does not know it runs on bhyve.
+        let mut host = FakeHost::intel();
+        let name = (0x4000_0001, 0x7679_6862, 0x6862_2065, 0x2065_7679);
+        host.leaves.insert((0x4000_0000, 0), name);
+        host.leaves.insert((0x4000_0001, 0), (7, 0, 0, 0));
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Avx2, &[], 2).unwrap();
+
+        let hv = find(&table, 0x4000_0000, 0);
+        assert_eq!((hv.vce_eax, hv.vce_ebx), (name.0, name.1));
+        assert_eq!(find(&table, 0x4000_0001, 0).vce_eax, 7);
+    }
+
+    #[test]
+    fn a_source_with_no_hypervisor_leaf_gets_none() {
+        // Bare metal answers 0x4000_0000 with the highest basic leaf.
+        let mut host = FakeHost::intel();
+        host.leaves.insert((0x4000_0000, 0), (0x1F, 1, 2, 3));
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 2).unwrap();
+        assert!(table.entries.iter().all(|e| e.vce_function != 0x4000_0000));
+    }
+
+    #[test]
+    fn an_extra_entry_replaces_the_one_the_source_gave() {
+        // The kernel refuses a table that names a leaf twice.
+        let mut host = FakeHost::intel();
+        host.leaves.insert((0x4000_0000, 0), (0x4000_0000, 1, 2, 3));
+        let extra = entry(0x4000_0000, 0, 0, (0x4000_0001, 0, 0, 0));
+        let table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[extra], 2)
+                .unwrap();
+
+        let hv: Vec<_> = table
+            .entries
+            .iter()
+            .filter(|e| e.vce_function == 0x4000_0000)
+            .collect();
+        assert_eq!(hv.len(), 1);
+        assert_eq!(hv[0].vce_eax, 0x4000_0001);
         assert!(table.entries.iter().any(|e| e.vce_function == 0));
     }
 
@@ -820,17 +1033,32 @@ mod tests {
         let b2 = find(&table, 0xB, 2);
         assert_eq!((b2.vce_eax, b2.vce_ebx, b2.vce_ecx), (0, 0, 2));
 
-        // Leaf 4: L1/L2 private to a core, L3 shared by all six.
-        let l1d = find(&table, 4, 0);
-        assert_eq!((l1d.vce_eax >> 14) & 0xFFF, 0);
-        assert_eq!(l1d.vce_eax >> 26, 5);
-        let l3 = find(&table, 4, 3);
-        assert_eq!((l3.vce_eax >> 14) & 0xFFF, 5);
+        // Leaf 4: six cores, and every cache private to one of them,
+        // L3 included, whatever the host shares.
+        for idx in 0..4 {
+            let cache = find(&table, 4, idx);
+            assert_eq!((cache.vce_eax >> 14) & 0xFFF, 0, "cache {idx}");
+            assert_eq!(cache.vce_eax >> 26, 5, "cache {idx}");
+        }
+        assert_eq!(find(&table, 4, 3).vce_eax & 0x3FF, 0x163);
 
-        // 0x8000_0008: five more cores, three ID bits.
-        let ext8 = find(&table, 0x8000_0008, 0);
-        assert_eq!(ext8.vce_ecx & 0xFF, 5);
-        assert_eq!((ext8.vce_ecx >> 12) & 0xF, 3);
+        // 0x8000_0008 ECX is reserved on Intel and stays as it came.
+        assert_eq!(find(&table, 0x8000_0008, 0).vce_ecx, 0xF0FF);
+    }
+
+    /// Shifted in whole, a count past 64 spilled out of the register
+    /// and the guest read one core.
+    #[test]
+    fn leaf_4_stops_at_the_core_count_its_field_holds() {
+        let host = FakeHost::intel();
+        for (cpus, field) in [(64, 0x3F), (65, 0x3F), (254, 0x3F)] {
+            let table =
+                CpuidTable::build_from(&host, CpuBaseline::Host, &[], cpus)
+                    .unwrap();
+            let l3 = find(&table, 4, 3);
+            assert_eq!(l3.vce_eax >> 26, field, "{cpus} vCPUs");
+            assert_eq!(l3.vce_eax & 0x3FF, 0x163, "{cpus} vCPUs");
+        }
     }
 
     #[test]
@@ -841,6 +1069,10 @@ mod tests {
         assert_eq!(table.flags(), 0);
         let e = find_for(&table, 1, 0x8000_001E, 0);
         assert_eq!((e.vce_eax, e.vce_ebx & 0xFF), (1, 1));
+        // 0x8000_0008: one more core, one ID bit.
+        let ext8 = find(&table, 0x8000_0008, 0);
+        assert_eq!(ext8.vce_ecx & 0xFF, 1);
+        assert_eq!((ext8.vce_ecx >> 12) & 0xF, 1);
         assert!(
             table.entries.iter().all(|e| e.vce_function != 2),
             "leaf 2 is Intel only"
@@ -915,23 +1147,6 @@ mod tests {
     }
 
     #[test]
-    fn the_guest_gets_no_xsave_state_the_host_did_not_enable() {
-        // The kernel only allows what is in the host's own XCR0.
-        let mut host = FakeHost::intel();
-        host.enabled_xcr0 = Some(0b111);
-        let table = CpuidTable::build_from(
-            &host,
-            CpuBaseline::Host,
-            &[entry(0x4000_0000, 0, 0, (0, 0, 0, 0))],
-            2,
-        )
-        .unwrap();
-        let d0 = find(&table, 0xD, 0);
-        assert_eq!(d0.vce_eax, 0b111);
-        assert_eq!(d0.vce_ecx, 576 + 256);
-    }
-
-    #[test]
     fn the_pmu_and_crystal_leaves_stay_hidden() {
         // The kernel zeroes 0xA and 0x15 so a guest cannot derive the
         // local APIC frequency. The table leaves them to the empty entry.
@@ -958,7 +1173,7 @@ mod tests {
             &[extra],
             2,
         )
-        .expect("a masked baseline always programs a table");
+        .unwrap();
 
         let mut sorted = table.entries.clone();
         sorted.sort_by(vcpu_cpuid_entry::eval_sort);

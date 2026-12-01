@@ -28,6 +28,59 @@ root `Cargo.toml`, autoconf, automake, libtool, pkg-config, gmake, gcc
 and OpenSSL development files. A macOS or Linux host needs the same set
 with `make` in place of `gmake`. DTrace is not needed to build.
 
+### The version stamp
+
+`rshyve` and `firehyve` take their release number from
+`[workspace.package] version` in the root `Cargo.toml`. A release is the
+commit tagged `v<version>`.
+
+`--version` also reports the source of the build, and
+`--version --json` prints the same fields for the node agent:
+
+```
+rshyve 0.9.0 (20261121T143916Z-gfc4461de)
+  commit     fc4461de77c81e42e70aa5a1a44ab237d44f7825
+  committed  20261121T143916Z
+  migration  vmm-migrate-ron/14, vmm-migrate-ron/13, ...
+  kernel     built for VMM interface 18, viona interface 6
+```
+
+The stamp in parentheses is the commit time in UTC and the commit, with
+`-dirty` for a changed tree. The time is the commit's and not the
+build's, so one commit gives one stamp. It stays the last word of the
+first line: the sandbox bundle tools read it from there.
+
+The `kernel` line names illumos interfaces. A FreeBSD build of
+`firehyve` prints no such line, and the two `kernel` fields of the
+JSON are null.
+
+The build driver supplies two variables. No build script runs git: the
+illumos build host holds no clone, and a binary that named a commit
+resolving in no clone is the defect this replaces.
+
+| Variable | Value |
+|---|---|
+| `TRITON_BUILD_REV` | The commit name in lower case, full or abbreviated to 7 digits or more, with `-dirty` for a changed tree. |
+| `TRITON_BUILD_TIME` | The commit time as `YYYYMMDDTHHMMSSZ`. |
+
+`tools/build-stamp.sh` prints both for the tree it is in, with the full
+commit name, and unsets one it has no value for.
+`tools/remote-build.sh` sends the same values to the build host. For a
+build by hand, run it before each build, because the values are those
+of the tree at that moment:
+
+```bash
+eval "$(tools/build-stamp.sh)"
+cargo build --locked --release -p firehyve
+```
+
+A build with neither variable reports `unstamped`. A variable set to
+anything but its form fails the build. CI proves that a stamped build
+names its commit, that a build stamped by `tools/build-stamp.sh` does,
+that a build from a changed tree keeps the `-dirty` marker, that an
+unstamped build says so and that an invalid value stops the build. CI cannot refuse an unstamped build, so every path that
+builds a binary for a platform image has to set the variables.
+
 ## What runs where
 
 The binaries run a VM only on illumos: `bhyve-api` binds the illumos

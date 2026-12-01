@@ -41,6 +41,8 @@ pub struct VsockConn {
     buf_alloc: u32,
     /// Bytes forwarded from the guest to the host socket.
     fwd_cnt: u32,
+    /// `fwd_cnt` as the last CREDIT_UPDATE told it to the guest.
+    advertised_fwd_cnt: u32,
 }
 
 impl VsockConn {
@@ -52,6 +54,7 @@ impl VsockConn {
             tx_cnt: 0,
             buf_alloc: DEFAULT_BUF_ALLOC,
             fwd_cnt: 0,
+            advertised_fwd_cnt: 0,
         }
     }
 
@@ -90,6 +93,19 @@ impl VsockConn {
     /// Record bytes taken from the guest and written to the host socket.
     pub fn record_forwarded(&mut self, n: u32) {
         self.fwd_cnt = self.fwd_cnt.wrapping_add(n);
+    }
+
+    /// Whether the guest is owed a CREDIT_UPDATE: it asked, or half our
+    /// window has been forwarded since the last one. A guest that only
+    /// sends hears our `fwd_cnt` from nothing else and stalls once it
+    /// has sent `buf_alloc` bytes. Marks the update as sent.
+    pub fn take_credit_update(&mut self, requested: bool) -> bool {
+        let since = self.fwd_cnt.wrapping_sub(self.advertised_fwd_cnt);
+        if !requested && since < self.buf_alloc / 2 {
+            return false;
+        }
+        self.advertised_fwd_cnt = self.fwd_cnt;
+        true
     }
 
     /// Credit fields to stamp on a packet heading to the guest.
@@ -144,8 +160,9 @@ impl VsockConn {
                     None
                 }
             }
-            // RW payload is the caller's business, and CREDIT_UPDATE
-            // needs nothing beyond the credit absorbed above.
+            // RW payload and CREDIT_REQUEST are the caller's business,
+            // and CREDIT_UPDATE needs nothing beyond the credit absorbed
+            // above.
             OP_RW | OP_CREDIT_UPDATE => None,
             _ => None,
         }

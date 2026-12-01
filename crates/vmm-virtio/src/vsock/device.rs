@@ -24,6 +24,7 @@
 //! - [`listener`]: the host socket, its accept loop and its readers.
 //! - [`halt`]: pause, resume and the bounded teardown.
 
+mod event;
 mod halt;
 mod listener;
 mod rx;
@@ -40,7 +41,10 @@ use std::thread::JoinHandle;
 use anyhow::Context;
 use vmm_core::mem::PhysMap;
 use vmm_core::unixsock::{bind_restricted, SocketPolicy};
-use vmm_devices::lifecycle::Indicator;
+use vmm_devices::lifecycle::{
+    DeviceStateError, Indicator, VirtioDeviceMigrateState, VsockMigrateState,
+    VSOCK_KIND,
+};
 use vmm_devices::QuiesceGate;
 
 use self::shared::VsockShared;
@@ -51,6 +55,7 @@ use crate::pci::intr::{BackendIntr, IntrSlot};
 use crate::queue::VirtQueue;
 use crate::VirtioDevice;
 
+pub use self::event::reset_transport;
 pub use self::listener::parse_connect_line;
 
 /// rx, tx and event. Under the transport's four-queue cap.
@@ -59,7 +64,7 @@ pub const VSOCK_NUM_QUEUES: usize = 3;
 pub const VSOCK_RX_QUEUE: u16 = 0;
 /// Guest to host.
 pub const VSOCK_TX_QUEUE: u16 = 1;
-/// Transport reset events. Buffers are accepted and never used.
+/// Transport reset events. Used only after a restore.
 pub const VSOCK_EVENT_QUEUE: u16 = 2;
 /// Must be a power of two: `VirtQueue::new` panics otherwise.
 pub const VSOCK_QUEUE_SIZE: u16 = 256;
@@ -115,6 +120,8 @@ impl VirtioVsock {
             readers: Mutex::new(Default::default()),
             shutdown: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(QuiesceGate::new(0)),
+            warned_no_connects: AtomicBool::new(false),
+            transport_reset: AtomicBool::new(false),
             log,
         });
 
@@ -154,10 +161,10 @@ impl VirtioVsock {
     /// End the retired generations, wait out the deliveries already
     /// inside them, and drop everything that named the receive ring.
     ///
-    /// `queue` names the one ring a driver reprogrammed, or `None` for a
-    /// device reset. Only the receive ring has state to drop: the
-    /// transmit queue is served inline on the vCPU, and the event queue
-    /// is never used.
+    /// `queue` names the one ring a driver programmed again, or `None`
+    /// for a device reset. Only the receive ring has state to drop:
+    /// the transmit queue is served inline on the vCPU, and the event
+    /// queue keeps no chain.
     ///
     /// Dropping the handler and the stash is not enough. A delivery
     /// already inside `pair_rx` holds its own handler and a chain from
@@ -201,7 +208,7 @@ impl VirtioVsock {
 impl VirtioDevice for VirtioVsock {
     fn device_features(&self) -> u64 {
         // Ring features only. The transport adds VERSION_1 and strips
-        // these two on the legacy path.
+        // EVENT_IDX on the legacy path.
         crate::bits::VIRTIO_F_RING_EVENT_IDX
             | crate::bits::VIRTIO_F_RING_INDIRECT_DESC
     }
@@ -246,14 +253,16 @@ impl VirtioDevice for VirtioVsock {
                 false
             }
             VSOCK_TX_QUEUE => self.drain_tx(queue, physmap),
-            VSOCK_EVENT_QUEUE => {
-                // Event buffers are accepted and never used: the only
-                // event defined is transport reset, which needs a
-                // migration this binary does not have.
-                false
-            }
+            VSOCK_EVENT_QUEUE => self.post_event(queue, physmap),
             _ => false,
         }
+    }
+
+    /// A chain refused at stash time is used at once, out of order, so
+    /// a restore can pop it again and miss one held chain. Only a guest
+    /// that posted a bad chain loses a buffer that way.
+    fn holds_chains(&self, queue_idx: u16) -> bool {
+        queue_idx == VSOCK_RX_QUEUE
     }
 
     /// The handler snapshots the ring it was built on, so a ring the
@@ -268,9 +277,50 @@ impl VirtioDevice for VirtioVsock {
 
     fn reset(&self) {
         *self.negotiated_features.lock().expect("features lock") = 0;
+        // A driver that starts over holds no connection to reset.
+        self.shared
+            .transport_reset
+            .store(false, std::sync::atomic::Ordering::Release);
         self.retire_rings(None);
+    }
+
+    fn export_device_state(
+        &self,
+    ) -> Result<Option<VirtioDeviceMigrateState>, DeviceStateError> {
+        Ok(Some(VirtioDeviceMigrateState::Vsock(VsockMigrateState {
+            next_host_port: self.shared.mux.next_host_port(),
+        })))
+    }
+
+    /// A payload with no vsock state is from a device that kept none,
+    /// and the allocator starts from the bottom as it did then.
+    fn restore_device_state(
+        &self,
+        state: Option<&VirtioDeviceMigrateState>,
+        _physmap: &PhysMap,
+    ) -> Result<(), DeviceStateError> {
+        match state {
+            None => Ok(()),
+            Some(VirtioDeviceMigrateState::Vsock(s)) => {
+                if self.shared.mux.continue_host_ports_at(s.next_host_port) {
+                    Ok(())
+                } else {
+                    Err(DeviceStateError::invalid(format_args!(
+                        "vsock next host port {} is below the ephemeral range",
+                        s.next_host_port
+                    )))
+                }
+            }
+            Some(other) => Err(DeviceStateError::WrongKind {
+                want: VSOCK_KIND,
+                got: other.kind(),
+            }),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod state_tests;

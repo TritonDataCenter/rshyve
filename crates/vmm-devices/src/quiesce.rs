@@ -3,24 +3,30 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::blkdev::DiskSync;
 use crate::{FlushError, FlushIntent, Lifecycle};
 
 const DURABLE_QUIESCE_BUDGET: Duration = Duration::from_secs(30);
 const BEST_EFFORT_QUIESCE_BUDGET: Duration = Duration::from_secs(2);
 const BEST_EFFORT_SYNC_BUDGET: Duration = Duration::from_secs(5);
+/// A send to a worker does not wake the gate's condvar, so a parked
+/// worker polls for work.
+const PARK_POLL: Duration = Duration::from_millis(50);
+/// An `idle` condition does not wake the condvar, so it is polled.
+const IDLE_POLL: Duration = Duration::from_millis(5);
 
 /// Shared pause/drain gate for devices with I/O worker threads.
 ///
-/// A bool predicate, not a future: every caller drives it from a
-/// blocking thread, and a caller can observe its own deadline only if
-/// the callee yields. A predicate cannot block inside a poll.
+/// WHY a bool predicate and not a future: no caller in this tree is
+/// async, and a caller can only observe its own deadline if the callee
+/// cooperates by yielding. A predicate makes the blocking-inside-poll
+/// defect unrepresentable.
 pub struct QuiesceGate {
     paused: AtomicBool,
     /// Drains in progress, one per live [`DrainScope`].
@@ -37,8 +43,39 @@ pub struct QuiesceGate {
     /// correct tree on a loaded machine.
     drains_started: AtomicUsize,
     active: AtomicUsize,
-    lock: Mutex<()>,
+    /// `paused` and `drains` change under this lock and `admit` reads
+    /// them under it, so new producers cannot hold off a pause or a
+    /// drain that has set its flag.
+    state: Mutex<GateState>,
     cv: Condvar,
+    /// Run when a pause or a drain starts. See [`Self::on_hold`].
+    wakers: Mutex<Vec<Wake>>,
+}
+
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+struct GateState {
+    /// Live [`Admission`]s.
+    takers: usize,
+    /// A pause taken while one is in force keeps the first start and
+    /// grace.
+    paused_at: Option<Instant>,
+    grace: Duration,
+}
+
+/// A producer's permission to take work, from [`QuiesceGate::admit`].
+pub struct Admission<'a> {
+    gate: &'a QuiesceGate,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.state();
+        s.takers -= 1;
+        if s.takers == 0 {
+            self.gate.cv.notify_all();
+        }
+    }
 }
 
 /// One caller's claim on the workers, released when it is dropped.
@@ -51,7 +88,7 @@ pub struct DrainScope<'a> {
 
 impl Drop for DrainScope<'_> {
     fn drop(&mut self) {
-        let _guard = self.gate.lock.lock().expect("quiesce gate lock");
+        let _guard = self.gate.state();
         self.gate.drains.fetch_sub(1, Ordering::AcqRel);
         self.gate.cv.notify_all();
     }
@@ -64,17 +101,86 @@ impl QuiesceGate {
             drains: AtomicUsize::new(0),
             drains_started: AtomicUsize::new(0),
             active: AtomicUsize::new(workers),
-            lock: Mutex::new(()),
+            state: Mutex::new(GateState {
+                takers: 0,
+                paused_at: None,
+                grace: Duration::ZERO,
+            }),
             cv: Condvar::new(),
+            wakers: Mutex::new(Vec::new()),
         }
     }
 
+    /// Run `wake` each time a pause or a drain starts.
+    ///
+    /// A worker that waits for work with no timeout does not see a
+    /// hold begin. Its owner registers a wake that makes that wait
+    /// return, and the worker reads [`Self::is_paused`] before it
+    /// waits again. The flag is set before the wake runs.
+    pub fn on_hold(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(wake));
+    }
+
+    fn wake_workers(&self) {
+        let wakers = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        for wake in wakers.iter() {
+            wake();
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// In force before it waits, so only takes already in progress can
+    /// delay it.
     pub fn pause(&self) {
+        self.pause_with_grace(Duration::ZERO);
+    }
+
+    /// [`Self::pause`], letting a transfer run on for `grace` before
+    /// [`Self::hold_in_transfer`] stops it.
+    pub fn pause_with_grace(&self, grace: Duration) {
+        let mut s = self.state();
+        if s.paused_at.is_none() {
+            s.paused_at = Some(Instant::now());
+            s.grace = grace;
+        }
         self.paused.store(true, Ordering::Release);
+        self.cv.notify_all();
+        self.wake_workers();
+        self.wait_for_takers(s);
+    }
+
+    fn wait_for_takers(&self, s: MutexGuard<'_, GateState>) {
+        drop(
+            self.cv
+                .wait_while(s, |s| s.takers != 0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Permission to take work and hand it to a worker, or `None` while
+    /// a pause or a drain holds the workers.
+    ///
+    /// Hold it until the work is in a worker's queue. A pause that
+    /// starts in that window waits for it, so it never finds the
+    /// workers parked with work still on the way to them.
+    pub fn admit(&self) -> Option<Admission<'_>> {
+        let mut s = self.state();
+        if self.is_paused() {
+            return None;
+        }
+        s.takers += 1;
+        Some(Admission { gate: self })
     }
 
     pub fn resume(&self) {
-        let _guard = self.lock.lock().expect("quiesce gate lock");
+        let mut s = self.state();
+        s.paused_at = None;
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -85,9 +191,14 @@ impl QuiesceGate {
     /// pause taken by another thread while the scope is held survives
     /// the drop.
     pub fn drain_scope(&self) -> DrainScope<'_> {
+        let s = self.state();
         self.drains_started.fetch_add(1, Ordering::Relaxed);
         self.drains.fetch_add(1, Ordering::AcqRel);
-        DrainScope { gate: self }
+        self.cv.notify_all();
+        self.wake_workers();
+        let scope = DrainScope { gate: self };
+        self.wait_for_takers(s);
+        scope
     }
 
     /// How many drains have been started on this gate.
@@ -106,27 +217,100 @@ impl QuiesceGate {
     }
 
     pub fn park_if_paused(&self) {
+        let _: Option<()> = self.park_if_paused_or(|| None);
+    }
+
+    /// Park as [`Self::park_if_paused`] does, but leave the park early
+    /// with the work `poll` finds.
+    ///
+    /// Work can reach a parked worker: a producer admitted before the
+    /// pause hands it on after the workers park, or a worker parked for
+    /// one pause is still parked when the next starts. Left there, the
+    /// pause would wait for ever.
+    ///
+    /// In a drain, a flush has to wait for such work itself.
+    pub fn park_if_paused_or<T>(
+        &self,
+        mut poll: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
         if !self.is_paused() {
-            return;
+            return None;
         }
-        let mut guard = self.lock.lock().expect("quiesce gate lock");
+        let mut guard = self.state();
         self.active.fetch_sub(1, Ordering::AcqRel);
         self.cv.notify_all();
+        let mut found = None;
         while self.is_paused() {
-            guard = self.cv.wait(guard).expect("quiesce gate lock");
+            found = poll();
+            if found.is_some() {
+                break;
+            }
+            guard = self
+                .cv
+                .wait_timeout(guard, PARK_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         self.active.fetch_add(1, Ordering::AcqRel);
+        found
+    }
+
+    /// Stop a worker in the middle of a request once the pause has
+    /// lasted its grace, until the resume.
+    ///
+    /// The worker stays counted as active, so the gate does not read
+    /// quiet with a request half done. A drain never stops it: a flush
+    /// wants the request finished.
+    pub fn hold_in_transfer(&self) {
+        if !self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        let mut s = self.state();
+        while let Some(at) = s.paused_at {
+            if at.elapsed() < s.grace {
+                return;
+            }
+            s = self
+                .cv
+                .wait_timeout(s, PARK_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     pub fn wait_quiesced(&self, budget: Duration) -> bool {
-        let guard = self.lock.lock().expect("quiesce gate lock");
-        let (_guard, _result) = self
-            .cv
-            .wait_timeout_while(guard, budget, |_| {
-                self.active.load(Ordering::Acquire) > 0
-            })
-            .expect("quiesce gate lock");
-        self.active.load(Ordering::Acquire) == 0
+        self.wait_quiesced_and(budget, || true)
+    }
+
+    /// [`Self::wait_quiesced`], and `idle` too, for work the gate does
+    /// not count. `idle` is called with no lock held.
+    pub fn wait_quiesced_and(
+        &self,
+        budget: Duration,
+        idle: impl Fn() -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + budget;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            drop(
+                self.cv
+                    .wait_timeout_while(self.state(), left, |_| {
+                        self.active.load(Ordering::Acquire) > 0
+                    })
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            let parked = self.active.load(Ordering::Acquire) == 0;
+            if parked && idle() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            if parked {
+                vmm_core::thread::sleep(left.min(IDLE_POLL));
+            }
+        }
     }
 }
 
@@ -143,56 +327,100 @@ const FLUSH_BUDGETS: FlushBudgets = FlushBudgets {
     best_effort_sync: BEST_EFFORT_SYNC_BUDGET,
 };
 
-/// Quiesce a block backend and sync its file as `intent` asks.
+pub fn quiesce_budget(intent: FlushIntent) -> Duration {
+    FLUSH_BUDGETS.quiesce(intent)
+}
+
+impl FlushBudgets {
+    fn quiesce(&self, intent: FlushIntent) -> Duration {
+        match intent {
+            FlushIntent::Durable => self.durable_quiesce,
+            FlushIntent::BestEffort => self.best_effort_quiesce,
+        }
+    }
+}
+
+/// Quiesce a block backend and sync its file according to the caller's intent.
 ///
 /// Returns an error without a sync if the workers miss their quiesce
 /// deadline. A best-effort sync also fails if its watchdog expires.
 pub fn flush_file(
     gate: &QuiesceGate,
-    file: &File,
+    disk: &Arc<DiskSync>,
     intent: FlushIntent,
     device: &'static str,
 ) -> Result<(), FlushError> {
-    flush_file_with(gate, file, intent, device, FLUSH_BUDGETS, File::sync_data)
+    flush_file_when(gate, disk, intent, device, || true)
+}
+
+/// [`flush_file`], with the sync also waiting for `idle`.
+pub fn flush_file_when(
+    gate: &QuiesceGate,
+    disk: &Arc<DiskSync>,
+    intent: FlushIntent,
+    device: &'static str,
+    idle: impl Fn() -> bool,
+) -> Result<(), FlushError> {
+    let disk = Arc::clone(disk);
+    flush_file_with(gate, intent, device, FLUSH_BUDGETS, idle, move || {
+        disk.sync()
+    })
+}
+
+/// Sync a disk whose I/O the caller has already drained, with no
+/// [`QuiesceGate`]. A best-effort sync fails if its watchdog expires.
+pub fn sync_file(
+    disk: &Arc<DiskSync>,
+    intent: FlushIntent,
+    device: &'static str,
+) -> Result<(), FlushError> {
+    let disk = Arc::clone(disk);
+    sync_file_with(intent, device, FLUSH_BUDGETS, move || disk.sync())
 }
 
 fn flush_file_with<F>(
     gate: &QuiesceGate,
-    file: &File,
+    intent: FlushIntent,
+    device: &'static str,
+    budgets: FlushBudgets,
+    idle: impl Fn() -> bool,
+    sync: F,
+) -> Result<(), FlushError>
+where
+    F: FnOnce() -> io::Result<()> + Send + 'static,
+{
+    // The flush owns this claim and nothing else: a pause another
+    // thread takes while the sync runs must outlive it.
+    let _drain = gate.drain_scope();
+
+    if !gate.wait_quiesced_and(budgets.quiesce(intent), idle) {
+        return Err(FlushError::NotQuiesced(device));
+    }
+
+    sync_file_with(intent, device, budgets, sync)
+}
+
+fn sync_file_with<F>(
     intent: FlushIntent,
     device: &'static str,
     budgets: FlushBudgets,
     sync: F,
 ) -> Result<(), FlushError>
 where
-    F: FnOnce(&File) -> io::Result<()> + Send + 'static,
+    F: FnOnce() -> io::Result<()> + Send + 'static,
 {
-    // The flush owns this claim and nothing else: a pause another
-    // thread takes while the sync runs must outlive it.
-    let _drain = gate.drain_scope();
-
-    let quiesce_budget = match intent {
-        FlushIntent::Durable => budgets.durable_quiesce,
-        FlushIntent::BestEffort => budgets.best_effort_quiesce,
-    };
-    if !gate.wait_quiesced(quiesce_budget) {
-        return Err(FlushError::NotQuiesced(device));
-    }
-
-    let result = match intent {
-        FlushIntent::Durable => sync(file).map_err(FlushError::Sync),
+    match intent {
+        FlushIntent::Durable => sync().map_err(FlushError::Sync),
         FlushIntent::BestEffort => {
-            let worker_file = match file.try_clone() {
-                Ok(file) => file,
-                Err(error) => return Err(FlushError::Sync(error)),
-            };
             let (tx, rx) = mpsc::channel();
             let worker = thread::Builder::new()
                 .name(format!("{device}-flush"))
                 .spawn(move || {
-                    // The receiver may have timed out, so nothing may
-                    // read the sync result.
-                    drop(tx.send(sync(&worker_file)));
+                    // The receiver may have timed out, leaving no observer for
+                    // the eventual sync result. The sync can then hold the
+                    // last disk reference, so a zvol write cache is restored
+                    // late, on this thread; nothing writes through it by then.
+                    drop(tx.send(sync()));
                 });
             match worker {
                 Err(error) => Err(FlushError::Sync(error)),
@@ -211,9 +439,7 @@ where
                 }
             }
         }
-    };
-
-    result
+    }
 }
 
 /// A device, with the id its owner knows it by.
@@ -292,7 +518,7 @@ fn wait_quiesced(dev: &dyn Lifecycle, deadline: Instant) -> bool {
         if now >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(5).min(deadline - now));
+        vmm_core::thread::sleep(Duration::from_millis(5).min(deadline - now));
     }
 }
 
@@ -336,307 +562,4 @@ pub fn wait_all_quiesced_named(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    struct NeverQuiesces;
-
-    /// A drain is owned by whoever holds the scope. For a device reset
-    /// that is the guest, which can repeat it at will, so ending one
-    /// must not release the pause the control plane took to migrate.
-    #[test]
-    fn a_drain_scope_keeps_a_pause_taken_inside_it() {
-        let gate = QuiesceGate::new(0);
-        let drain = gate.drain_scope();
-        assert!(gate.is_paused(), "a drain must hold the workers");
-
-        gate.pause();
-        drop(drain);
-
-        assert!(gate.is_paused(), "the drain released the operator's pause");
-        gate.resume();
-        assert!(!gate.is_paused());
-    }
-
-    /// Two drains can overlap, a guest reset inside a device flush for
-    /// instance, and the first to end must not free the second.
-    #[test]
-    fn one_drain_scope_does_not_end_another() {
-        let gate = QuiesceGate::new(0);
-        let first = gate.drain_scope();
-        let second = gate.drain_scope();
-
-        drop(first);
-        assert!(gate.is_paused(), "one drain ended another");
-
-        drop(second);
-        assert!(!gate.is_paused(), "the last drain left the workers parked");
-    }
-
-    struct FlushTestDevice {
-        gate: QuiesceGate,
-        file: File,
-        sync_calls: Arc<AtomicUsize>,
-        sync_delay: Duration,
-        budgets: FlushBudgets,
-    }
-
-    impl FlushTestDevice {
-        fn new(
-            workers: usize,
-            sync_delay: Duration,
-            budgets: FlushBudgets,
-        ) -> Self {
-            Self {
-                gate: QuiesceGate::new(workers),
-                file: tempfile::tempfile().expect("create flush test file"),
-                sync_calls: Arc::new(AtomicUsize::new(0)),
-                sync_delay,
-                budgets,
-            }
-        }
-    }
-
-    impl Lifecycle for FlushTestDevice {
-        fn type_name(&self) -> &'static str {
-            "flush-test"
-        }
-
-        fn flush_backing(&self, intent: FlushIntent) -> Result<(), FlushError> {
-            let sync_calls = Arc::clone(&self.sync_calls);
-            let sync_delay = self.sync_delay;
-            flush_file_with(
-                &self.gate,
-                &self.file,
-                intent,
-                self.type_name(),
-                self.budgets,
-                move |_file| {
-                    sync_calls.fetch_add(1, Ordering::AcqRel);
-                    thread::sleep(sync_delay);
-                    Ok(())
-                },
-            )
-        }
-    }
-
-    const SHORT_BUDGETS: FlushBudgets = FlushBudgets {
-        durable_quiesce: Duration::from_millis(20),
-        best_effort_quiesce: Duration::from_millis(20),
-        best_effort_sync: Duration::from_millis(20),
-    };
-
-    impl Lifecycle for NeverQuiesces {
-        fn type_name(&self) -> &'static str {
-            "never"
-        }
-
-        fn is_quiesced(&self) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn workers_park_and_resume() {
-        let gate = Arc::new(QuiesceGate::new(2));
-        assert!(!gate.is_quiesced());
-        gate.pause();
-
-        let handles: Vec<_> = (0..2)
-            .map(|_| {
-                let gate = Arc::clone(&gate);
-                thread::spawn(move || gate.park_if_paused())
-            })
-            .collect();
-
-        assert!(gate.wait_quiesced(Duration::from_secs(1)));
-        gate.resume();
-        for handle in handles {
-            handle.join().expect("quiesce worker");
-        }
-        assert_eq!(gate.active.load(Ordering::Acquire), 2);
-    }
-
-    #[test]
-    fn wait_quiesced_reports_running_and_parked_workers() {
-        let gate = Arc::new(QuiesceGate::new(1));
-        assert!(!gate.wait_quiesced(Duration::from_millis(10)));
-
-        gate.pause();
-        let worker_gate = Arc::clone(&gate);
-        let handle = thread::spawn(move || worker_gate.park_if_paused());
-        assert!(gate.wait_quiesced(Duration::from_secs(1)));
-
-        gate.resume();
-        handle.join().expect("quiesce worker");
-    }
-
-    #[test]
-    fn repeated_pause_resume_has_no_lost_wakeup() {
-        let gate = Arc::new(QuiesceGate::new(2));
-        let stop = Arc::new(AtomicBool::new(false));
-        let handles: Vec<_> = (0..2)
-            .map(|_| {
-                let gate = Arc::clone(&gate);
-                let stop = Arc::clone(&stop);
-                thread::spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        gate.park_if_paused();
-                        thread::yield_now();
-                    }
-                })
-            })
-            .collect();
-
-        for _ in 0..1000 {
-            gate.pause();
-            assert!(gate.wait_quiesced(Duration::from_secs(1)));
-            gate.resume();
-
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while gate.active.load(Ordering::Acquire) != 2
-                && Instant::now() < deadline
-            {
-                thread::yield_now();
-            }
-            assert_eq!(gate.active.load(Ordering::Acquire), 2);
-        }
-
-        stop.store(true, Ordering::Release);
-        gate.resume();
-        for handle in handles {
-            handle.join().expect("quiesce worker");
-        }
-    }
-
-    #[test]
-    fn wait_all_quiesced_honors_shared_deadline() {
-        let devices: Vec<Arc<dyn Lifecycle>> = vec![Arc::new(NeverQuiesces)];
-        let budget = Duration::from_millis(50);
-        let started = Instant::now();
-
-        let report = wait_all_quiesced(&devices, budget);
-
-        assert_eq!(report.stuck, vec!["never"]);
-        assert!(started.elapsed() <= budget * 2);
-    }
-
-    #[test]
-    fn named_wait_tells_two_devices_of_one_type_apart() {
-        // Two virtio-blk devices share a type name, so only the id can
-        // say which one is wedged.
-        let devices = vec![
-            NamedDevice {
-                id: Some("blk@4".to_string()),
-                device: Arc::new(NeverQuiesces) as Arc<dyn Lifecycle>,
-            },
-            NamedDevice {
-                id: Some("blk@5".to_string()),
-                device: Arc::new(NeverQuiesces) as Arc<dyn Lifecycle>,
-            },
-        ];
-
-        let report =
-            wait_all_quiesced_named(&devices, Duration::from_millis(20));
-
-        assert_eq!(report.stuck, vec!["never", "never"]);
-        assert_eq!(report.names(), ["never (blk@4)", "never (blk@5)"]);
-        assert_eq!(report.devices()[0].id.as_deref(), Some("blk@4"));
-    }
-
-    #[test]
-    fn a_report_with_no_ids_names_the_type() {
-        let report = QuiesceReport::new(vec!["virtio-blk"]);
-
-        assert!(!report.is_empty());
-        assert_eq!(report.stuck, vec!["virtio-blk"]);
-        assert_eq!(report.names(), ["virtio-blk"]);
-        assert!(QuiesceReport::new(Vec::new()).is_empty());
-    }
-
-    #[test]
-    fn a_quiesced_device_is_not_reported() {
-        let devices = vec![NamedDevice {
-            id: Some("stub@4".to_string()),
-            device: Arc::new(FlushTestDevice::new(
-                0,
-                Duration::ZERO,
-                SHORT_BUDGETS,
-            )) as Arc<dyn Lifecycle>,
-        }];
-
-        let report =
-            wait_all_quiesced_named(&devices, Duration::from_millis(20));
-
-        assert!(report.is_empty());
-        assert!(report.devices().is_empty());
-    }
-
-    #[test]
-    fn best_effort_never_syncs_a_backend_that_did_not_quiesce() {
-        let device = FlushTestDevice::new(1, Duration::ZERO, SHORT_BUDGETS);
-
-        let result = device.flush_backing(FlushIntent::BestEffort);
-
-        assert!(matches!(result, Err(FlushError::NotQuiesced("flush-test"))));
-        assert_eq!(device.sync_calls.load(Ordering::Acquire), 0);
-        assert!(!device.gate.is_paused());
-    }
-
-    #[test]
-    fn durable_never_syncs_a_backend_that_did_not_quiesce() {
-        let device = FlushTestDevice::new(1, Duration::ZERO, SHORT_BUDGETS);
-
-        let result = device.flush_backing(FlushIntent::Durable);
-
-        assert!(matches!(result, Err(FlushError::NotQuiesced("flush-test"))));
-        assert_eq!(device.sync_calls.load(Ordering::Acquire), 0);
-        assert!(!device.gate.is_paused());
-    }
-
-    #[test]
-    fn best_effort_sync_has_a_bounded_watchdog() {
-        let budgets = FlushBudgets {
-            best_effort_sync: BEST_EFFORT_SYNC_BUDGET,
-            ..SHORT_BUDGETS
-        };
-        let device = FlushTestDevice::new(0, Duration::from_secs(30), budgets);
-        let started = Instant::now();
-
-        let result = device.flush_backing(FlushIntent::BestEffort);
-
-        assert!(matches!(result, Err(FlushError::TimedOut)));
-        assert!(started.elapsed() < Duration::from_secs(6));
-        assert!(!device.gate.is_paused());
-    }
-
-    #[test]
-    fn durable_flush_syncs_a_real_file() {
-        let gate = QuiesceGate::new(0);
-        let mut file = tempfile::tempfile().expect("create durable flush file");
-        file.write_all(b"durable data")
-            .expect("write durable flush file");
-
-        let result =
-            flush_file(&gate, &file, FlushIntent::Durable, "real-file");
-
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn flush_restores_the_entry_pause_state() {
-        let running = FlushTestDevice::new(0, Duration::ZERO, SHORT_BUDGETS);
-        running
-            .flush_backing(FlushIntent::Durable)
-            .expect("flush running device");
-        assert!(!running.gate.is_paused());
-
-        let paused = FlushTestDevice::new(0, Duration::ZERO, SHORT_BUDGETS);
-        paused.gate.pause();
-        paused
-            .flush_backing(FlushIntent::Durable)
-            .expect("flush paused device");
-        assert!(paused.gate.is_paused());
-    }
-}
+mod tests;

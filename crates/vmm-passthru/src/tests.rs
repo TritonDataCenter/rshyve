@@ -6,12 +6,14 @@
 //! backend.
 
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use super::*;
 
 use vmm_core::common::{ReadOp, WriteOp};
 use vmm_core::hdl::PptdevLimits;
+use vmm_core::rings::KernelRings;
 use vmm_devices::pci::bits;
 
 /// A device with a 16 KiB MMIO BAR0, a 256-byte I/O BAR1, an empty
@@ -27,6 +29,34 @@ struct FakePpt {
     bar_reads: Mutex<Vec<(usize, u32, u8)>>,
     bar_writes: Mutex<Vec<(usize, u32, u8, u32)>>,
     fail_map: bool,
+    /// The device ignores INTx Disable, as one older than PCI 2.3.
+    no_intx_disable: bool,
+    /// What the kernel reports as the device's MSI vector count.
+    msi_limit: i32,
+    /// The kernel refuses the next MSI setups.
+    fail_msi: AtomicBool,
+    /// Ring stops and starts, and window changes, in order.
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+/// A kernel ring the gate stops, logging into the fake's events.
+struct Rings {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    refuse: AtomicBool,
+}
+
+impl KernelRings for Rings {
+    fn stop(&self) -> std::result::Result<(), String> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err("refused".into());
+        }
+        self.events.lock().unwrap().push("stop");
+        Ok(())
+    }
+
+    fn start(&self) {
+        self.events.lock().unwrap().push("start");
+    }
 }
 
 const MSI_OFF: usize = 0x70;
@@ -94,6 +124,10 @@ impl FakePpt {
             bar_reads: Mutex::new(Vec::new()),
             bar_writes: Mutex::new(Vec::new()),
             fail_map: false,
+            no_intx_disable: false,
+            msi_limit: 4,
+            fail_msi: AtomicBool::new(false),
+            events: Arc::default(),
         }
     }
 }
@@ -119,6 +153,11 @@ impl PptOps for Shared {
             .lock()
             .unwrap()
             .push((offset, width, data));
+        let data = if offset == 0x04 && self.0.no_intx_disable {
+            data & !0x400
+        } else {
+            data
+        };
         let mut cfg = self.0.cfg.lock().unwrap();
         for (i, byte) in
             data.to_le_bytes().iter().enumerate().take(width.into())
@@ -155,23 +194,42 @@ impl PptOps for Shared {
     }
 
     fn limits(&self) -> Result<PptdevLimits> {
-        Ok(PptdevLimits { msi: 4, msix: 0 })
+        Ok(PptdevLimits {
+            msi: self.0.msi_limit,
+            msix: 0,
+        })
     }
 
-    fn map_mmio(&self, gpa: u64, hpa: u64, len: u64) -> Result<()> {
+    fn map_mmio(
+        &self,
+        _rings: &RingsStopped<'_>,
+        gpa: u64,
+        hpa: u64,
+        len: u64,
+    ) -> Result<()> {
         if self.0.fail_map {
             return Err(Error::from(ErrorKind::OutOfMemory));
         }
+        self.0.events.lock().unwrap().push("map");
         self.0.maps.lock().unwrap().push((gpa, hpa, len));
         Ok(())
     }
 
-    fn unmap_mmio(&self, gpa: u64, len: u64) -> Result<()> {
+    fn unmap_mmio(
+        &self,
+        _rings: &RingsStopped<'_>,
+        gpa: u64,
+        len: u64,
+    ) -> Result<()> {
+        self.0.events.lock().unwrap().push("unmap");
         self.0.unmaps.lock().unwrap().push((gpa, len));
         Ok(())
     }
 
     fn setup_msi(&self, addr: u64, data: u64, numvec: i32) -> Result<()> {
+        if self.0.fail_msi.load(Ordering::SeqCst) {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
         self.0
             .msi
             .lock()
@@ -186,15 +244,36 @@ fn null_log() -> Logger {
 }
 
 fn build(fake: FakePpt) -> (Arc<PciPassthru>, Arc<FakePpt>, Arc<PioBus>) {
+    let (dev, fake, bus, _) = build_with_rings(fake);
+    (dev, fake, bus)
+}
+
+/// A device on a gate that holds one recording ring.
+fn build_with_rings(
+    fake: FakePpt,
+) -> (Arc<PciPassthru>, Arc<FakePpt>, Arc<PioBus>, Arc<Rings>) {
     let fake = Arc::new(fake);
     let bus = Arc::new(PioBus::new());
+    let gate = RingGate::new();
+    let rings = Arc::new(Rings {
+        events: Arc::clone(&fake.events),
+        refuse: AtomicBool::new(false),
+    });
+    gate.register(Arc::downgrade(&rings) as Weak<dyn KernelRings>)
+        .expect("register");
     let dev = PciPassthru::attach(
         Box::new(Shared(Arc::clone(&fake))),
+        gate,
         Arc::clone(&bus),
         null_log(),
     )
     .expect("attach");
-    (dev, fake, bus)
+    assert_eq!(
+        std::mem::take(&mut *fake.cfg_writes.lock().unwrap()),
+        [(0x04, 2, 0x400)],
+        "the attach leaves decode, bus master and INTx off"
+    );
+    (dev, fake, bus, rings)
 }
 
 fn write(dev: &PciPassthru, off: u8, len: u8, val: u32) {
@@ -243,11 +322,22 @@ fn a_bar_query_error_other_than_enoent_fails_construction() {
         fn limits(&self) -> Result<PptdevLimits> {
             self.0.limits()
         }
-        fn map_mmio(&self, g: u64, h: u64, l: u64) -> Result<()> {
-            self.0.map_mmio(g, h, l)
+        fn map_mmio(
+            &self,
+            r: &RingsStopped<'_>,
+            g: u64,
+            h: u64,
+            l: u64,
+        ) -> Result<()> {
+            self.0.map_mmio(r, g, h, l)
         }
-        fn unmap_mmio(&self, g: u64, l: u64) -> Result<()> {
-            self.0.unmap_mmio(g, l)
+        fn unmap_mmio(
+            &self,
+            r: &RingsStopped<'_>,
+            g: u64,
+            l: u64,
+        ) -> Result<()> {
+            self.0.unmap_mmio(r, g, l)
         }
         fn setup_msi(&self, a: u64, d: u64, n: i32) -> Result<()> {
             self.0.setup_msi(a, d, n)
@@ -255,6 +345,7 @@ fn a_bar_query_error_other_than_enoent_fails_construction() {
     }
     let err = PciPassthru::attach(
         Box::new(Broken(Shared(Arc::new(FakePpt::new())))),
+        RingGate::new(),
         Arc::new(PioBus::new()),
         null_log(),
     )
@@ -273,6 +364,7 @@ fn sub_page_mmio_bar_is_refused_at_bind() {
     });
     let err = PciPassthru::attach(
         Box::new(Shared(Arc::new(fake))),
+        RingGate::new(),
         Arc::new(PioBus::new()),
         null_log(),
     )
@@ -332,6 +424,30 @@ fn msi_setup_uses_the_shadow_values() {
     assert_eq!(fake.msi.lock().unwrap().last().unwrap().numvec, 0);
 }
 
+// The kernel frees the old vectors before it tries the new ones, so
+// after a failed call it may hold nothing, whatever it held before.
+#[test]
+fn a_failed_msi_setup_is_not_remembered_as_programmed() {
+    let (dev, fake, _) = build(FakePpt::new());
+    write(&dev, 0x74, 4, 0xFEE0_1000);
+    write(&dev, 0x78, 2, 0x0031);
+    write(&dev, 0x72, 2, u32::from(MSI_MSG_CTRL_ENABLE));
+    let first = MsiProgram {
+        addr: 0xFEE0_1000,
+        data: 0x31,
+        numvec: 1,
+    };
+    assert_eq!(fake.msi.lock().unwrap().as_slice(), &[first]);
+
+    fake.fail_msi.store(true, Ordering::SeqCst);
+    write(&dev, 0x78, 2, 0x0032);
+    fake.fail_msi.store(false, Ordering::SeqCst);
+
+    // The guest goes back to the values the kernel no longer holds.
+    write(&dev, 0x78, 2, 0x0031);
+    assert_eq!(fake.msi.lock().unwrap().as_slice(), &[first, first]);
+}
+
 #[test]
 fn msi_capability_reads_come_from_the_shadow() {
     let (dev, _, _) = build(FakePpt::new());
@@ -384,6 +500,101 @@ fn the_header_type_is_read_only() {
     assert!(fake.cfg_writes.lock().unwrap().is_empty());
 }
 
+// INTx Disable clear with no host handler is an interrupt storm on a
+// shared line, and SERR or parity reporting lets the guest signal
+// system errors to the root port.
+#[test]
+fn only_decode_and_bus_master_reach_the_physical_command_register() {
+    let (dev, fake, _) = build(FakePpt::new());
+    for guest in [0x0000u32, 0x0546, 0xFFFF, 0x0007] {
+        write(&dev, 0x04, 2, guest);
+        assert_eq!(read(&dev, 0x04, 2), guest, "the guest's own view");
+    }
+    let writes = fake.cfg_writes.lock().unwrap();
+    let sent: Vec<u32> = writes
+        .iter()
+        .filter(|(off, _, _)| *off == 0x04)
+        .map(|(_, _, val)| *val)
+        .collect();
+    assert_eq!(sent, [0x0400, 0x0406, 0x0407, 0x0407]);
+}
+
+#[test]
+fn a_device_that_ignores_intx_disable_is_refused() {
+    let fake = FakePpt {
+        no_intx_disable: true,
+        ..FakePpt::new()
+    };
+    let err = PciPassthru::attach(
+        Box::new(Shared(Arc::new(fake))),
+        RingGate::new(),
+        Arc::new(PioBus::new()),
+        null_log(),
+    )
+    .err()
+    .expect("refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("INTx Disable"), "{err}");
+}
+
+// PCIe lets a function that raises no INTx hard-wire INTx Disable to 0,
+// and SR-IOV requires it of a virtual function.
+#[test]
+fn a_device_with_no_interrupt_pin_may_hard_wire_intx_disable() {
+    let fake = FakePpt {
+        no_intx_disable: true,
+        ..FakePpt::new()
+    };
+    fake.cfg.lock().unwrap()[CFG_INTERRUPT_PIN] = 0;
+    let (dev, fake, _) = build(fake);
+    assert_eq!(read(&dev, 0x3D, 1), 0, "the guest sees no pin either");
+
+    write(&dev, 0x04, 2, 0x0006);
+    assert_eq!(
+        fake.cfg_writes.lock().unwrap().as_slice(),
+        &[(0x04, 2, 0x0406)],
+        "INTx Disable is still written"
+    );
+}
+
+#[test]
+fn a_device_the_host_has_no_msi_vector_for_is_refused() {
+    let fake = FakePpt {
+        msi_limit: -1,
+        ..FakePpt::new()
+    };
+    let fake = Arc::new(fake);
+    let err = PciPassthru::attach(
+        Box::new(Shared(Arc::clone(&fake))),
+        RingGate::new(),
+        Arc::new(PioBus::new()),
+        null_log(),
+    )
+    .err()
+    .expect("refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("no MSI vector"), "{err}");
+    assert!(
+        fake.cfg_writes.lock().unwrap().is_empty(),
+        "refused before the device is touched"
+    );
+}
+
+// The kernel's MSI setup can fall back to the fixed interrupt. The line
+// stays off even then: a guest could hold it asserted.
+#[test]
+fn intx_stays_disabled_with_msi_set_up() {
+    let (dev, fake, _) = build(FakePpt::new());
+    write(&dev, 0x74, 4, 0xFEE0_1000);
+    write(&dev, 0x72, 2, u32::from(MSI_MSG_CTRL_ENABLE));
+    assert_eq!(fake.msi.lock().unwrap().last().expect("setup").numvec, 1);
+    write(&dev, 0x04, 2, 0x0007);
+    write(&dev, 0x72, 2, 0);
+
+    let writes = fake.cfg_writes.lock().unwrap();
+    assert_eq!(writes.as_slice(), &[(0x04, 2, 0x0407)]);
+}
+
 #[test]
 fn mmio_bar_is_mapped_only_while_decode_is_enabled() {
     let (dev, fake, _) = build(FakePpt::new());
@@ -395,7 +606,10 @@ fn mmio_bar_is_mapped_only_while_decode_is_enabled() {
         fake.maps.lock().unwrap().as_slice(),
         &[(0xC000_0000, 0xF000_0000, 0x4000)]
     );
-    assert_eq!(fake.cfg_writes.lock().unwrap().as_slice(), &[(0x04, 2, 2)]);
+    assert_eq!(
+        fake.cfg_writes.lock().unwrap().as_slice(),
+        &[(0x04, 2, 0x402)]
+    );
 
     // A move unmaps the old window and maps the new one.
     write(&dev, 0x10, 4, 0xC100_0000);
@@ -495,7 +709,10 @@ fn pio_handler_does_not_keep_the_device_alive() {
 fn a_dword_write_at_the_command_register_drops_the_status_half() {
     let (dev, fake, _) = build(FakePpt::new());
     write(&dev, 0x04, 4, 0xFFFF_0006);
-    assert_eq!(fake.cfg_writes.lock().unwrap().as_slice(), &[(0x04, 2, 6)]);
+    assert_eq!(
+        fake.cfg_writes.lock().unwrap().as_slice(),
+        &[(0x04, 2, 0x406)]
+    );
     assert_eq!(read(&dev, 0x04, 2), 6);
     assert_eq!(read(&dev, 0x06, 2), 0x10, "status from hardware");
 }
@@ -528,4 +745,66 @@ fn merge_and_extract_are_inverse_at_every_offset() {
     assert_eq!(merge_bytes(dword, 0x01, 1, 0xEE), 0x4433_EE11);
     assert_eq!(merge_bytes(dword, 0x02, 2, 0xBEEF), 0xBEEF_2211);
     assert_eq!(merge_bytes(dword, 0x00, 4, 0), 0);
+}
+
+#[test]
+fn a_window_moves_only_with_every_kernel_ring_stopped() {
+    // A window change takes the VM write lock, and a viona worker
+    // alive across it can deadlock the host.
+    let (dev, fake, _, _rings) = build_with_rings(FakePpt::new());
+    write(&dev, 0x10, 4, 0xC000_0000);
+    assert!(fake.events.lock().unwrap().is_empty(), "nothing to map");
+
+    write(&dev, 0x04, 2, u32::from(PCI_CMD_MMIO_EN));
+    write(&dev, 0x10, 4, 0xC100_0000);
+
+    assert_eq!(
+        *fake.events.lock().unwrap(),
+        ["stop", "map", "start", "stop", "unmap", "map", "start"]
+    );
+}
+
+#[test]
+fn a_ring_that_will_not_stop_moves_no_window_until_a_later_access() {
+    let (dev, fake, _, rings) = build_with_rings(FakePpt::new());
+    rings.refuse.store(true, Ordering::SeqCst);
+    write(&dev, 0x10, 4, 0xC000_0000);
+    write(&dev, 0x04, 2, u32::from(PCI_CMD_MMIO_EN));
+    assert!(
+        fake.maps.lock().unwrap().is_empty(),
+        "mapped with rings alive"
+    );
+
+    rings.refuse.store(false, Ordering::SeqCst);
+    read(&dev, 0x00, 4);
+
+    assert_eq!(
+        fake.maps.lock().unwrap().as_slice(),
+        &[(0xC000_0000, 0xF000_0000, 0x4000)]
+    );
+}
+
+#[test]
+fn a_guest_moving_its_bar_in_a_loop_is_held_to_a_budget() {
+    // Each move stops every kernel ring of the VM. Past the budget the
+    // window closes once, and then nothing moves.
+    let (dev, fake, _, _rings) = build_with_rings(FakePpt::new());
+    write(&dev, 0x04, 2, u32::from(PCI_CMD_MMIO_EN));
+    for i in 0..1000u32 {
+        let gpa = if i % 2 == 0 { 0xC000_0000 } else { 0xC100_0000 };
+        write(&dev, 0x10, 4, gpa);
+    }
+
+    let stops = fake
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == "stop")
+        .count();
+    assert_eq!(stops, REMAP_BURST as usize + 1, "the burst and one clear");
+    assert_eq!(
+        fake.events.lock().unwrap().iter().rev().nth(1),
+        Some(&"unmap")
+    );
 }

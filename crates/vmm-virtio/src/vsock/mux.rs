@@ -15,8 +15,9 @@ use std::sync::Mutex;
 
 use super::conn::{State, VsockConn};
 use super::packet::{
-    ConnKey, VsockHdr, CID_HOST, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW,
-    OP_SHUTDOWN, SHUTDOWN_RCV, SHUTDOWN_SEND, TYPE_STREAM,
+    ConnKey, VsockHdr, CID_HOST, OP_CREDIT_REQUEST, OP_CREDIT_UPDATE,
+    OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW, OP_SHUTDOWN, SHUTDOWN_RCV,
+    SHUTDOWN_SEND, TYPE_STREAM,
 };
 
 /// Bytes of guest-bound payload buffered before the device stops
@@ -103,6 +104,25 @@ impl VsockMux {
         self.guest_cid
     }
 
+    /// The next host port [`Self::reserve_host_connect`] tries.
+    pub fn next_host_port(&self) -> u32 {
+        self.next_host_port.load(Ordering::Relaxed)
+    }
+
+    /// Go on from the port a saved device had reached. Only for a
+    /// device with no connection yet: the restore calls it before the
+    /// vCPUs run.
+    ///
+    /// Returns false, and changes nothing, for a port outside the range
+    /// this allocator hands out.
+    pub fn continue_host_ports_at(&self, port: u32) -> bool {
+        if port < EPHEMERAL_PORT_BASE {
+            return false;
+        }
+        self.next_host_port.store(port, Ordering::Relaxed);
+        true
+    }
+
     /// Queue a packet for the guest. Returns false when the backlog is
     /// full, which tells the caller to stop reading its host socket.
     pub fn push_rx(&self, pkt: RxPacket) -> bool {
@@ -185,7 +205,11 @@ impl VsockMux {
             return None;
         }
         for _ in 0..=MAX_CONNS {
-            let host_port = self.next_host_port.fetch_add(1, Ordering::Relaxed);
+            // The conns lock serializes allocation, so a load and a
+            // store do not race another reservation.
+            let host_port = self.next_host_port.load(Ordering::Relaxed);
+            let next = host_port.checked_add(1).unwrap_or(EPHEMERAL_PORT_BASE);
+            self.next_host_port.store(next, Ordering::Relaxed);
             let key = ConnKey {
                 guest_port,
                 host_port,
@@ -361,10 +385,19 @@ impl VsockMux {
         if hdr.op == OP_RW {
             conn.record_forwarded(payload.len() as u32);
         }
+        let credit = (!closed
+            && conn.take_credit_update(hdr.op == OP_CREDIT_REQUEST))
+        .then(|| conn.our_credit());
         drop(conns);
 
         if let Some(op) = reply {
             self.push_rx(RxPacket::control(hdr.reply(op)));
+        }
+        if let Some((buf_alloc, fwd_cnt)) = credit {
+            let mut update = hdr.reply(OP_CREDIT_UPDATE);
+            update.buf_alloc = buf_alloc;
+            update.fwd_cnt = fwd_cnt;
+            self.push_rx(RxPacket::control(update));
         }
         if closed {
             self.forget(key);

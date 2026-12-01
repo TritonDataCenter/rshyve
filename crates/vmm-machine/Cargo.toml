@@ -15,12 +15,20 @@ vmm_devices.workspace = true
 vmm_virtio.workspace = true
 vmm_boot.workspace = true
 bhyve_api.workspace = true
+viona_api.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+serde_json.workspace = true
 slog.workspace = true
 slog-async.workspace = true
 slog-term.workspace = true
 usdt = { workspace = true, features = ["asm"] }
+uuid.workspace = true
+
+# The privilege lock speaks setppriv(2) through the existing binding
+# rather than a hand-rolled FFI; it only exists on illumos.
+[target.'cfg(any(target_os = "illumos", target_os = "solaris"))'.dependencies]
+illumos-priv = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

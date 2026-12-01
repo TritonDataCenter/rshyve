@@ -13,6 +13,7 @@
 //! device allocate without bound.
 
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use slog::{debug, warn};
@@ -114,9 +115,21 @@ impl VirtioVsock {
 
     /// A guest-initiated connection: dial `<socket>_<port>` on the host.
     fn connect_out(&self, key: ConnKey, port: u32) {
-        // Guest connections share the one reader table with host peers,
-        // so the device thread ceiling holds. Reserve before the dial,
-        // so nothing opens that cannot be served.
+        if !crate::vsock::guest_connects_allowed() {
+            if !self.shared.warned_no_connects.swap(true, Ordering::AcqRel) {
+                warn!(
+                    self.shared.log,
+                    "virtio-vsock refuses guest connects \
+                    under the privilege lock"
+                );
+            }
+            self.shared.mux.refuse_guest_connect(key);
+            return;
+        }
+        // The reader table bounds the threads this device holds, and it
+        // is one table: a guest that opened connections outside it
+        // doubled the ceiling every other path is held to. Reserved
+        // before the dial, so nothing is opened that cannot be served.
         let Some(slot) = self.shared.reserve_reader() else {
             debug!(self.shared.log, "virtio-vsock refused a guest connect";
                 "reason" => "reader table full");

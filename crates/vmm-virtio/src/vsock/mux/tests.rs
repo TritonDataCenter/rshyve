@@ -702,3 +702,62 @@ fn a_guest_request_opens_the_window_it_names() {
         "the window the guest named on its REQUEST was dropped"
     );
 }
+
+/// A guest that only sends hears our fwd_cnt from nothing but a
+/// CREDIT_UPDATE, so one goes out each half window it sends.
+#[test]
+fn a_one_way_guest_stream_gets_credit_updates() {
+    let m = mux();
+    let key = ConnKey {
+        guest_port: 1024,
+        host_port: 50000,
+    };
+    established(&m, key, 64 * 1024);
+
+    let chunk = vec![0u8; 16 * 1024];
+    let mut sent = 0u32;
+    let mut updates = Vec::new();
+    while sent < DEFAULT_BUF_ALLOC {
+        let mut h = guest_hdr(OP_RW, key.guest_port, key.host_port);
+        h.len = chunk.len() as u32;
+        m.on_guest_packet(&h, chunk.clone());
+        sent += chunk.len() as u32;
+        updates.extend(
+            drain(&m)
+                .into_iter()
+                .filter(|p| p.hdr.op == OP_CREDIT_UPDATE)
+                .map(|p| (p.hdr.buf_alloc, p.hdr.fwd_cnt)),
+        );
+    }
+    assert_eq!(
+        updates,
+        vec![
+            (DEFAULT_BUF_ALLOC, DEFAULT_BUF_ALLOC / 2),
+            (DEFAULT_BUF_ALLOC, DEFAULT_BUF_ALLOC),
+        ]
+    );
+}
+
+#[test]
+fn a_credit_request_is_answered_with_our_credit() {
+    let m = mux();
+    let key = ConnKey {
+        guest_port: 1024,
+        host_port: 50000,
+    };
+    established(&m, key, 64 * 1024);
+    let mut h = guest_hdr(OP_RW, key.guest_port, key.host_port);
+    h.len = 5;
+    m.on_guest_packet(&h, b"hello".to_vec());
+    assert!(drain(&m).is_empty());
+
+    m.on_guest_packet(
+        &guest_hdr(OP_CREDIT_REQUEST, key.guest_port, key.host_port),
+        vec![],
+    );
+    let out = drain(&m);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].hdr.op, OP_CREDIT_UPDATE);
+    assert_eq!(out[0].hdr.buf_alloc, DEFAULT_BUF_ALLOC);
+    assert_eq!(out[0].hdr.fwd_cnt, 5);
+}

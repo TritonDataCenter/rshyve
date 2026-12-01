@@ -56,8 +56,11 @@ not used.
 | **Filesystem** | | |
 | `virtio-fs` | yes | yes |
 | virtio-fs DAX, xattrs, ACLs, locks | no | no |
-| **Display and input** | | |
+| **Display, audio and input** | | |
 | `fbuf` framebuffer with VNC on a Unix socket | caveat | ignored |
+| `virtio-gpu` 2D display with VNC on a Unix socket | exp | refused |
+| RDP (TLS, one account) for a `virtio-gpu` display | exp | refused |
+| `virtio-snd` playback, sent over RDP | exp | refused |
 | VNC over TCP, VGA | no | no |
 | PS/2 keyboard (always present) | yes | no |
 | `xhci` absolute tablet | caveat | ignored |
@@ -115,7 +118,8 @@ device has run with passthrough.
 `--migrate-listen`, `--control-socket`, `--mdata-nics`,
 `--mdata-resolvers`, `--mdata-ssh-keys`, `--mdata-root-pw`, `--vtpm`,
 `--vtpm-state-dir`, `--hyperv`, `--tsc-freq-hz`, and a `-s` spec with
-`bootindex=`. The device catalog (`bin/firehyve/src/devices.rs`) refuses
+`bootindex=`. `hardening_from_cli` refuses `--priv-drop=false` and a
+`virtio-fs` spec. The device catalog (`bin/firehyve/src/devices.rs`) refuses
 a PCI driver that it does not implement.
 
 firehyve accepts what the bhyve zone brand puts on every zone, logs a
@@ -153,7 +157,7 @@ Unknown options:
 | Driver | Unknown option |
 |---|---|
 | `virtio-blk`, `virtio-blk-pci`, `nvme` | ignored |
-| `virtio-net-viona` | ignored |
+| `virtio-net-viona` | ignored, but a malformed `qpair` is a startup error |
 | `passthru`, `xhci`, `virtio-rnd`, `hostbridge`, `lpc` | the config is not read |
 | `fbuf`, `virtio-console`, `virtio-fs`, `virtio-vsock`, `ahci-cd` | startup error |
 
@@ -251,7 +255,7 @@ firehyve -c 2 -m 512M \
 ### virtio-blk (both)
 
 ```
--s <slot>,virtio-blk,<path>[,ro][,nodelete][,sectorsize=N][,num-queues=N]
+-s <slot>,virtio-blk,<path>[,ro][,nodelete][,sectorsize=N][,num-queues=N][,ser=<id>|,serial=<id>]
 ```
 
 - Defaults: writable, 512-byte logical blocks, and one queue per vCPU,
@@ -268,8 +272,9 @@ firehyve -c 2 -m 512M \
   which the device validates and completes with no I/O. `nodelete`
   removes DISCARD. A DISCARD request then gets `VIRTIO_BLK_S_UNSUPP`.
 
-The backing store is a plain file: a raw image, a zvol device or an ISO.
-The capacity comes from `fstat`, so a device whose size reads as 0 is a
+The backing store is a plain file: a raw image, a zvol raw node
+(`/dev/zvol/rdsk/...`) or an ISO. A writable block node is refused
+([Disk flush and write cache](#disk-flush-and-write-cache)). The capacity comes from `fstat`, so a device whose size reads as 0 is a
 zero-size disk. The transport is transitional virtio PCI with 128
 entries per ring and one MSI-X vector per queue plus one for config.
 
@@ -277,35 +282,44 @@ entries per ring and one MSI-X vector per queue plus one for config.
 request that reaches the disk runs on a worker, through a host buffer
 ([architecture.md](architecture.md#virtio-blk-copies-through-host-memory)).
 
-`VIRTIO_BLK_T_GET_ID` returns `vmm-virtio-blk` for every disk, so a
-guest cannot tell two disks apart by serial.
+`VIRTIO_BLK_T_GET_ID` answers what C bhyve answers (`crates/vmm-virtio/src/block/ident.rs`): the `serial=` or `ser=` value when the spec gives one (`serial=` wins, as in C bhyve), cut to 20 bytes, and otherwise `BHYVE-XXXX-XXXX-XXXX`, the first six bytes of the MD5 of the backing path exactly as the spec writes it. Every disk of a VM has its own ID, and a guest moved from C bhyve keeps the IDs it had. A guest first started under rshyve sees its disk IDs change from the old constant `vmm-virtio-blk`, which matters to one that mounts by ID, such as Linux's `/dev/disk/by-id/virtio-<id>`. A migration or a firehyve snapshot carries the ID, and the destination answers it until the guest's next cold boot, whatever its own path gives: one that spells the backing path otherwise, or a fork of the VM on a disk of its own. A snapshot saved before the ID was carried restores with the old constant, which its guest saw.
 
 ### NVMe (rshyve)
 
 ```
--s <slot>,nvme,<path>[,ro]
+-s <slot>,nvme,<path>[,ro][,ser=<serial>][,eui64=<n>]
+-s <slot>,nvme,mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>][,ser=<serial>][,eui64=<n>]
 ```
 
-Only `ro` has an effect. `sectorsize=`, `num-queues=` and `nodelete`
-parse and are ignored. The logical block size is always 512.
+The second form puts the namespace on a MantaBlock volume, with 4 KiB blocks and no write cache when the engine's writes are durable. It is parsed strictly; see [cli.md](cli.md#nvme-on-a-mantablock-volume). The rest of this section is about the first form.
 
-- NVMe 1.0, one namespace (NSID 1), 8 worker threads that read and
-  write guest memory directly with `preadv`/`pwritev`.
+For a file or a zvol, only `ro`, `ser=` and `eui64=` have an effect.
+`sectorsize=`, `num-queues=` and `nodelete` parse and are ignored. The
+namespace has 512-byte logical blocks and a volatile write cache.
+
+- Reports NVMe 1.4, as C bhyve does. One namespace (NSID 1). The default
+  backend is 8 worker threads that read and write guest memory directly
+  with `preadv`/`pwritev`.
 - MDTS 9 (2 MiB). Up to 15 I/O queue pairs of up to 4096 entries.
-- Admin commands: Identify (CNS 0 and 1), Create and Delete I/O SQ and
-  CQ, Get and Set Features, Abort (always "not found"), and Get Log Page
-  for Error Information (zeros), SMART (a temperature and the spare
-  values) and Firmware Slot. Other log pages return Invalid Log Page.
-- I/O commands: READ, WRITE, FLUSH. No Dataset Management, Write Zeroes
-  or Compare, and `ONCS` is 0.
+- Admin commands: Identify (CNS 0 and 1, the active namespace list and
+  the namespace descriptor list, CNS 2 and 3), Create and Delete I/O SQ
+  and CQ, Get and Set Features, Abort (always "not found"), and Get Log
+  Page for Error Information (zeros), SMART (a temperature of 300 K and
+  100% spare) and Firmware Slot. Other log pages return Invalid Log
+  Page. The temperature thresholds read 343 K, as in C bhyve. Set
+  Features Temperature Threshold is accepted and not kept.
+- I/O commands: READ, WRITE, FLUSH. A host file is offered no Dataset
+  Management or Write Zeroes, and `ONCS` is 0. The MantaBlock form
+  offers both when its engine zeroes. There is no Compare.
 - A read-only namespace is the tested way to give installation media to
-  a UEFI guest. A write to it returns the status code `0x0082` with DNR.
-  That value has status code type 0 (generic), so a guest reads it as
-  "Namespace Not Ready", not "Attempted Write to Read Only Range",
-  which is type 1.
-- The serial is `TRITON-NVME-<dev>`, from the PCI device number only.
-  Two controllers at different functions of one slot get the same
-  serial.
+  a UEFI guest.
+- A completion that finds the guest completion queue full is held, not
+  dropped. Pause, reset, flush and export wait for every command in
+  flight.
+
+Identify reports C bhyve's forms except for the namespace IDs, the serial's padding and the order of a given EUI-64's bytes (`crates/vmm-storage/src/nvme/identity.rs`): serial `NVME-<slot>-<func>` (space-padded, as NVMe pads an ASCII field; C bhyve's `snprintf` leaves it NUL-padded), model `bhyve-NVMe`, firmware `1.0`, no namespace EUI-64, a namespace NGUID of `md5("<name>")[2..10]` followed by the EUI-64-shaped `((0x589CFC200000 | md5("<name>")[0..2]) << 16) | (bus << 8 | slot << 3 | func)`, and a SUBNQN of `nqn.2013-12.org.illumos:bhyve-<name>-<bus>-<slot>-<func>`. C bhyve's `<name>` is the VM name (`SYSbhyve-<zone did>` from the brand), which changes from host to host. This VMM's is the `-U` UUID, which does not, so a guest moved from C bhyve sees its disks renamed; see [cli.md](cli.md#nvme-disk-names). An illumos guest takes the disk's devid from the NGUID, else the EUI-64, and Linux its WWID. C bhyve reports an EUI-64 alone, `((0x589CFC200000 | crc16("<name><bus><slot><func>")) << 16) | nsid`, which hashes the address with the name into 16 bits, so two controllers of one VM, or two VMs, can share one. NVMe requires an EUI-64 to be globally unique or 0h, so this VMM reports 0h and an NGUID that keeps the address whole and 80 bits of the name's hash, in the same FreeBSD block. `ser=` replaces the serial as it does in C bhyve, and `eui64=` reports the given EUI-64 and no NGUID, as C bhyve does, in either form of the spec, except that a given EUI-64 is reported in the order it was written, where C bhyve on x86 reverses its bytes. CNTLID is `1 + slot + 32 * func`; C bhyve leaves it 0. The controller reports NVMe 1.4, as C bhyve does: illumos and Linux read the NGUID only from 1.2, and Linux drops a namespace whose descriptor list (CNS 3) it cannot read from 1.3, so that list holds the NGUID, or a given EUI-64.
+
+The migration payload carries what Identify reported: the NVMe version, serial, model, firmware revision, CNTLID, NGUID, EUI-64 and SUBNQN. The destination reports them in place of what its own command line would give, until the guest's next cold boot, since a guest names its disks after them and Linux drops a namespace whose identifiers change across a reset. It refuses a version other than 1.4, which its VS register cannot report. A controller the guest has disabled carries them too, since a driver resetting it has already read them. An NVMe or virtio-blk disk moves only on `vmm-migrate-ron/14`: older builds reported NVMe 1.0 with no namespace IDs and a constant virtio-blk ID, and carried neither identity.
 
 ### AHCI CD-ROM (rshyve)
 
@@ -326,34 +340,59 @@ No options. `bootindex=N` is removed before this parser sees the spec.
   SENSE(10) pages 0x01 and 0x2A, REPORT LUNS. Others get ILLEGAL
   REQUEST.
 
-### zvol write cache
+### Disk flush and write cache
 
-For a writable virtio-blk or NVMe backing store, the VMM tries
-`DKIOCGETWCE`/`DKIOCSETWCE` (`crates/vmm-devices/src/blkdev.rs`) and puts
-the old value back when the device goes away. Regular files are skipped.
-`ro` disks and `ahci-cd` do not use it.
+A writable virtio-blk or NVMe backing fd is handled by type (`crates/vmm-devices/src/blkdev.rs`). Skipped entirely under `ro`. `ahci-cd` does not use it.
+
+- **Regular file**: guest flushes call fsync.
+- **Block device** (`/dev/zvol/dsk/...`, `/dev/dsk/...`, `/dev/lofi/...`): refused when writable. For a `dsk` path under `/dev` the error names the raw node to use; for `/dev/lofi` it says to use a zvol, since raw lofi is refused too; for any other path it says to use the raw (character) node. Specfs answers ENOTTY to every disk ioctl on a block node, and writes wait in its page cache (full MAXBSIZE blocks also start async writeback). fsync drains that cache and tries the device flush but hides both errors, and after one ENOTSUP or ENOTTY it never flushes the node again. A read-only block node is allowed.
+- **zvol character device** (`/dev/zvol/rdsk/...`), found by the driver's `DKIOCINFO` drive name `zvol`, not by path: the write cache is turned on (`DKIOCSETWCE=1`, best effort) for speed. Every guest flush sends `DKIOCFLUSHWRITECACHE`, which on a zvol always commits the ZIL, and every error goes back to the guest. On drop, the cache is turned off if it was off when this open checked (best effort). Two opens can both see it off, both turn it on and both turn it off; that is harmless because every zvol flush commits the ZIL (with `sync=disabled` nothing commits and the cache state changes nothing either). A failed cache change is logged as a warning. If the process dies without running drop, the cache stays on until the zvol minor is recreated, which is safe for the same reason.
+- **Any other character device** (`/dev/rdsk/...`): the write cache is never changed. `DKIOCGETWCE` answering anything but on, off, ENOTSUP or ENOTTY refuses the disk. If it reads on, `DKIOCSETWCE=1` is sent once to refresh sd's own copy of the cache state (sd answers a flush with success and sends nothing while that copy says off), and the disk is refused if that call fails (sd answers EINVAL when the cache mode is not changeable or `sd.conf` disables the cache). Then `DKIOCFLUSHWRITECACHE` is probed:
+  - The probe works: every guest flush sends the ioctl and every error goes back to the guest.
+  - The probe answers ENOTSUP (the driver says it has no cache, for example an NVMe namespace without a volatile write cache): accepted, with no-op flushes, only if `DKIOCGETWCE` read off or answered ENOTSUP or ENOTTY. If it read on, the disk has a volatile cache it cannot flush and is refused. This trusts a driver that answers ENOTSUP to have no volatile cache (for example vioblk without the FLUSH feature in a nested guest).
+  - The probe answers ENOTTY (the driver does not know the flush ioctl): refused. Raw lofi (`/dev/rlofi/...`) is one: it can wrap an sd or NVMe device, and its fsync of that device goes through specfs, which drops the device flush result. Attach it read-only or use a zvol.
+  - Any other errno from the probe refuses the disk.
+
+  Every refusal says what to do next: attach the disk read-only, turn its write cache off, or use a zvol.
+
+The probe result is decided once, at open. If the cache is turned on out of band after that (a uscsi MODE SELECT, a drive reset that restores WCE=1, an NVMe passthrough SET FEATURES), the driver's own flag can go stale and later flushes can be no-ops. Userland cannot detect this, and every user of the flush ioctl has the same exposure. sd's `suppress_cache_flush` setting also makes flushes no-ops by design.
 
 ## Network
 
 ```
--s <slot>,virtio-net-viona,<vnic>[,promiscphys]
+-s <slot>,virtio-net-viona,<vnic>[,promiscphys][,qpair=<n>]
 ```
 
 This is the only network driver. `promiscphys` or `promiscphys=true`
-turns on promiscuous mode. Other options, `mtu=` included, are ignored.
+turns on promiscuous mode. `qpair=<n>` sets the number of queue pairs.
+A `qpair` that is not a count of 1 or more is an error, and a count
+above 8 is cut to 8 with a warning. Other options, `mtu=` included, are
+ignored.
 
 The host needs `/dev/viona`, `libdladm` and a VNIC that already exists.
 Neither binary creates or configures a VNIC. The MAC address comes from
 the VNIC. If the VNIC lookup fails, the device does not attach.
 
-- Two queues (RX and TX) of 256 entries, 3 MSI-X vectors, and one
-  `viona-intr-poll` thread per device.
+- Queues of 256 entries: an RX and a TX queue for each queue pair, and
+  a control queue after them when there is more than one pair. One
+  MSI-X vector per queue and one for config.
+- rshyve offers one pair per vCPU, up to 8, unless `qpair=<n>` gives a
+  count. firehyve offers one unless told. More than one pair needs viona
+  interface version 6. An older kernel gets one pair.
+- The kernel injects the interrupt of a ring whose MSI-X vector is
+  assigned and unmasked. One `viona-intr-poll` thread per device
+  delivers the rest: INTx, and a vector that the guest holds masked.
 - EVENT_IDX is not offered: viona suppresses notifications in the
   kernel.
 - Link status is always up.
-- No multiqueue, no MTU setting and no control queue. The viona
-  interface version is not checked, so a mismatched kernel module shows
-  as an ioctl error.
+- The control queue takes one command,
+  `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`, and answers every other with an
+  error. There is no MTU setting.
+- The viona interface version is read only to decide whether more than
+  one pair can be offered. Any other mismatch with the kernel module
+  shows as an ioctl error.
+- The pair count is part of the device's shape. A migration destination
+  must be started with the same count.
 
 ## Serial and console
 
@@ -475,7 +514,7 @@ stat'd.
 -s <slot>[:<func>],fbuf[,vga=off][,unix=<path>][,password=<pw>|password-file=<path>][,w=<n>][,h=<n>]
 ```
 
-- Parser: `parse_fbuf_config` in `bin/rshyve/src/pcidev.rs`. Any other
+- Parser: `parse_fbuf_config` in `bin/rshyve/src/pcidev/display.rs`. Any other
   option, `vga=on`, `tcp=`, `rfb=` and `wait` included, is an error.
   `vga=off` is accepted and does nothing. There is no VGA emulation.
 - Defaults: socket `/var/run/rshyve/<vm>/vnc.sock`, no password,
@@ -489,19 +528,62 @@ stat'd.
 - The guest can change the resolution through BAR0, up to 2048x2048. A
   resolution from the command line is not checked against the BAR, so
   a size that is too large gives a cut-off picture.
-- The RFB server speaks protocol 3.8 and sends XRGB8888 as one
-  full-screen Raw rectangle. It sends DesktopSize when the client
-  supports it. A client that does not gets updates clipped to its
-  first size. `SetPixelFormat` is ignored.
-- The frame loop runs every 33 ms and reads one client message per
-  pass, so input is limited to about 30 events a second. One client at
-  a time.
+- A resolution change reaches a client that asked for the DesktopSize
+  or ExtendedDesktopSize pseudo-encoding. A client request to change
+  the size is refused: only the guest can.
+
+### The VNC server (fbuf and virtio-gpu)
+
+One RFB server serves both displays (`crates/vmm-hid/src/vnc/mod.rs`).
+
+- It speaks RFB 3.8, and 3.3 or 3.7 to a client that asks for one. It
+  always sends XRGB8888. `SetPixelFormat` is ignored, so a client that
+  depends on its own format shows wrong colours.
+- It sends Raw, or ZRLE when the client lists it. It answers an
+  incremental update request only when something changed, and then
+  sends only the 64x64 tiles that differ from what the client has.
+- It looks for a frame every 33 ms for fbuf and every 16.7 ms for
+  virtio-gpu, and reads one client message per pass, so input is
+  limited to about 30 or 60 events a second.
+- A client that lists the Cursor pseudo-encoding gets the guest's
+  pointer to draw itself. A client that lists ExtendedDesktopSize can
+  ask for a new size: virtio-gpu passes the request to the guest, and
+  fbuf refuses it.
+- One client at a time. A new connection replaces the one in service.
 - Authentication is legacy RFB VncAuth. With no password, only "None"
   is offered. With a password, only VncAuth is offered. DES uses the
   first 8 bytes of the password. No encryption and no rate limit
   (OSF-7). The socket is 0600 in a 0700 directory, with no peer
   credential check.
 - Clipboard text is discarded.
+
+### virtio-gpu, VNC and RDP
+
+```
+-s <slot>[:<func>],virtio-gpu[,unix=<path>][,password-file=<path>][,password=<pw>][,w=<n>][,h=<n>]
+    [,rdp=<addr:port>|unix:<path>,rdp-cert=<pem>,rdp-key=<pem>,rdp-user=<name>,rdp-password-file=<path>]
+```
+
+A walkthrough of the whole setup, guest included, is in [remote-desktop.md](remote-desktop.md).
+
+A VirtIO 1.x GPU, 2D only: one scanout, no EDID, no 3D (`crates/vmm-virtio/src/gpu/mod.rs`). The guest renders into its own memory and tells the device which rectangle changed, so the servers send only that. `w=` and `h=` are the size the device offers the guest as preferred (default 1024x768), at most 128 MiB of pixels, the largest a migration destination takes; the guest picks its mode. The VNC keys are fbuf's, and the default socket is `/var/run/rshyve/<vm_name>/gpu-vnc.sock`. Linux's `virtio_gpu` driver binds it. The bhyve UEFI firmware has no virtio-gpu driver, so nothing is shown before the guest kernel's driver loads; keep an `fbuf` alongside to see firmware and boot loader.
+
+The RDP keys serve the same display over RDP (`crates/vmm-rdp/`, on IronRDP). RDP listens on TCP, or on a Unix socket bound mode 0600 with `rdp=unix:<path>`, and either way it is served only with TLS and one fixed account: all five keys are required together, and naming any of them without the rest is a startup error that lists what is missing. The password comes only from a file. `rdp=0.0.0.0:3389` listens on every address. The server sends the display as RemoteFX Progressive over the graphics pipeline (EGFX) when the client opens it, and otherwise over the classic bitmap path as RemoteFX or NSCodec; the macOS Windows App offers only NSCodec there. Keyboard input reaches the guest as PS/2 scan codes and the pointer and wheel through the xHCI tablet, so the VM needs an `xhci` device for the mouse. A client window resize is passed to the guest as a new preferred size. Guest audio, from a `virtio-snd` device, plays on the client.
+
+Limits of the RDP server: one connection at a time; no NLA (CredSSP), so a wrong password surfaces in some clients as a generic protocol error; no H.264 or other video codec, so full-screen video is bandwidth heavy; no clipboard; no multiple monitors. The guest's hardware cursor, which virtio-gpu receives on its cursor queue, goes to an RDP client as a 32-bit pointer update for the client to draw at its own mouse position; a guest that hides it hides the client's, and one past 96 pixels falls back to the client's default. A VNC client that lists the Cursor pseudo-encoding gets it too, with a 1-bit mask from its alpha, and draws it itself; one that does not keeps its own pointer. IronRDP's logging is forwarded to the VMM's log at info; `VMM_RDP_TRACE=debug` (or `trace`) in the environment lets more through.
+
+virtio-gpu migrates on `vmm-migrate-ron/13`. Its resources, scanout, cursor and offered mode go with the transport; the pixels do not, because every resource is backed by guest pages, which the migration carries, and the destination reads each resource back from them. VNC and RDP clients are disconnected by the move and reconnect to the destination, which serves the display with its own `-s` options, certificate and password file.
+
+### virtio-snd
+
+```
+-s <slot>[:<func>],virtio-snd
+```
+
+A VirtIO sound device with one output stream, stereo signed 16-bit at 48 kHz, and no capture, jacks or controls (`crates/vmm-virtio/src/sound/mod.rs`). It takes no options. The guest's playback is paced in real time: the device hands each buffer back when a playback clock has run through it, and sends its audio on when the clock reaches it, so audio leaves the host in step with the guest's own audio clock. It is heard through the `virtio-gpu` RDP server when one runs, and is otherwise dropped. Linux's `virtio_snd` driver binds it; with PipeWire, the card is the default sink.
+
+The device reports zero latency to the guest, so buffering in the RDP client is not compensated for: over a slow link, audio may trail the picture. virtio-snd migrates on `vmm-migrate-ron/13`: a pause hands back every queued message at once, unplayed, so the guest loses a fraction of a second of sound, and the stream's parameters and state go with the transport.
+
 
 ### xHCI tablet
 
@@ -516,8 +598,10 @@ all give one absolute-pointer tablet.
 - `HCSPARAMS1` says 64 slots, but only one is implemented.
 - Two ports (USB 2 empty, USB 3 with the tablet), one interrupter, EP0
   and EP1 IN.
-- 3 buttons, 16-bit absolute X and Y. No boot protocol. The wheel field
-  is always 0.
+- 3 buttons, 16-bit absolute X and Y, and a wheel that VNC buttons 4
+  and 5 and RDP wheel events drive. No boot protocol.
+- The controller migrates. While it is paused, a pointer event waits
+  for the resume.
 
 ### PS/2
 
@@ -558,8 +642,10 @@ rshyve --vtpm [--vtpm-state-dir <PATH>] <vm_name>
 
 Values, case-insensitive (`crates/vmm-core/src/cpuid.rs`): `host` or
 `native`, `avx2` or `no-avx512`, `sse42`, `sse4.2` or `westmere`. The
-default `host` changes nothing. An unknown value is a startup error.
+default `host` masks nothing. An unknown value is a startup error.
 There is no per-bit override.
+
+Every baseline, `host` included, programs each vCPU with a CPUID table. The table starts from what the kernel's own CPUID handling answers for the VM (`VM_LEGACY_CPUID`), so a feature the kernel does not let a guest use, such as RDTSCP or XSAVES, is never advertised. The guest is shown one socket with one core per vCPU and no SMT, and every cache private to its core, L3 included. A Linux guest that sees a cache shared between vCPUs wakes tasks on other idle vCPUs, and waking a halted vCPU costs two VM exits.
 
 - `avx2` clears AVX-512 and AMX in leaf 7, and their leaf 0xD
   components.
@@ -619,7 +705,7 @@ passthrough.
 
 `--control-socket <PATH>`: newline-delimited JSON, one response line
 per request, except `metrics-prometheus`, which returns several lines.
-There are 21 commands (`bin/rshyve/src/control/protocol.rs`); see
+There are 23 commands (`bin/rshyve/src/control/protocol.rs`); see
 [cli.md](cli.md#control-socket-commands).
 
 - Access: the peer's uid must be the VMM's effective uid, and on illumos
@@ -768,19 +854,22 @@ manifest, the emitted command line and the exit codes.
 | Bootrom file | 4 KiB to 16 MiB, a multiple of 4096. ROM plus variable store at most 16 MiB |
 | Variable store file | 4 KiB to 16 MiB, page-aligned, a regular file, locked |
 | virtio-blk | 128-entry rings, 1 to 8 queues, 8 workers for one queue, 2 per queue for more |
-| NVMe | 1 namespace, 512-byte blocks, 15 I/O queue pairs of up to 4096, MDTS 2 MiB, 8 workers |
+| NVMe | 1 namespace, 512-byte blocks (4 KiB on a MantaBlock volume), 15 I/O queue pairs of up to 4096, MDTS 2 MiB, 8 workers |
 | ahci-cd | 1 port, 1 ISO, 512 PRD entries, 1 MiB per transfer |
-| viona | 2 queues of 256, 3 MSI-X vectors |
+| viona | 1 to 8 queue pairs. 2 queues of 256 per pair, and a control queue with more than one pair. One MSI-X vector per queue and one for config |
 | virtio-console | 2 queues of 128, 64 KiB of host input, 250 ms client write, 1 client |
 | virtio-fs | `queue-size` 8 to 1024, tag 36 bytes, max_write 512 KiB, max_background 64, 1 MiB per request |
-| fbuf | 16 MiB BAR (2048x2048), 33 ms frame tick, 8-byte password, 1 client |
+| fbuf | 16 MiB BAR (2048x2048), 33 ms frame tick, 8-byte password, 1 client, which a new one replaces |
+| virtio-gpu | 1 scanout; 256 MiB of host memory across all resources; requests served on the notifying vCPU; 1 VNC client (a new one replaces it) and 1 RDP connection; 32 MiB of RDP EGFX frames and audio unread by the client (frames wait, audio is dropped); 30 s for an RDP write to a client that stopped reading |
+| virtio-snd | 1 output stream, 48 kHz stereo S16 only; a hardware buffer of at most 1 MiB |
+
 | xHCI | 64 slots advertised, 1 implemented, INTx only |
 | vTPM | locality 0, 3968-byte command buffer, 1 per process |
 | Control socket | 8 connections, 64 KiB per line, 30 s read, 10 s write |
 | PCI hotplug | slots 2 to 31, 5 s quiesce per eject, eject check every 100 ms |
 | CPU hotplug | `maxcpus` at most 64. A failed add spends its id |
 | Memory hotplug | 8 slots, 128 MiB each by default, above 4 GiB. 5 kernel memory segments per VM |
-| Migration | 64 pages per batch sent (256 accepted), 8 MiB per serialized payload, 5 convergence passes 500 ms apart, 1024-page threshold, 5 s pause quiesce, 120 s ZFS barrier |
+| Migration | 64 pages per batch sent (256 accepted), 8 MiB per serialized payload, dirty passes back to back until one takes 50 ms or less (at most 30 passes or 30 s), 5 s pause quiesce, 120 s ZFS barrier |
 | mdata | 4096-byte lines, printable ASCII, 256-byte UART FIFOs |
 | fhrun | 4 NICs (slots 7 to 10), 2 consoles (slots 15 and 16) |
 | Host | one bhyve VM per non-global zone. A second `VM_CREATE` returns EINVAL |
@@ -791,7 +880,9 @@ manifest, the emitted command line and the exit codes.
 - **`ahci-hd`.** A startup error: "AHCI device type 'ahci-hd' is not
   implemented; use virtio-blk or nvme".
 - **Other emulated NICs**: e1000, rtl8139, vmxnet, tap, netgraph, slirp.
-- **virtio-scsi, virtio-9p, virtio-balloon, virtio-input, virtio-gpu.**
+- **virtio-scsi, virtio-9p, virtio-balloon, virtio-input.** virtio-gpu
+  is 2D only: no 3D (virgl or venus).
+- **Audio capture**, and audio from an `fbuf` VM or one without RDP.
 - **PCI passthrough on AMD**, and passthrough of an MSI-X device.
   illumos builds no AMD IOMMU module, and its VT-d driver does not remap
   interrupts. No option turns the MSI-X refusal off.
@@ -808,9 +899,9 @@ manifest, the emitted command line and the exit codes.
 - **Kernel relocation**, an initrd above 4 GiB, and more than one
   initrd.
 - **UEFI in firehyve.**
-- **Migration of** FPU/XSAVE state, the UEFI variable store, vTPM state,
-  the framebuffer, xHCI, AHCI, virtio-fs, virtio-console and the LPC
-  UARTs ([migration.md](migration.md#what-prevents-a-migration)).
+- **Migration of** the UEFI variable store, vTPM state, AHCI,
+  virtio-fs and virtio-console
+  ([migration.md](migration.md#what-migration-does-not-carry)).
 - **Migration of disk contents.** Disks move outside the protocol.
 - **A migration cancel command**, migration IDs and replay protection.
 - **vTPM state export, TPM 1.2, localities 1 to 4, TPM interrupts,
@@ -863,8 +954,7 @@ replay protection. The destination resumes what the first peer sends.
 `--migrate-listen` with a TCP address binds any address that it gets,
 `0.0.0.0` included, with no check. Migrate only over a channel that is
 authenticated by other means, ideally an SSH-forwarded Unix socket so
-that the VMM never listens on TCP. Migration also does not carry
-FPU/XSAVE state (OSF-2).
+that the VMM never listens on TCP.
 
 **A writable virtio-fs share is root on that tree.** See
 [Shared filesystem](#shared-filesystem-virtio-fs).
@@ -935,7 +1025,7 @@ the whole delay. A kernel change could bound it
 do not hot-add memory to a VM whose guest can reset a device.
 
 **Some tests do not run on illumos, and some run only there.** The
-control socket's peer-credential test (`bin/rshyve/src/peercred.rs`)
+control socket's peer-credential test (`crates/vmm-core/src/unixsock/peercred.rs`)
 runs on Linux and macOS only. CI runs it. The autodestruct test
 (`crates/vmm-core/tests/autodestruct.rs`) runs on illumos only, so CI
 does not run it. `tools/check-test-parity.py` fails CI when the set of

@@ -1,0 +1,776 @@
+diff -ru a/sys/amd64/include/vmm.h b/sys/amd64/include/vmm.h
+--- a/sys/amd64/include/vmm.h	2026-06-12 06:36:43.000000000 +0000
++++ b/sys/amd64/include/vmm.h	2026-11-10 05:24:19.361865000 +0000
+@@ -148,6 +148,7 @@
+ 	struct vatpit	*vatpit;	/* (i) virtual atpit */		\
+ 	struct vpmtmr	*vpmtmr;	/* (i) virtual ACPI PM timer */	\
+ 	struct vrtc	*vrtc;		/* (o) virtual RTC */		\
++	volatile u_int	ran;		/* (x) a vcpu has entered the guest */ \
+ 	struct vhpet	*vhpet		/* (i) virtual HPET */
+ 
+ struct vm;
+@@ -264,6 +265,7 @@
+ void vm_exit_reqidle(struct vcpu *vcpu, uint64_t rip);
+ int vm_snapshot_req(struct vm *vm, struct vm_snapshot_meta *meta);
+ int vm_restore_time(struct vm *vm);
++void vm_mark_ran(struct vm *vm);
+ 
+ #ifdef _SYS__CPUSET_H_
+ cpuset_t vm_start_cpus(struct vm *vm, const cpuset_t *tostart);
+diff -ru a/sys/amd64/include/vmm_dev.h b/sys/amd64/include/vmm_dev.h
+--- a/sys/amd64/include/vmm_dev.h	2026-10-28 17:55:24.389347000 +0000
++++ b/sys/amd64/include/vmm_dev.h	2026-10-28 17:55:24.395548000 +0000
+@@ -52,6 +52,17 @@
+ 	size_t		len;
+ };
+ 
++/*
++ * Allocate system memory segment 'segid' as a copy-on-write view of
++ * 'len' bytes of the regular file open on 'fd', from 'offset'.
++ */
++struct vm_memseg_file {
++	int		segid;
++	size_t		len;
++	int		fd;
++	vm_ooffset_t	offset;
++};
++
+ #define	VM_MEMSEG_NAME(m)	((m)->name[0] != '\0' ? (m)->name : NULL)
+ struct vm_memseg {
+ 	int		segid;
+@@ -341,7 +352,9 @@
+ 	/* checkpoint */
+ 	IOCNUM_SNAPSHOT_REQ = 113,
+ 
+-	IOCNUM_RESTORE_TIME = 115
++	IOCNUM_RESTORE_TIME = 115,
++
++	IOCNUM_ALLOC_MEMSEG_FILE = 120,
+ };
+ 
+ #define	VM_RUN		\
+@@ -354,6 +367,8 @@
+ 	_IOW('v', IOCNUM_ALLOC_MEMSEG, struct vm_memseg)
+ #define	VM_GET_MEMSEG	\
+ 	_IOWR('v', IOCNUM_GET_MEMSEG, struct vm_memseg)
++#define	VM_ALLOC_MEMSEG_FILE	\
++	_IOW('v', IOCNUM_ALLOC_MEMSEG_FILE, struct vm_memseg_file)
+ #define	VM_MMAP_MEMSEG	\
+ 	_IOW('v', IOCNUM_MMAP_MEMSEG, struct vm_memmap)
+ #define	VM_MMAP_GETNEXT	\
+diff -ru a/sys/amd64/vmm/amd/svm.c b/sys/amd64/vmm/amd/svm.c
+--- a/sys/amd64/vmm/amd/svm.c	2026-06-12 06:36:43.000000000 +0000
++++ b/sys/amd64/vmm/amd/svm.c	2026-11-10 05:08:33.253019000 +0000
+@@ -2239,6 +2239,7 @@
+ 
+ 		/* Launch Virtual Machine. */
+ 		SVM_CTR1(vcpu, "Resume execution at %#lx", state->rip);
++		vm_mark_ran(svm_sc->vm);
+ 		svm_dr_enter_guest(gctx);
+ 		svm_launch(vmcb_pa, gctx, get_pcpu());
+ 		svm_dr_leave_guest(gctx);
+diff -ru a/sys/amd64/vmm/intel/vmx.c b/sys/amd64/vmm/intel/vmx.c
+--- a/sys/amd64/vmm/intel/vmx.c	2026-10-28 17:55:24.390739000 +0000
++++ b/sys/amd64/vmm/intel/vmx.c	2026-11-10 05:08:33.252804000 +0000
+@@ -3190,6 +3190,7 @@
+ 		vmx_pmap_activate(vmx, pmap);
+ 
+ 		vmx_run_trace(vcpu);
++		vm_mark_ran(vmx->vm);
+ 		rc = vmx_enter_guest(vmxctx, vmx, launched);
+ 
+ 		vmx_pmap_deactivate(vmx, pmap);
+@@ -4139,6 +4140,27 @@
+ }
+ 
+ #ifdef BHYVE_SNAPSHOT
++/* A 48-bit canonical address, as wrmsr requires of LSTAR and friends. */
++static bool
++vmx_canonical(uint64_t va)
++{
++	return ((int64_t)(va << 16) >> 16 == (int64_t)va);
++}
++
++/*
++ * The host writes these guest MSRs with wrmsr on every entry, where a
++ * non-canonical address or a reserved bit faults in the host kernel.
++ */
++static bool
++vmx_guest_msrs_valid(const uint64_t *msrs)
++{
++	return (vmx_canonical(msrs[IDX_MSR_LSTAR]) &&
++	    vmx_canonical(msrs[IDX_MSR_CSTAR]) &&
++	    vmx_canonical(msrs[IDX_MSR_KGSBASE]) &&
++	    (msrs[IDX_MSR_SF_MASK] >> 32) == 0 &&
++	    (msrs[IDX_MSR_TSC_AUX] >> 32) == 0);
++}
++
+ static int
+ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
+ {
+@@ -4146,6 +4168,7 @@
+ 	struct vmx *vmx;
+ 	struct vmx_vcpu *vcpu;
+ 	struct vmxctx *vmxctx;
++	uint64_t activity, entry_ctls, exit_ctls, saved_entry;
+ 	int err, run, hostcpu;
+ 
+ 	err = 0;
+@@ -4210,13 +4233,61 @@
+ 	err += vmcs_snapshot_any(vmcs, run, VMCS_GUEST_IA32_SYSENTER_EIP, meta);
+ 	err += vmcs_snapshot_any(vmcs, run, VMCS_GUEST_INTERRUPTIBILITY, meta);
+ 	err += vmcs_snapshot_any(vmcs, run, VMCS_GUEST_ACTIVITY, meta);
++	if (meta->op == VM_SNAPSHOT_RESTORE) {
++		/* Active or HLT; a vcpu is never saved in another state. */
++		err += vmcs_getany(vmcs, run, VMCS_GUEST_ACTIVITY, &activity);
++		if (activity > 1) {
++			err += vmcs_setany(vmcs, run, VMCS_GUEST_ACTIVITY, 0);
++			err += EINVAL;
++		}
++		err += vmcs_getany(vmcs, run, VMCS_ENTRY_CTLS, &entry_ctls);
++		err += vmcs_getany(vmcs, run, VMCS_EXIT_CTLS, &exit_ctls);
++	}
+ 	err += vmcs_snapshot_any(vmcs, run, VMCS_ENTRY_CTLS, meta);
+ 	err += vmcs_snapshot_any(vmcs, run, VMCS_EXIT_CTLS, meta);
++	/*
++	 * The controls are this host's; only whether the guest is in long
++	 * mode comes from the snapshot.
++	 */
++	if (meta->op == VM_SNAPSHOT_RESTORE) {
++		err += vmcs_getany(vmcs, run, VMCS_ENTRY_CTLS, &saved_entry);
++		entry_ctls = (entry_ctls & ~VM_ENTRY_GUEST_LMA) |
++		    (saved_entry & VM_ENTRY_GUEST_LMA);
++		err += vmcs_setany(vmcs, run, VMCS_ENTRY_CTLS, entry_ctls);
++		err += vmcs_setany(vmcs, run, VMCS_EXIT_CTLS, exit_ctls);
++	}
++
++	/*
++	 * What the guest reads back from CR0 and CR4, and with virtual
++	 * interrupt delivery the requesting and in-service vectors and the
++	 * EOI-exit bitmap. Without these a restored guest never takes the
++	 * interrupts pending in its virtual APIC page.
++	 */
++	err += vmcs_snapshot_any(vmcs, run, VMCS_CR0_SHADOW, meta);
++	err += vmcs_snapshot_any(vmcs, run, VMCS_CR4_SHADOW, meta);
++	if (virtual_interrupt_delivery) {
++		err += vmcs_snapshot_any(vmcs, run, VMCS_GUEST_INTR_STATUS,
++		    meta);
++		err += vmcs_snapshot_any(vmcs, run, VMCS_EOI_EXIT0, meta);
++		err += vmcs_snapshot_any(vmcs, run, VMCS_EOI_EXIT1, meta);
++		err += vmcs_snapshot_any(vmcs, run, VMCS_EOI_EXIT2, meta);
++		err += vmcs_snapshot_any(vmcs, run, VMCS_EOI_EXIT3, meta);
++	}
+ 	if (err != 0)
+ 		goto done;
+ 
+ 	SNAPSHOT_BUF_OR_LEAVE(vcpu->guest_msrs,
+ 	    sizeof(vcpu->guest_msrs), meta, err, done);
++	if (meta->op == VM_SNAPSHOT_RESTORE &&
++	    !vmx_guest_msrs_valid(vcpu->guest_msrs)) {
++		vcpu->guest_msrs[IDX_MSR_LSTAR] = 0;
++		vcpu->guest_msrs[IDX_MSR_CSTAR] = 0;
++		vcpu->guest_msrs[IDX_MSR_KGSBASE] = 0;
++		vcpu->guest_msrs[IDX_MSR_SF_MASK] = 0;
++		vcpu->guest_msrs[IDX_MSR_TSC_AUX] = 0;
++		err = EINVAL;
++		goto done;
++	}
+ 
+ 	SNAPSHOT_BUF_OR_LEAVE(vcpu->pir_desc,
+ 	    sizeof(*vcpu->pir_desc), meta, err, done);
+@@ -4246,6 +4317,12 @@
+ 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr2, meta, err, done);
+ 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr3, meta, err, done);
+ 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr6, meta, err, done);
++	/* The host loads DR6 before entry; its upper half must be zero. */
++	if (meta->op == VM_SNAPSHOT_RESTORE &&
++	    (vmxctx->guest_dr6 >> 32) != 0) {
++		vmxctx->guest_dr6 = DBREG_DR6_RESERVED1;
++		err = EINVAL;
++	}
+ 
+ done:
+ 	return (err);
+diff -ru a/sys/amd64/vmm/io/vatpit.c b/sys/amd64/vmm/io/vatpit.c
+--- a/sys/amd64/vmm/io/vatpit.c	2026-10-28 17:55:24.391395000 +0000
++++ b/sys/amd64/vmm/io/vatpit.c	2026-10-28 17:55:24.396428000 +0000
+@@ -480,12 +480,18 @@
+ 	int ret;
+ 	int i;
+ 	struct channel *channel;
++	struct bintime freq_bt;
+ 
++	/* The counter frequency is a host constant and a divisor. */
++	freq_bt = vatpit->freq_bt;
+ 	SNAPSHOT_VAR_OR_LEAVE(vatpit->freq_bt.sec, meta, ret, done);
+ 	SNAPSHOT_VAR_OR_LEAVE(vatpit->freq_bt.frac, meta, ret, done);
+-
+-	/* properly restore timers; they will NOT work currently */
+-	printf("%s: snapshot restore does not reset timers!\r\n", __func__);
++	if (meta->op == VM_SNAPSHOT_RESTORE &&
++	    bintime_cmp(&vatpit->freq_bt, &freq_bt, !=)) {
++		vatpit->freq_bt = freq_bt;
++		ret = EINVAL;
++		goto done;
++	}
+ 
+ 	for (i = 0; i < nitems(vatpit->channel); i++) {
+ 		channel = &vatpit->channel[i];
+@@ -507,6 +513,41 @@
+ 			done);
+ 	}
+ 
++	/*
++	 * The saved times are another boot's uptime. Count every channel
++	 * from now, and restart channel 0, which drives IRQ 0, so a guest
++	 * that ticks from the PIT keeps ticking. A one-shot that had
++	 * already fired fires once more, which a guest takes as one early
++	 * tick.
++	 */
++	if (meta->op == VM_SNAPSHOT_RESTORE) {
++		struct bintime now;
++
++		/* crbyte and olbyte index cr[] and ol[]. */
++		for (i = 0; i < nitems(vatpit->channel); i++) {
++			channel = &vatpit->channel[i];
++			if (channel->crbyte < 0 ||
++			    channel->crbyte >= nitems(channel->cr) ||
++			    channel->olbyte < 0 ||
++			    channel->olbyte > nitems(channel->ol)) {
++				channel->crbyte = 0;
++				channel->olbyte = 0;
++				ret = EINVAL;
++			}
++		}
++		if (ret != 0)
++			goto done;
++
++		VATPIT_LOCK(vatpit);
++		binuptime(&now);
++		for (i = 0; i < nitems(vatpit->channel); i++)
++			vatpit->channel[i].now_bt = now;
++		channel = &vatpit->channel[0];
++		channel->callout_bt = now;
++		pit_timer_start_cntr0(vatpit);
++		VATPIT_UNLOCK(vatpit);
++	}
++
+ done:
+ 	return (ret);
+ }
+diff -ru a/sys/amd64/vmm/io/vhpet.c b/sys/amd64/vmm/io/vhpet.c
+--- a/sys/amd64/vmm/io/vhpet.c	2026-10-28 17:55:24.392722000 +0000
++++ b/sys/amd64/vmm/io/vhpet.c	2026-10-28 17:55:24.396629000 +0000
+@@ -769,8 +769,16 @@
+ {
+ 	int i, ret;
+ 	uint32_t countbase;
++	sbintime_t freq_sbt;
+ 
++	/* The counter frequency is a host constant and a divisor. */
++	freq_sbt = vhpet->freq_sbt;
+ 	SNAPSHOT_VAR_OR_LEAVE(vhpet->freq_sbt, meta, ret, done);
++	if (meta->op == VM_SNAPSHOT_RESTORE && vhpet->freq_sbt != freq_sbt) {
++		vhpet->freq_sbt = freq_sbt;
++		ret = EINVAL;
++		goto done;
++	}
+ 	SNAPSHOT_VAR_OR_LEAVE(vhpet->config, meta, ret, done);
+ 	SNAPSHOT_VAR_OR_LEAVE(vhpet->isr, meta, ret, done);
+ 
+diff -ru a/sys/amd64/vmm/io/vlapic.c b/sys/amd64/vmm/io/vlapic.c
+--- a/sys/amd64/vmm/io/vlapic.c	2026-10-28 17:55:24.392072000 +0000
++++ b/sys/amd64/vmm/io/vlapic.c	2026-11-10 04:04:04.522725000 +0000
+@@ -1833,6 +1833,44 @@
+ 	}
+ 
+ 	VLAPIC_TIMER_UNLOCK(vlapic);
++}
++
++/*
++ * Whether the in-service stack is one vlapic_update_ppr() and
++ * vlapic_process_eoi() accept. They panic on any other.
++ */
++static bool
++vlapic_isrvec_stk_valid(struct vlapic *vlapic)
++{
++	uint32_t *isrptr;
++	int i, idx, lastprio, top, vector;
++
++	top = vlapic->isrvec_stk_top;
++	if (top < 0 || top >= ISRVEC_STK_SIZE || vlapic->isrvec_stk[0] != 0)
++		return (false);
++
++	/* With virtual interrupt delivery the stack is never used. */
++	if (vlapic->ops.intr_accepted != NULL)
++		return (top == 0);
++
++	lastprio = -1;
++	for (i = 1; i <= top; i++) {
++		if (PRIO(vlapic->isrvec_stk[i]) <= lastprio)
++			return (false);
++		lastprio = PRIO(vlapic->isrvec_stk[i]);
++	}
++
++	i = 1;
++	isrptr = &vlapic->apic_page->isr0;
++	for (vector = 0; vector < 256; vector++) {
++		idx = (vector / 32) * 4;
++		if ((isrptr[idx] & (1 << (vector % 32))) == 0)
++			continue;
++		if (i > top || vlapic->isrvec_stk[i] != vector)
++			return (false);
++		i++;
++	}
++	return (i == top + 1);
+ }
+ 
+ int
+@@ -1872,6 +1910,10 @@
+ 		 * 'timer_freq_bt'.
+ 		 */
+ 		if (meta->op == VM_SNAPSHOT_RESTORE) {
++			/* The frequency follows from the divider, not the file. */
++			FREQ2BT(VLAPIC_BUS_FREQ /
++			    vlapic_timer_divisor(lapic->dcr_timer),
++			    &vlapic->timer_freq_bt);
+ 			vlapic->timer_period_bt = vlapic->timer_freq_bt;
+ 			bintime_mul(&vlapic->timer_period_bt, lapic->icr_timer);
+ 		}
+@@ -1880,6 +1922,14 @@
+ 				      sizeof(vlapic->isrvec_stk),
+ 				      meta, ret, done);
+ 		SNAPSHOT_VAR_OR_LEAVE(vlapic->isrvec_stk_top, meta, ret, done);
++		if (meta->op == VM_SNAPSHOT_RESTORE &&
++		    !vlapic_isrvec_stk_valid(vlapic)) {
++			bzero(vlapic->isrvec_stk, sizeof(vlapic->isrvec_stk));
++			vlapic->isrvec_stk_top = 0;
++			vlapic_reset(vlapic);
++			ret = EINVAL;
++			goto done;
++		}
+ 
+ 		SNAPSHOT_BUF_OR_LEAVE(vlapic->lvt_last,
+ 				      sizeof(vlapic->lvt_last),
+diff -ru a/sys/amd64/vmm/io/vrtc.c b/sys/amd64/vmm/io/vrtc.c
+--- a/sys/amd64/vmm/io/vrtc.c	2026-06-12 06:36:43.000000000 +0000
++++ b/sys/amd64/vmm/io/vrtc.c	2026-11-10 04:04:04.522731000 +0000
+@@ -93,6 +93,8 @@
+  * - RTC date/time fields have invalid values
+  */
+ #define	VRTC_BROKEN_TIME	((time_t)-1)
++/* The last second of the year 9999. */
++#define	VRTC_MAX_TIME		((time_t)253402300799)
+ 
+ #define	RTC_IRQ			8
+ #define	RTCSB_BIN		0x04
+@@ -1033,6 +1035,15 @@
+ 	if (meta->op == VM_SNAPSHOT_RESTORE)
+ 		vrtc->base_uptime = sbinuptime();
+ 	SNAPSHOT_VAR_OR_LEAVE(vrtc->base_rtctime, meta, ret, done);
++	/* secs_to_rtc() indexes a 100-entry table with the century. */
++	if (meta->op == VM_SNAPSHOT_RESTORE &&
++	    vrtc->base_rtctime != VRTC_BROKEN_TIME &&
++	    (vrtc->base_rtctime < 0 ||
++	    vrtc->base_rtctime > VRTC_MAX_TIME)) {
++		vrtc->base_rtctime = VRTC_BROKEN_TIME;
++		ret = EINVAL;
++		goto done;
++	}
+ 
+ 	SNAPSHOT_VAR_OR_LEAVE(vrtc->rtcdev.sec, meta, ret, done);
+ 	SNAPSHOT_VAR_OR_LEAVE(vrtc->rtcdev.alarm_sec, meta, ret, done);
+@@ -1056,9 +1067,8 @@
+ 
+ 	vrtc_callout_reset(vrtc, vrtc_freq(vrtc));
+ 
+-	VRTC_UNLOCK(vrtc);
+-
+ done:
++	VRTC_UNLOCK(vrtc);
+ 	return (ret);
+ }
+ #endif
+diff -ru a/sys/amd64/vmm/vmm.c b/sys/amd64/vmm/vmm.c
+--- a/sys/amd64/vmm/vmm.c	2026-10-28 17:55:24.390022000 +0000
++++ b/sys/amd64/vmm/vmm.c	2026-11-10 05:24:19.362356000 +0000
+@@ -1942,7 +1942,102 @@
+ VMM_STAT_FUNC(VMM_MEM_RESIDENT, "Resident memory", vm_get_rescnt);
+ VMM_STAT_FUNC(VMM_MEM_WIRED, "Wired memory", vm_get_wiredcnt);
+ 
++/*
++ * Called with a vcpu about to enter the guest. From here on the process
++ * that holds the VM may be under the control of the guest.
++ */
++void
++vm_mark_ran(struct vm *vm)
++{
++	if (atomic_load_int(&vm->ran) == 0)
++		atomic_store_int(&vm->ran, 1);
++}
++
+ #ifdef BHYVE_SNAPSHOT
++/*
++ * Refuse restored vCPU state the host acts on directly. XCR0 and the FPU
++ * area are loaded with xsetbv and xrstor in the host kernel, where a bad
++ * value faults. On refusal the vCPU is left in its reset state.
++ */
++static int
++vm_snapshot_vcpu_check(struct vcpu *vcpu)
++{
++	const struct xsave_limits *limits;
++	const uint8_t *area;
++	uint64_t bndcfgu, xcr0, xstate_bv, xcomp_bv;
++	uint32_t mxcsr;
++	u_int regs[4];
++	int error, i;
++
++	limits = vmm_get_xsave_limits();
++	area = (const uint8_t *)vcpu->guestfpu;
++	xcr0 = vcpu->guest_xcr0;
++	error = 0;
++
++	if (vcpu->x2apic_state != X2APIC_DISABLED &&
++	    vcpu->x2apic_state != X2APIC_ENABLED)
++		error = EINVAL;
++	if (!limits->xsave_enabled) {
++		if (xcr0 != XFEATURE_ENABLED_X87)
++			error = EINVAL;
++	} else if ((xcr0 & XFEATURE_ENABLED_X87) == 0 ||
++	    (xcr0 & ~limits->xcr0_allowed) != 0 ||
++	    ((xcr0 & XFEATURE_ENABLED_BNDREGS) != 0) !=
++	    ((xcr0 & XFEATURE_ENABLED_BNDCSR) != 0) ||
++	    ((xcr0 & XFEATURE_ENABLED_AVX) != 0 &&
++	    (xcr0 & XFEATURE_AVX) != XFEATURE_AVX) ||
++	    ((xcr0 & XFEATURE_AVX512) != 0 &&
++	    (xcr0 & (XFEATURE_AVX512 | XFEATURE_AVX)) !=
++	    (XFEATURE_AVX512 | XFEATURE_AVX)))
++		error = EINVAL;
++
++	/* MXCSR sits at byte 24 of the legacy area. */
++	memcpy(&mxcsr, area + 24, sizeof(mxcsr));
++	if ((mxcsr & ~cpu_mxcsr_mask) != 0)
++		error = EINVAL;
++	if (use_xsave) {
++		/* The XSAVE header follows the 512-byte legacy area. */
++		memcpy(&xstate_bv, area + 512, sizeof(xstate_bv));
++		memcpy(&xcomp_bv, area + 520, sizeof(xcomp_bv));
++		/*
++		 * A vcpu that has not started has XCR0 at its reset value
++		 * and the initial area, which marks SSE, so the bound is
++		 * what a guest may enable, not what this one has.
++		 */
++		if ((xstate_bv & ~limits->xcr0_allowed) != 0 || xcomp_bv != 0)
++			error = EINVAL;
++		for (i = 528; i < 576; i++) {
++			if (area[i] != 0)
++				error = EINVAL;
++		}
++		/*
++		 * xrstor faults on a BNDCFGU with a reserved bit or a
++		 * non-canonical base.
++		 */
++		if ((xstate_bv & XFEATURE_ENABLED_BNDCSR) != 0) {
++			cpuid_count(0xd, 4, regs);
++			if (regs[1] + sizeof(bndcfgu) >
++			    cpu_max_ext_state_size) {
++				error = EINVAL;
++			} else {
++				memcpy(&bndcfgu, area + regs[1],
++				    sizeof(bndcfgu));
++				if ((bndcfgu & 0xffc) != 0 ||
++				    (int64_t)(bndcfgu << 16) >> 16 !=
++				    (int64_t)bndcfgu)
++					error = EINVAL;
++			}
++		}
++	}
++
++	if (error != 0) {
++		vcpu->x2apic_state = X2APIC_DISABLED;
++		vcpu->guest_xcr0 = XFEATURE_ENABLED_X87;
++		fpu_save_area_reset(vcpu->guestfpu);
++	}
++	return (error);
++}
++
+ static int
+ vm_snapshot_vcpus(struct vm *vm, struct vm_snapshot_meta *meta)
+ {
+@@ -1966,6 +2061,13 @@
+ 		SNAPSHOT_VAR_OR_LEAVE(vcpu->guest_xcr0, meta, ret, done);
+ 		SNAPSHOT_VAR_OR_LEAVE(vcpu->exitinfo, meta, ret, done);
+ 		SNAPSHOT_VAR_OR_LEAVE(vcpu->nextrip, meta, ret, done);
++		/*
++		 * The guest FPU state is not in the VMCS; without it a
++		 * restored guest resumes with the registers of whatever
++		 * last ran on the host CPU.
++		 */
++		SNAPSHOT_BUF_OR_LEAVE(vcpu->guestfpu, cpu_max_ext_state_size,
++		    meta, ret, done);
+ 
+ 		/*
+ 		 * Save the absolute TSC value by adding now to tsc_offset.
+@@ -1975,8 +2077,12 @@
+ 		 */
+ 		tsc = now + vcpu->tsc_offset;
+ 		SNAPSHOT_VAR_OR_LEAVE(tsc, meta, ret, done);
+-		if (meta->op == VM_SNAPSHOT_RESTORE)
++		if (meta->op == VM_SNAPSHOT_RESTORE) {
+ 			vcpu->tsc_offset = tsc;
++			ret = vm_snapshot_vcpu_check(vcpu);
++			if (ret != 0)
++				goto done;
++		}
+ 	}
+ 
+ done:
+@@ -2032,6 +2138,13 @@
+ {
+ 	int ret = 0;
+ 
++	/*
++	 * State is restored into a VM before its guest runs. Afterwards
++	 * the process holding the VM may be under the guest's control.
++	 */
++	if (meta->op == VM_SNAPSHOT_RESTORE && atomic_load_int(&vm->ran) != 0)
++		return (EBUSY);
++
+ 	switch (meta->dev_req) {
+ 	case STRUCT_VMCX:
+ 		ret = vm_snapshot_vcpu(vm, meta);
+@@ -2082,6 +2195,9 @@
+ 	struct vcpu *vcpu;
+ 	uint16_t i, maxcpus;
+ 
++	if (atomic_load_int(&vm->ran) != 0)
++		return (EBUSY);
++
+ 	now = rdtsc();
+ 
+ 	error = vhpet_restore_time(vm_hpet(vm));
+diff -ru a/sys/dev/vmm/vmm_dev.c b/sys/dev/vmm/vmm_dev.c
+--- a/sys/dev/vmm/vmm_dev.c	2026-10-28 17:55:24.387301000 +0000
++++ b/sys/dev/vmm/vmm_dev.c	2026-10-28 17:55:24.397469000 +0000
+@@ -7,8 +7,10 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/capsicum.h>
+ #include <sys/conf.h>
+ #include <sys/fcntl.h>
++#include <sys/file.h>
+ #include <sys/ioccom.h>
+ #include <sys/jail.h>
+ #include <sys/kernel.h>
+@@ -23,6 +25,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/ucred.h>
+ #include <sys/uio.h>
++#include <sys/vnode.h>
+ 
+ #include <machine/vmm.h>
+ 
+@@ -389,6 +392,8 @@
+ #endif /* __amd64__ */
+ 	VMMDEV_IOCTL(VM_ALLOC_MEMSEG,
+ 	    VMMDEV_IOCTL_XLOCK_MEMSEGS | VMMDEV_IOCTL_LOCK_ALL_VCPUS),
++	VMMDEV_IOCTL(VM_ALLOC_MEMSEG_FILE,
++	    VMMDEV_IOCTL_XLOCK_MEMSEGS | VMMDEV_IOCTL_LOCK_ALL_VCPUS),
+ 	VMMDEV_IOCTL(VM_MMAP_MEMSEG,
+ 	    VMMDEV_IOCTL_XLOCK_MEMSEGS | VMMDEV_IOCTL_LOCK_ALL_VCPUS),
+ 	VMMDEV_IOCTL(VM_MUNMAP_MEMSEG,
+@@ -416,7 +421,58 @@
+ 	VMMDEV_IOCTL(VM_SET_TOPOLOGY, 0),
+ };
+ 
++/*
++ * Back a system memory segment with a copy-on-write view of a regular
++ * file. The descriptor must be open for reading; the file's permissions
++ * decide who may start a VM from it. The file cannot be opened for
++ * writing while the segment exists.
++ */
+ static int
++alloc_memseg_file(struct vmmdev_softc *sc, struct vm_memseg_file *msf,
++    struct thread *td)
++{
++	cap_rights_t rights;
++	struct file *fp;
++	struct vattr va;
++	struct vnode *vp;
++	vm_object_t obj;
++	int error;
++
++	if (msf->offset < 0 || msf->len > (size_t)(INT64_MAX - msf->offset))
++		return (EINVAL);
++	error = fget(td, msf->fd, cap_rights_init_one(&rights, CAP_MMAP_R),
++	    &fp);
++	if (error != 0)
++		return (error);
++	if (fp->f_type != DTYPE_VNODE || (fp->f_flag & FREAD) == 0) {
++		error = EACCES;
++		goto out;
++	}
++	vp = fp->f_vnode;
++	obj = NULL;
++	vn_lock(vp, LK_SHARED | LK_RETRY);
++	if (vp->v_type != VREG) {
++		error = EINVAL;
++	} else if ((error = VOP_GETATTR(vp, &va, td->td_ucred)) == 0 &&
++	    (u_quad_t)(msf->offset + msf->len) > va.va_size) {
++		error = EINVAL;
++	} else if (error == 0 && (obj = vp->v_object) == NULL) {
++		error = EINVAL;
++	} else if (error == 0 && (error = VOP_SET_TEXT(vp)) == 0) {
++		/* Fails with ETXTBSY while the file is open for writing. */
++		vref(vp);
++		vm_object_reference(obj);
++	}
++	VOP_UNLOCK(vp);
++	if (error == 0)
++		error = vm_alloc_memseg_shadow(sc->vm, msf->segid, msf->len,
++		    obj, msf->offset, vp);
++out:
++	fdrop(fp, td);
++	return (error);
++}
++
++static int
+ vmmdev_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
+     struct thread *td)
+ {
+@@ -537,6 +593,9 @@
+ 		    mm->len, mm->prot, mm->flags);
+ 		break;
+ 	}
++	case VM_ALLOC_MEMSEG_FILE:
++		error = alloc_memseg_file(sc, (struct vm_memseg_file *)data, td);
++		break;
+ 	case VM_MUNMAP_MEMSEG: {
+ 		struct vm_munmap *mu;
+ 
+diff -ru a/sys/dev/vmm/vmm_mem.c b/sys/dev/vmm/vmm_mem.c
+--- a/sys/dev/vmm/vmm_mem.c	2026-10-28 17:55:24.388007000 +0000
++++ b/sys/dev/vmm/vmm_mem.c	2026-10-28 17:55:24.397637000 +0000
+@@ -8,8 +8,10 @@
+ #include <sys/types.h>
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
++#include <sys/rwlock.h>
+ #include <sys/sx.h>
+ #include <sys/systm.h>
++#include <sys/vnode.h>
+ 
+ #include <machine/vmm.h>
+ 
+@@ -216,7 +218,74 @@
+ 	return (0);
+ }
+ 
++static void
++vm_mem_release_vp(struct vnode *vp)
++{
++	vn_lock(vp, LK_SHARED | LK_RETRY);
++	VOP_UNSET_TEXT_CHECKED(vp);
++	VOP_UNLOCK(vp);
++	vrele(vp);
++}
++
++/*
++ * Allocate a system memory segment that shadows 'backing' from 'offset'.
++ * Reads find the backing pages; the first write to a page copies it into
++ * the segment's own anonymous object, so the backing object is never
++ * written through the guest. Consumes the caller's reference on
++ * 'backing', and its reference and text reference on 'vp', which keep
++ * the file from being opened for writing while the segment exists.
++ */
+ int
++vm_alloc_memseg_shadow(struct vm *vm, int ident, size_t len,
++    vm_object_t backing, vm_ooffset_t offset, struct vnode *vp)
++{
++	struct vm_mem_seg *seg;
++	struct vm_mem *mem;
++	vm_object_t obj;
++
++	mem = vm_mem(vm);
++	vm_assert_memseg_xlocked(vm);
++
++	if (ident < 0 || ident >= VM_MAX_MEMSEGS || len == 0 ||
++	    (len & PAGE_MASK) != 0 || (offset & PAGE_MASK) != 0) {
++		vm_object_deallocate(backing);
++		vm_mem_release_vp(vp);
++		return (EINVAL);
++	}
++
++	seg = &mem->mem_segs[ident];
++	if (seg->object != NULL) {
++		vm_object_deallocate(backing);
++		vm_mem_release_vp(vp);
++		return (EEXIST);
++	}
++
++	obj = backing;
++	vm_object_shadow(&obj, &offset, len, NULL, false);
++	if (obj == backing) {
++		vm_object_deallocate(backing);
++		vm_mem_release_vp(vp);
++		return (EINVAL);
++	}
++	/*
++	 * The guest and the VMM's host view both map this object. Without
++	 * OBJ_ONEMAPPING, vm_fault() removes every mapping of a backing
++	 * page when one side copies it, so the other side cannot keep
++	 * reading the stale original.
++	 */
++	VM_OBJECT_WLOCK(obj);
++	vm_object_clear_flag(obj, OBJ_ONEMAPPING);
++	VM_OBJECT_WUNLOCK(obj);
++
++	seg->len = len;
++	seg->object = obj;
++	seg->sysmem = true;
++	seg->vp = vp;
++
++	return (0);
++}
++
++int
+ vm_get_memseg(struct vm *vm, int ident, size_t *len, bool *sysmem,
+     vm_object_t *objptr)
+ {
+@@ -251,6 +320,8 @@
+ 	seg = &vm_mem(vm)->mem_segs[ident];
+ 	if (seg->object != NULL) {
+ 		vm_object_deallocate(seg->object);
++		if (seg->vp != NULL)
++			vm_mem_release_vp(seg->vp);
+ 		bzero(seg, sizeof(struct vm_mem_seg));
+ 	}
+ }
+diff -ru a/sys/dev/vmm/vmm_mem.h b/sys/dev/vmm/vmm_mem.h
+--- a/sys/dev/vmm/vmm_mem.h	2026-10-28 17:55:24.388667000 +0000
++++ b/sys/dev/vmm/vmm_mem.h	2026-10-28 17:55:24.397755000 +0000
+@@ -39,12 +39,14 @@
+ struct vm;
+ struct vm_guest_paging;
+ struct vm_object;
++struct vnode;
+ struct vmspace;
+ 
+ struct vm_mem_seg {
+ 	size_t	len;
+ 	bool	sysmem;
+ 	struct vm_object *object;
++	struct vnode *vp;	/* file a copy-on-write segment shadows */
+ };
+ 
+ struct vm_mem_map {
+@@ -82,6 +84,8 @@
+ int vm_munmap_memseg(struct vm *vm, vm_paddr_t gpa, size_t len);
+ int vm_alloc_memseg(struct vm *vm, int ident, size_t len, bool sysmem,
+     struct domainset *obj_domainset);
++int vm_alloc_memseg_shadow(struct vm *vm, int ident, size_t len,
++    struct vm_object *backing, vm_ooffset_t offset, struct vnode *vp);
+ void vm_free_memseg(struct vm *vm, int ident);
+ 
+ /*

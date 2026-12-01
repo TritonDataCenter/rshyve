@@ -20,3 +20,6 @@ usdt = { workspace = true, features = ["asm"] }
 [dev-dependencies]
 serde_json.workspace = true
 tempfile = "3"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+bhyve_api_freebsd.workspace = true

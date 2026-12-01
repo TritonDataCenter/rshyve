@@ -47,7 +47,7 @@ impl VsockShared {
         let _delivery = self.delivery.lock().expect("delivery lock");
         let mut raise = None;
         loop {
-            if self.mux.rx_is_empty() {
+            if self.gate.is_paused() || self.mux.rx_is_empty() {
                 return raise;
             }
             // Enter per packet and read the handler inside: a reset

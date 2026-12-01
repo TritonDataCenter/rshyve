@@ -131,8 +131,10 @@ pub const CLASS_MULTIMEDIA: u8 = 4;
 pub const CLASS_MEMORY: u8 = 5;
 pub const CLASS_BRIDGE: u8 = 6;
 pub const CLASS_COMMUNICATION: u8 = 7;
-/// "Unassigned class", for a device that fits no other class. Do not
-/// use CLASS_UNCLASSIFIED (0x00): Linux does not assign BARs to it.
+pub const CLASS_INPUT: u8 = 9;
+/// "Unassigned class", for a device that fits no other. Distinct from
+/// CLASS_UNCLASSIFIED: 0xFF says "none of the above", 0x00 says nothing
+/// at all, and Linux refuses to assign BARs to the latter.
 pub const CLASS_OTHERS: u8 = 0xFF;
 
 // Sub-classes under CLASS_STORAGE
@@ -148,6 +150,15 @@ pub const SUBCLASS_BRIDGE_OTHER: u8 = 0x80;
 
 // Sub-classes under CLASS_COMMUNICATION
 pub const SUBCLASS_COMMUNICATION_OTHER: u8 = 0x80;
+
+// Sub-classes under CLASS_DISPLAY
+pub const SUBCLASS_DISPLAY_OTHER: u8 = 0x80;
+
+// Sub-classes under CLASS_INPUT
+pub const SUBCLASS_INPUT_OTHER: u8 = 0x80;
+
+// Sub-classes under CLASS_MULTIMEDIA
+pub const SUBCLASS_MULTIMEDIA_AUDIO: u8 = 1;
 
 // Programming interfaces
 pub const PROGIF_SATA_AHCI_1_0: u8 = 1;

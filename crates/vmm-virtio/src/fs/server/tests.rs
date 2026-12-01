@@ -663,3 +663,63 @@ fn the_dax_mapping_opcodes_are_refused() {
         read_at(&out[fuse::FUSE_OUT_HEADER_SIZE..]).expect("init out");
     assert_eq!(init.map_alignment, 0, "the export advertised a DAX window");
 }
+
+fn refused_chain(physmap: &PhysMap, opcode: u32) -> Vec<ChainBuf> {
+    let hdr = fuse::FuseInHeader {
+        len: fuse::FUSE_IN_HEADER_SIZE as u32,
+        opcode,
+        unique: 0x77,
+        nodeid: 1,
+        uid: 0,
+        gid: 0,
+        pid: 0,
+        padding: 0,
+    };
+    seed(physmap, REQ, &bytes_of(&hdr));
+    seed(physmap, RESP, &[0xA5; 32]);
+    vec![
+        ChainBuf::Readable {
+            addr: REQ,
+            len: fuse::FUSE_IN_HEADER_SIZE as u32,
+        },
+        ChainBuf::Writable {
+            addr: RESP,
+            len: 256,
+        },
+    ]
+}
+
+#[test]
+fn a_refused_request_gets_an_error_header_with_its_unique() {
+    let physmap = anon();
+    let bufs = refused_chain(&physmap, fuse::FUSE_GETATTR);
+    let len = refuse(&bufs, &physmap, -libc::EIO);
+    assert_eq!(len as usize, fuse::FUSE_OUT_HEADER_SIZE);
+    let hdr: fuse::FuseOutHeader =
+        read_at(&fetch(&physmap, RESP, 16)).expect("header");
+    assert_eq!((hdr.len, hdr.error, hdr.unique), (16, -5, 0x77));
+}
+
+// A FORGET takes no reply, so a refused one must not write into a
+// buffer the driver did not offer for it.
+#[test]
+fn a_refused_forget_gets_no_reply() {
+    let physmap = anon();
+    for opcode in [fuse::FUSE_FORGET, fuse::FUSE_BATCH_FORGET] {
+        let bufs = refused_chain(&physmap, opcode);
+        assert_eq!(refuse(&bufs, &physmap, -libc::EIO), 0);
+        assert_eq!(fetch(&physmap, RESP, 16), [0xA5; 16]);
+    }
+}
+
+#[test]
+fn a_refused_chain_with_no_header_gets_no_reply() {
+    let physmap = anon();
+    let bufs = vec![ChainBuf::Writable {
+        addr: RESP,
+        len: 256,
+    }];
+    seed(&physmap, RESP, &[0xA5; 16]);
+    assert_eq!(refuse(&bufs, &physmap, -libc::EIO), 0);
+    assert_eq!(fetch(&physmap, RESP, 16), [0xA5; 16]);
+}

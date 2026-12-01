@@ -65,10 +65,34 @@ fn diagnostic_cs(vcpu: &Vcpu) -> String {
     }
 }
 
+/// How many entries a vCPU makes to take a suspend it asked for.
+#[cfg(target_os = "freebsd")]
+const SUSPEND_ENTRIES: usize = 8;
+
+/// Enter until the kernel reports the suspend this vCPU asked for.
+///
+/// FreeBSD keeps every vCPU in `VM_RUN` until all the active ones have
+/// taken the suspend, so a thread that left without entering again
+/// would strand the others. illumos has no such wait.
+#[cfg(target_os = "freebsd")]
+fn take_suspend(vcpu: &Vcpu, api_version: u32) {
+    for _ in 0..SUSPEND_ENTRIES {
+        match vcpu.enter(&VmEntry::Run, api_version) {
+            Ok(exit) if matches!(exit.kind, VmExitKind::Suspended(_)) => return,
+            Ok(_) | Err(EnterError::Interrupted | EnterError::Paused) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn take_suspend(_vcpu: &Vcpu, _api_version: u32) {}
+
 fn fatal_exit(
     vcpu: &Vcpu,
     vcpu_id: i32,
     hdl: &VmmHdl,
+    api_version: u32,
     events: &Sender<VcpuEvent>,
     reason: String,
     log: &Logger,
@@ -101,23 +125,29 @@ fn fatal_exit(
         "cs" => diagnostic_cs(vcpu),
     );
 
-    match hdl.suspend(SuspendHow::Halt, vcpu_id) {
-        Ok(SuspendOutcome::Requested) => {}
+    let latched = match hdl.suspend(SuspendHow::Halt, vcpu_id) {
+        Ok(SuspendOutcome::Requested) => true,
         Ok(SuspendOutcome::AlreadyLatched) => {
             debug!(log, "VM suspend already latched";
                 "how" => %SuspendHow::Halt);
+            true
         }
         Err(error) => {
             error!(log, "failed to halt VM after fatal vCPU exit";
                 "error" => %error);
+            false
         }
-    }
+    };
 
     // The receiver can be gone only after shutdown has already begun.
     let _ = events.send(VcpuEvent::Error {
         vcpu_id,
         error: reason,
     });
+    // After the event: the entry can wait on another vCPU's thread.
+    if latched {
+        take_suspend(vcpu, api_version);
+    }
 }
 
 fn should_discard_once(rip: u64, last: &mut Option<u64>) -> bool {
@@ -239,6 +269,7 @@ pub fn spawn_one(
                 &events,
                 &vcpu_log,
             );
+            thread_vcpu.leave();
         })
 }
 
@@ -319,9 +350,12 @@ fn vcpu_run_loop(
                 continue;
             }
             Err(EnterError::Paused) => {
-                // resume() unblocks the next entry.
-                thread::sleep(std::time::Duration::from_millis(10));
-                next_entry = VmEntry::Run;
+                // resume() unblocks the next entry. The kernel refuses a
+                // paused entry before it reads the completion
+                // (`vm_run`, vmm.c), so the same entry goes again: a
+                // plain Run would drop the result of a port or MMIO
+                // access, and the kernel would replay that access.
+                vmm_core::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
@@ -331,6 +365,10 @@ fn vcpu_run_loop(
                     vcpu_id,
                     error: e.to_string(),
                 });
+                #[cfg(target_os = "freebsd")]
+                if hdl.suspend(SuspendHow::Halt, vcpu_id).is_ok() {
+                    take_suspend(vcpu, api_version);
+                }
                 return;
             }
         };
@@ -394,6 +432,7 @@ fn vcpu_run_loop(
                         vcpu,
                         vcpu_id,
                         hdl,
+                        api_version,
                         events,
                         format!(
                             "unsupported instruction at RIP {:#x}: [{}]",
@@ -417,6 +456,7 @@ fn vcpu_run_loop(
                     vcpu,
                     vcpu_id,
                     hdl,
+                    api_version,
                     events,
                     format!("VMX error, status {}", status),
                     log,
@@ -429,6 +469,7 @@ fn vcpu_run_loop(
                     vcpu,
                     vcpu_id,
                     hdl,
+                    api_version,
                     events,
                     format!("SVM error, code {}", code),
                     log,
@@ -441,6 +482,7 @@ fn vcpu_run_loop(
                     vcpu,
                     vcpu_id,
                     hdl,
+                    api_version,
                     events,
                     format!(
                         "unhandled paging fault at GPA {:#x}, fault type {}",
@@ -456,6 +498,7 @@ fn vcpu_run_loop(
                     vcpu,
                     vcpu_id,
                     hdl,
+                    api_version,
                     events,
                     format!("unknown exit code {}", code),
                     log,

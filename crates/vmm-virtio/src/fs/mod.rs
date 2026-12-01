@@ -336,8 +336,28 @@ struct FsWorkerCtx {
     parks: Arc<FsParks>,
 }
 
-/// Drop every request still queued and remove them from `inflight`,
-/// because after a halt no one answers them.
+/// Count one more request, unless `cap` are already owed.
+fn admit(inflight: &AtomicUsize, cap: usize) -> bool {
+    let mut owed = inflight.load(Ordering::Acquire);
+    while owed < cap {
+        match inflight.compare_exchange_weak(
+            owed,
+            owed + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(now) => owed = now,
+        }
+    }
+    false
+}
+
+/// Drop every request still queued and take them off the count.
+///
+/// A halt abandons the request the worker holds and everything behind
+/// it. `inflight` counts what the guest is still owed, so a request
+/// nobody will answer must come off it.
 fn abandon_queued(
     rx: &mpsc::Receiver<FsRequest>,
     inflight: &AtomicUsize,
@@ -438,7 +458,7 @@ fn serve_request(ctx: &FsWorkerCtx, req: &FsRequest) {
 impl VirtioDevice for VirtioFs {
     fn device_features(&self) -> u64 {
         // VERSION_1 is added by the transport, and the transport strips
-        // both of these on the legacy path.
+        // EVENT_IDX on the legacy path.
         super::bits::VIRTIO_F_RING_INDIRECT_DESC
             | super::bits::VIRTIO_F_RING_EVENT_IDX
     }
@@ -494,6 +514,14 @@ impl VirtioDevice for VirtioFs {
         queues: &mut [VirtQueue],
         physmap: &PhysMap,
     ) -> bool {
+        // A driver cannot be owed more requests than it has
+        // descriptors. Twice that, because the requests a reset
+        // retired stay counted until the worker reaches them, and one
+        // more for the request the worker has answered and not yet
+        // taken off the count.
+        let descriptors: usize =
+            queues.iter().map(|q| usize::from(q.size())).sum();
+        let backlog_cap = 2 * descriptors + 1;
         let Some(queue) = queues.get_mut(usize::from(queue_idx)) else {
             return false;
         };
@@ -530,17 +558,25 @@ impl VirtioDevice for VirtioFs {
                     finished.push((head, 0));
                     continue;
                 };
+                // Count the request before it can be received, so a reset
+                // never reads zero while one is already on its way. A
+                // head over the cap is answered here with an error:
+                // left on the ring it would wait for a kick that an
+                // EVENT_IDX driver has been told not to send.
+                if !admit(&self.inflight, backlog_cap) {
+                    let len = server::refuse(&bufs, physmap, -libc::EIO);
+                    finished.push((head, len));
+                    continue;
+                }
                 let req = FsRequest {
                     head,
                     bufs,
                     completion: Arc::clone(&completion),
                     tag,
                 };
-                // Count the request before the worker can receive it.
-                self.inflight.fetch_add(1, Ordering::AcqRel);
-                // Unlike virtio-blk, the send stays in the session: a
-                // refused head must reach the used ring, and the queue
-                // size caps the number of sends.
+                // The send stays in the session, unlike virtio-blk's
+                // dispatch: a head this refuses has to reach the used
+                // ring, and the queue caps how many sends there are.
                 if tx.send(req).is_err() {
                     self.inflight.fetch_sub(1, Ordering::AcqRel);
                     finished.push((head, 0));
@@ -634,8 +670,21 @@ impl Lifecycle for VirtioFs {
         self.indicator.resume();
     }
 
-    /// The worker join in `halt` polls this deadline, so teardown must
-    /// wait at least as long. Both read the same constant.
+    /// The guest kernel keeps the node ids and file handles this server
+    /// gave it. A restored server starts its tables empty and hands the
+    /// same ids out again for other files.
+    fn migration_blocker(&self) -> Option<String> {
+        Some(
+            "virtio-fs keeps the guest's FUSE node and handle tables, \
+             which no migration payload carries yet"
+                .to_string(),
+        )
+    }
+
+    /// The worker join below polls this deadline, so teardown has to
+    /// wait at least as long or it abandons a halt one poll short of
+    /// returning. Reported from the same constant the halt reads, so
+    /// raising one raises the other.
     fn halt_budget(&self) -> Duration {
         FS_HALT_BUDGET
     }
@@ -651,7 +700,7 @@ impl Lifecycle for VirtioFs {
         if let Some(handle) = self.worker.lock().expect("worker lock").take() {
             let deadline = Instant::now() + FS_HALT_BUDGET;
             while !handle.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+                vmm_core::thread::sleep(Duration::from_millis(10));
             }
             if handle.is_finished() {
                 let _ = handle.join();

@@ -13,6 +13,17 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 
+/// Requests a test queued and closed, as the channel a worker reads.
+fn worker_channel(
+    rx: mpsc::Receiver<BlkIoRequest>,
+) -> mpsc::Receiver<WorkerMsg> {
+    let (tx, out) = mpsc::channel();
+    for req in rx.try_iter() {
+        tx.send(req.into()).expect("requeue the request");
+    }
+    out
+}
+
 /// A reset that takes longer than this is waiting on something other
 /// than a memory copy.
 const RESET_BUDGET: Duration = Duration::from_secs(1);
@@ -462,6 +473,7 @@ fn a_worker_drops_requests_from_a_closed_session() {
             head,
             completion: Arc::clone(&completion),
             tag,
+            charge: Charge::default(),
         })
         .expect("queue the request");
     }
@@ -471,15 +483,17 @@ fn a_worker_drops_requests_from_a_closed_session() {
     let mut file = tempfile::tempfile().expect("create tempfile");
     std::io::Write::write_all(&mut file, &[0xAB; SECTOR])
         .expect("fill the backing file");
-    let file = Arc::new(file);
+    let file = disk(file);
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
         nodelete: true,
     };
-    thread::spawn(move || blk_io_worker(rx, file, limits, ctx))
-        .join()
-        .expect("the worker exits when the channel disconnects");
+    thread::spawn(move || {
+        blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
+    })
+    .join()
+    .expect("the worker exits when the channel disconnects");
 
     assert_eq!(
         queue.read_used_ring_idx(&physmap),
@@ -552,6 +566,7 @@ fn a_worker_batch_does_not_span_a_reset() {
             head,
             completion: Arc::clone(completion),
             tag,
+            charge: Charge::default(),
         };
 
     // The queue the guest left behind, then the one it built next.
@@ -561,15 +576,17 @@ fn a_worker_batch_does_not_span_a_reset() {
     tx.send(request(2, &live, live_tag)).expect("send live");
     drop(tx);
 
-    let file = Arc::new(tempfile::tempfile().expect("create tempfile"));
+    let file = disk(tempfile::tempfile().expect("create tempfile"));
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
         nodelete: true,
     };
-    thread::spawn(move || blk_io_worker(rx, file, limits, ctx))
-        .join()
-        .expect("the worker exits when the channel disconnects");
+    thread::spawn(move || {
+        blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
+    })
+    .join()
+    .expect("the worker exits when the channel disconnects");
 
     assert_eq!(
         stale_queue.read_used_ring_idx(&physmap),
@@ -664,17 +681,20 @@ fn an_interrupt_is_raised_outside_the_guest_access_section() {
         head: 0,
         completion,
         tag,
+        charge: Charge::default(),
     })
     .expect("queue the request");
     drop(tx);
 
-    let file = Arc::new(tempfile::tempfile().expect("create tempfile"));
+    let file = disk(tempfile::tempfile().expect("create tempfile"));
     let limits = DiskLimits {
         capacity: 1,
         read_only: false,
         nodelete: true,
     };
-    let worker = thread::spawn(move || blk_io_worker(rx, file, limits, ctx));
+    let worker = thread::spawn(move || {
+        blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
+    });
     wait_for("the worker never raised the interrupt", || {
         raising.load(Ordering::Acquire)
     });
@@ -791,9 +811,14 @@ fn a_backing_store_read_never_runs_inline() {
         payload_writable: true,
         ..Default::default()
     });
-    park_workers(&h.block);
+    // Holding the worker at the disk makes an inline read the only way
+    // the used entry could land before the release.
+    let (reached, release) = park_at_backend(&h.block.ctx);
 
     h.block.notify_queue(0, &mut h.queues, &h.physmap);
+    wait_for("the read never reached a worker", || {
+        reached.load(Ordering::Acquire)
+    });
 
     assert_eq!(
         h.queues[0].read_used_ring_idx(&h.physmap),
@@ -801,7 +826,7 @@ fn a_backing_store_read_never_runs_inline() {
         "a backing-store read ran on the notifying thread"
     );
 
-    h.block.resume();
+    release.store(true, Ordering::Release);
     wait_for("the dispatched read never completed", || {
         h.queues[0].read_used_ring_idx(&h.physmap) == 1
     });

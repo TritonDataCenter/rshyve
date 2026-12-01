@@ -204,6 +204,41 @@ SHA-256 and size for both the package and the extracted `CODE`/`VARS`
 images before installing them. `docs/firmware-edk2-bhyve.md` records the
 provenance table.
 
+## Vendored crates: ironrdp-async, ironrdp-svc, ironrdp-dvc
+
+| | |
+|---|---|
+| Upstream | https://github.com/Devolutions/IronRDP (`crates/ironrdp-async`, `crates/ironrdp-svc`, `crates/ironrdp-dvc`) |
+| Versions | ironrdp-async 0.10.0, ironrdp-svc 0.8.0, ironrdp-dvc 0.8.0, from crates.io |
+| License | MIT OR Apache-2.0 (texts in each crate directory) |
+| Copyright | Devolutions Inc. and contributors |
+| Location | `third_party/ironrdp-*`, used through `[patch.crates-io]` in `Cargo.toml`, and in `fuzz/Cargo.toml` for the two the fuzz targets reach |
+
+Local changes:
+
+1. `ironrdp-async/src/framed.rs`: `read_pdu` and `read_by_hint` return
+   `InvalidData` for a PDU of length zero. Without it, a client that
+   sends `00 00` before login spins the reader forever, since a
+   zero-length read consumes nothing and never yields. Upstream `master`
+   has the `read_by_hint` half and rejects short fast-path and TPKT
+   lengths in `ironrdp-pdu`. `fuzz/fuzz_targets/rdp_prelogin.rs` hangs
+   without this change.
+2. `ironrdp-svc/src/lib.rs`: a static channel message sent in chunks may
+   not grow past 8 MiB. Chunks that never set `FLAG_LAST` grew the buffer
+   without end.
+3. `ironrdp-dvc/src/complete_data.rs`: a dynamic channel `DataFirst` may
+   not declare more than 8 MiB. The fragments were kept until a declared
+   total of up to 4 GiB.
+
+Drop a copy and its patch entry once a release carries its change.
+Confirm that nothing else differs:
+
+```sh
+for c in async-0.10.0 svc-0.8.0 dvc-0.8.0; do
+  diff -r ~/.cargo/registry/src/*/ironrdp-$c/src third_party/ironrdp-${c%-*}/src
+done
+```
+
 ## Cargo dependencies
 
 The dependency graph is pinned by `Cargo.lock`. Every package in it

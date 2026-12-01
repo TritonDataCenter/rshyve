@@ -10,7 +10,7 @@ use strum::FromRepr;
 
 #[repr(i32)]
 #[allow(non_camel_case_types, unused)]
-#[derive(Copy, Clone, Debug, FromRepr)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, FromRepr)]
 pub enum vm_reg_name {
     VM_REG_GUEST_RAX,
     VM_REG_GUEST_RBX,

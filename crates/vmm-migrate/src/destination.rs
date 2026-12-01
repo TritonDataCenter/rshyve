@@ -16,7 +16,8 @@ use vmm_core::cpuid::CpuBaseline;
 use vmm_core::hdl::VmmHdl;
 use vmm_core::mem::MemCtx;
 use vmm_devices::lifecycle::{
-    DeviceMigrateState, DeviceStateError, HypervMigrateState, WireBdf,
+    DeviceMigrateState, DeviceStateError, HypervMigrateState, PlatformIdentity,
+    PlatformStatePayload, WireBdf,
 };
 
 use crate::codec::{
@@ -25,26 +26,43 @@ use crate::codec::{
 };
 use crate::cpu;
 use crate::pages::apply_page_batch;
-use crate::protocol::PROTOCOL_RON;
+use crate::protocol::{self, protocol_blocker, select_protocol};
 use crate::state;
-use crate::wire::{set_phase, unexpected, Chan, Deadlines, Transport};
+use crate::wire::{
+    cancel_or, not_cancelled, set_phase, unexpected, Chan, Deadlines, Transport,
+};
+use crate::xsave::{XsaveLayout, XsavePlan};
 use crate::MigrationPhase;
 use crate::MigrationStatus;
+use crate::StopGate;
+use crate::VmPauseFn;
 
-/// Give one device the state that its counterpart on the source
-/// exported.
+/// Hand one device the state its counterpart on the source exported,
+/// or none. The device refuses none if it always has state.
 ///
 /// Called once per payload entry. The entry is already matched to a
 /// local device by PCI address.
 pub type DeviceRestoreFn = Box<
-    dyn Fn(WireBdf, &DeviceMigrateState) -> Result<(), DeviceStateError> + Send,
+    dyn Fn(WireBdf, Option<&DeviceMigrateState>) -> Result<(), DeviceStateError>
+        + Send,
+>;
+
+/// Give one device with no PCI address the state the source exported
+/// under the same registry id.
+pub type PlatformRestoreFn = Box<
+    dyn Fn(&str, &DeviceMigrateState) -> Result<(), DeviceStateError> + Send,
 >;
 
 /// Start the device workers after a successful import.
 pub type DeviceResumeFn = Box<dyn Fn() + Send>;
 
-/// Restore the Hyper-V enlightenment and reinstall both overlay pages
-/// from the source's MSR values.
+/// Attach every disk the source gave up at its commit. Runs after the
+/// commit and before any device resumes: a device resume alone can
+/// submit the writes the guest left queued.
+pub type DeviceAttachFn = Box<dyn Fn() -> Result<(), String> + Send>;
+
+/// Put the Hyper-V enlightenment back, reinstalling both overlay
+/// pages from the MSR values the source carried.
 ///
 /// Returns false if this VM has no enlightenment. The import then
 /// refuses the payload instead of dropping the state.
@@ -58,7 +76,12 @@ pub struct DestConfig {
     /// Every local device that carries migration state. The payload's
     /// identity set must equal this.
     pub devices: Vec<DeviceIdentity>,
+    /// The same for the devices with no PCI address.
+    pub platform: Vec<PlatformIdentity>,
     pub deadlines: Deadlines,
+    /// Whether this VM was started with `--hyperv`. The payload must
+    /// carry the enlightenment exactly when it was.
+    pub hyperv: bool,
     /// Accept a source whose guest saw CPU features this host lacks.
     ///
     /// The guest may already use one of those instructions, and takes
@@ -69,8 +92,13 @@ pub struct DestConfig {
 /// Device hooks that the import calls.
 pub struct DestHooks {
     pub restore: DeviceRestoreFn,
+    pub restore_platform: PlatformRestoreFn,
+    pub attach: DeviceAttachFn,
     pub resume: DeviceResumeFn,
     pub hyperv: HypervRestoreFn,
+    pub pause_vm: VmPauseFn,
+    pub resume_vm: VmPauseFn,
+    pub gate: Box<dyn StopGate>,
 }
 
 pub fn run_destination<S: Transport>(
@@ -82,12 +110,31 @@ pub fn run_destination<S: Transport>(
     status: Arc<Mutex<MigrationStatus>>,
     log: &slog::Logger,
 ) -> Result<(), MigrateError> {
+    // A send has no deadline of its own (see `Transport`). A source that
+    // stops reading would hold this end, and its paused guest, forever.
+    let (stream, watch) =
+        crate::stall::watch(stream, config.deadlines.stall, log)
+            .map_err(|e| MigrateError::Io(format!("stall watchdog: {e}")))?;
     let mut chan = Chan::new(
         stream,
         tungstenite::protocol::Role::Server,
         config.deadlines,
     )?;
-    run_inner(&mut chan, &hdl, memctx, &config, &hooks, &status, log)
+    let result =
+        run_inner(&mut chan, &hdl, memctx, &config, &hooks, &status, log)
+            .map_err(|e| {
+                if watch.stalled() {
+                    MigrateError::Io(watch.reason())
+                } else {
+                    e
+                }
+            });
+    if let Err(error) = &result {
+        if crate::is_cancel(error) {
+            chan.report_failure(error, log);
+        }
+    }
+    result
 }
 
 fn run_inner<S: Transport>(
@@ -103,54 +150,93 @@ fn run_inner<S: Transport>(
     set_phase(status, MigrationPhase::Sync);
 
     let offer: ProtocolOffer = chan.expect_serialized()?;
-    if !offer.protocols.iter().any(|p| p == PROTOCOL_RON) {
+    let Some(protocol) = select_protocol(&offer.protocols) else {
         let err = MigrateError::ProtocolMismatch(crate::wire::peer_text(
             &offer.protocols.join(","),
         ));
         chan.send(&Message::Error(err.clone()))?;
         return Err(err);
-    }
-    chan.send(&Message::serialized(&ProtocolSelect {
-        protocol: PROTOCOL_RON.to_string(),
-    })?)?;
-
-    let preamble: MigrationPreamble = chan.expect_serialized()?;
-    if let Err(err) = check_preamble(&preamble, config, log) {
-        chan.report_failure(&err, log);
+    };
+    if let Some(why) =
+        protocol_blocker(protocol, &config.devices, &config.platform)
+    {
+        let err = MigrateError::ProtocolMismatch(why);
+        chan.send(&Message::Error(err.clone()))?;
         return Err(err);
     }
-    chan.send(&Message::Okay)?;
+    let gate = hooks.gate.as_ref();
+    chan.send_uncommitted(
+        gate,
+        &Message::serialized(&ProtocolSelect {
+            protocol: protocol.to_string(),
+        })?,
+    )?;
+
+    let preamble: MigrationPreamble = chan.expect_serialized()?;
+    let checked = XsaveLayout::local(hdl)
+        .map_err(MigrateError::from)
+        .and_then(|local| {
+            check_preamble(&preamble, config, &local, log)?;
+            check_enlightenments(&preamble, config.hyperv, cpu::host_is_amd())?;
+            let skew = check_clock(&preamble, protocol, log)?;
+            Ok((local, skew))
+        });
+    let (local_xsave, skew_ms) = match checked {
+        Ok((local, skew)) => {
+            if let Ok(mut s) = status.lock() {
+                s.clock_skew_ms = skew;
+            }
+            (local, skew)
+        }
+        Err(err) => {
+            chan.report_failure(&err, log);
+            return Err(err);
+        }
+    };
+    chan.send_uncommitted(gate, &Message::Okay)?;
 
     // ── Pre-pause RAM passes ──
     set_phase(status, MigrationPhase::RamPushPrePause);
-    receive_pass(chan, memctx, status, PassEnd::PauseSignal)?;
+    receive_pass(chan, memctx, gate, status, PassEnd::PauseSignal)?;
 
     // ── Post-pause final pass ──
     set_phase(status, MigrationPhase::RamPushPostPause);
     chan.enter_post_pause()?;
-    receive_pass(chan, memctx, status, PassEnd::MemEnd)?;
+    receive_pass(chan, memctx, gate, status, PassEnd::MemEnd)?;
 
     slog::info!(log, "pausing VM before state import");
-    hdl.pause()
-        .map_err(|e| MigrateError::Io(format!("pause: {e}")))?;
+    (hooks.pause_vm)().map_err(|e| {
+        cancel_or(gate, MigrateError::Io(format!("pause: {e}")))
+    })?;
 
     // ── TimeData ──
     set_phase(status, MigrationPhase::TimeData);
     let time_data: TimeData = chan.expect_serialized()?;
-    if let Err(e) = state::import_time_data(hdl, &time_data, log) {
+    if let Err(e) = state::import_time_data(hdl, &time_data, skew_ms, log) {
         chan.report_failure(&e, log);
         return Err(e);
     }
 
     // ── DeviceState ──
     set_phase(status, MigrationPhase::DeviceState);
-    let dev_state: DeviceState = chan.expect_serialized()?;
-    if let Err(e) = restore_devices(&dev_state, config, hooks, log) {
-        chan.report_failure(&e, log);
-        return Err(e);
-    }
-    if let Err(e) =
-        state::import_device_state(hdl, &dev_state, config.num_cpus, log)
+    let mut dev_state: DeviceState = chan.expect_serialized()?;
+    not_cancelled(gate)?;
+    // The topology goes first: each VRAM conversion can allocate the
+    // whole VRAM, so only a device this VM has gets one.
+    let xsave = xsave_plan(&preamble, &local_xsave);
+    if let Err(e) = check_payload(&dev_state, config)
+        .and_then(|()| crate::vram::accept(&mut dev_state.emulated))
+        .and_then(|()| {
+            state::import_device_state(
+                hdl,
+                &dev_state,
+                config.num_cpus,
+                &xsave,
+                protocol::at_least(protocol, protocol::PROTOCOL_RON_V10),
+                log,
+                || restore_devices(&dev_state, hooks, log),
+            )
+        })
     {
         chan.report_failure(&e, log);
         return Err(e);
@@ -163,20 +249,34 @@ fn run_inner<S: Transport>(
         other => return Err(unexpected("MemEnd", &other)),
     }
 
-    // ── Finish ──
-    // Nothing starts until the source commits never to run the guest
-    // again. If the destination resumes before the commit and the source
-    // rolls back, two copies of the guest run against the same disk.
+    take_over(chan, hooks, status, log)
+}
+
+/// Nothing starts until the source has promised never to run the guest
+/// again. Resuming before that commit runs a second copy of the guest
+/// against the same disk whenever the source rolls back.
+fn take_over<S: Transport>(
+    chan: &mut Chan<S>,
+    hooks: &DestHooks,
+    status: &Arc<Mutex<MigrationStatus>>,
+    log: &slog::Logger,
+) -> Result<(), MigrateError> {
     set_phase(status, MigrationPhase::Finish);
+    hooks.gate.commit()?;
     chan.send(&Message::Okay)?;
     chan.expect_okay()?;
 
     set_phase(status, MigrationPhase::Committed);
-    // The workers are not started on this VM yet, and the guest posts
-    // I/O to all of them when it resumes.
+    (hooks.attach)().map_err(|e| {
+        slog::error!(log, "a disk did not attach after the commit; the \
+            guest stays paused here"; "error" => %e);
+        MigrateError::State(format!("attach after the commit: {e}"))
+    })?;
+    // The workers were never started on this VM, and the guest is about
+    // to post I/O to every one of them.
     (hooks.resume)();
     slog::info!(log, "migration import complete, starting vCPUs");
-    hdl.resume()
+    (hooks.resume_vm)()
         .map_err(|e| MigrateError::Io(format!("resume: {e}")))?;
 
     // The source stays paused until this message arrives. It lets the
@@ -191,6 +291,7 @@ fn run_inner<S: Transport>(
 fn check_preamble(
     preamble: &MigrationPreamble,
     config: &DestConfig,
+    local_xsave: &XsaveLayout,
     log: &slog::Logger,
 ) -> Result<(), MigrateError> {
     // Both sides report their boot topology, so CPUs or memory that the
@@ -209,12 +310,18 @@ fn check_preamble(
         )));
     }
     check_topology(&preamble.devices, &config.devices)?;
+    check_topology(&preamble.platform, &config.platform)?;
 
     let Some(ref src) = preamble.cpu_features else {
         return Err(MigrateError::PreambleMismatch(
             "source sent no CPU feature table".into(),
         ));
     };
+    // Not covered by allow_cpu_feature_mismatch: a register this host
+    // has no place for cannot be put back at all.
+    xsave_plan(preamble, local_xsave)
+        .check()
+        .map_err(MigrateError::PreambleMismatch)?;
     let gap = cpu::missing(src, &cpu::local_features(config.cpu_baseline));
     if gap.is_empty() {
         slog::info!(log, "CPU feature check passed");
@@ -233,15 +340,83 @@ fn check_preamble(
     )))
 }
 
-/// The source's device set must equal this VM's device set.
-///
-/// Otherwise a destination with a missing disk resumes the guest with
-/// that disk at reset, and no error shows.
-fn check_topology(
-    source: &[DeviceIdentity],
-    local: &[DeviceIdentity],
+/// Refuse, before any page moves, state the device state would refuse
+/// only after the whole RAM transfer.
+fn check_enlightenments(
+    preamble: &MigrationPreamble,
+    hyperv: bool,
+    amd_host: bool,
 ) -> Result<(), MigrateError> {
-    let named = |set: &[DeviceIdentity]| -> Vec<String> {
+    if let Some(source) = preamble.hyperv {
+        if source != hyperv {
+            return Err(MigrateError::PreambleMismatch(format!(
+                "Hyper-V enlightenment: the source has it {}, this VM {}",
+                if source { "on" } else { "off" },
+                if hyperv { "on" } else { "off" },
+            )));
+        }
+    }
+    if preamble.pmu_amd == Some(true) && !amd_host {
+        return Err(MigrateError::PreambleMismatch(
+            "the source carries AMD PMU state, and this host is not AMD".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The skew between the two hosts' clocks, or `None` from a source too
+/// old to send its clock. Early v10 builds sent none.
+fn check_clock(
+    preamble: &MigrationPreamble,
+    protocol: &str,
+    log: &slog::Logger,
+) -> Result<Option<i64>, MigrateError> {
+    match preamble.wall_clock_ns {
+        Some(source) => {
+            crate::clock::check_skew(source, crate::clock::now_ns()?, log)
+                .map(Some)
+        }
+        None if protocol::at_least(protocol, protocol::PROTOCOL_RON_V12) => {
+            Err(MigrateError::PreambleMismatch(
+                "the source sent no wall clock".into(),
+            ))
+        }
+        None => {
+            slog::warn!(
+                log,
+                "the source is too old to send its clock; \
+                the host clock skew is unknown"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// The XSAVE components the guest can use are the ones its source
+/// offered it in XCR0.
+fn xsave_plan<'a>(
+    preamble: &'a MigrationPreamble,
+    local: &'a XsaveLayout,
+) -> XsavePlan<'a> {
+    XsavePlan {
+        source: &preamble.xsave,
+        local,
+        guest: preamble
+            .cpu_features
+            .as_ref()
+            .map_or(0, |f| u64::from(f.xcr0)),
+    }
+}
+
+/// The device set the source carries must be the set this VM has.
+///
+/// A destination started with one disk fewer would otherwise resume the
+/// guest with that disk at reset and no error anywhere.
+fn check_topology<T: std::fmt::Display>(
+    source: &[T],
+    local: &[T],
+) -> Result<(), MigrateError> {
+    let named = |set: &[T]| -> Vec<String> {
         let mut v: Vec<String> = set.iter().map(|d| d.to_string()).collect();
         v.sort();
         v
@@ -261,13 +436,11 @@ fn check_topology(
     )))
 }
 
-/// Give every device the state that its counterpart exported, matched
-/// by PCI address alone.
-fn restore_devices(
+/// Every entry is at an address this VM has a device at, once, and every
+/// such device has an entry.
+fn check_entries(
     dev_state: &DeviceState,
     config: &DestConfig,
-    hooks: &DestHooks,
-    log: &slog::Logger,
 ) -> Result<(), MigrateError> {
     let expected: BTreeMap<WireBdf, &str> = config
         .devices
@@ -298,7 +471,33 @@ fn restore_devices(
             bdf, expected[bdf],
         )));
     }
+    Ok(())
+}
 
+/// Check that the payload names exactly the devices this VM has, before
+/// any of it is applied.
+fn check_payload(
+    dev_state: &DeviceState,
+    config: &DestConfig,
+) -> Result<(), MigrateError> {
+    check_entries(dev_state, config)?;
+    if dev_state.hyperv.is_none() && config.hyperv {
+        return Err(MigrateError::State(
+            "payload carries no Hyper-V enlightenment state, and this VM \
+             was started with --hyperv"
+                .into(),
+        ));
+    }
+    check_platform_payload(&dev_state.platform, &config.platform)
+}
+
+/// Give every device the state its counterpart exported, matched by PCI
+/// address alone. [`check_payload`] must have passed.
+fn restore_devices(
+    dev_state: &DeviceState,
+    hooks: &DestHooks,
+    log: &slog::Logger,
+) -> Result<(), MigrateError> {
     if let Some(hyperv) = &dev_state.hyperv {
         if !(hooks.hyperv)(hyperv) {
             return Err(MigrateError::State(
@@ -310,22 +509,60 @@ fn restore_devices(
     }
 
     slog::info!(log, "restoring device state";
-        "devices" => dev_state.emulated.len());
+        "devices" => dev_state.emulated.len(),
+        "platform" => dev_state.platform.len());
     for entry in &dev_state.emulated {
-        let Some(ref state) = entry.state else {
-            continue;
-        };
-        (hooks.restore)(entry.bdf, state).map_err(|error| {
+        (hooks.restore)(entry.bdf, entry.state.as_ref()).map_err(|error| {
             MigrateError::State(format!("{}: {error}", entry.bdf))
         })?;
+    }
+    for entry in &dev_state.platform {
+        (hooks.restore_platform)(&entry.id, &entry.state).map_err(|error| {
+            MigrateError::State(format!(
+                "{}: {error}",
+                crate::wire::peer_text(&entry.id)
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Each local device with no PCI address takes exactly one state, and
+/// the payload names no other. A UART left at reset stalls the guest's
+/// console and its metadata channel.
+fn check_platform_payload(
+    payload: &[PlatformStatePayload],
+    local: &[PlatformIdentity],
+) -> Result<(), MigrateError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in payload {
+        if !local.iter().any(|l| l.id == entry.id) {
+            return Err(MigrateError::State(format!(
+                "payload carries state for {}, which this VM has no device \
+                 under",
+                crate::wire::peer_text(&entry.id),
+            )));
+        }
+        if !seen.insert(entry.id.as_str()) {
+            return Err(MigrateError::State(format!(
+                "payload carries two states for {}",
+                entry.id,
+            )));
+        }
+    }
+    if let Some(missing) = local.iter().find(|l| !seen.contains(l.id.as_str()))
+    {
+        return Err(MigrateError::State(format!(
+            "payload carries no entry for {missing}"
+        )));
     }
     Ok(())
 }
 
 /// The message that ends a RAM pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PassEnd {
-    /// Receive passes until the source reports that it paused.
+pub(crate) enum PassEnd {
+    /// Keep taking passes until the source says it has paused.
     PauseSignal,
     /// Receive exactly one pass: the final one.
     MemEnd,
@@ -333,18 +570,20 @@ enum PassEnd {
 
 /// Receive RAM passes until `until` arrives.
 ///
-/// After a `MemFetch` the peer must send exactly one `PageBatch`. Only
-/// the `MemFetch` GPA list tells where those pages go, so any other
-/// message after it is an error.
-fn receive_pass<S: Transport>(
+/// A `MemFetch` commits the peer to sending exactly one `PageBatch`
+/// next, and the GPA list it carries is the only thing that says where
+/// those pages go. Anything else after it would silently discard them.
+pub(crate) fn receive_pass<S: Transport>(
     chan: &mut Chan<S>,
     memctx: &MemCtx,
+    gate: &dyn StopGate,
     status: &Arc<Mutex<MigrationStatus>>,
     until: PassEnd,
 ) -> Result<(), MigrateError> {
     let mut sparse: Option<Vec<u64>> = None;
     loop {
         let msg = chan.recv()?;
+        not_cancelled(gate)?;
         match (msg, sparse.take()) {
             (
                 Message::PageBatch {
@@ -367,7 +606,7 @@ fn receive_pass<S: Transport>(
             }
             (Message::MemFetch(gpas), None) => sparse = Some(gpas),
             (Message::MemEnd, None) => {
-                chan.send(&Message::MemDone)?;
+                chan.send_uncommitted(gate, &Message::MemDone)?;
                 if until == PassEnd::MemEnd {
                     return Ok(());
                 }
@@ -401,6 +640,67 @@ mod tests {
             },
             kind: kind.to_string(),
         }
+    }
+
+    fn preamble(wall_clock_ns: Option<u64>) -> MigrationPreamble {
+        MigrationPreamble {
+            num_cpus: 1,
+            mem_size: 4096,
+            devices: Vec::new(),
+            platform: Vec::new(),
+            cpu_features: None,
+            xsave: XsaveLayout {
+                size: 576,
+                components: Vec::new(),
+            },
+            wall_clock_ns,
+            hyperv: None,
+            pmu_amd: None,
+        }
+    }
+
+    #[test]
+    fn enlightenments_are_checked_before_any_page() {
+        let mut p = preamble(None);
+        check_enlightenments(&p, true, false).expect("an old source");
+        p.hyperv = Some(true);
+        check_enlightenments(&p, true, false).expect("both on");
+        check_enlightenments(&p, false, false).expect_err("source only");
+        p.hyperv = Some(false);
+        check_enlightenments(&p, true, false).expect_err("here only");
+        p.pmu_amd = Some(true);
+        check_enlightenments(&p, false, true).expect("AMD to AMD");
+        let error = check_enlightenments(&p, false, false)
+            .expect_err("AMD PMU on Intel");
+        assert!(error.to_string().contains("not AMD"), "{error}");
+    }
+
+    fn log() -> slog::Logger {
+        slog::Logger::root(slog::Discard, slog::o!())
+    }
+
+    #[test]
+    fn a_current_source_must_send_its_clock() {
+        let now = crate::clock::now_ns().expect("clock");
+        let skew =
+            check_clock(&preamble(Some(now)), protocol::PROTOCOL_RON, &log())
+                .expect("synced");
+        assert!(skew.is_some_and(|ms| ms.abs() < 1_000), "{skew:?}");
+
+        check_clock(&preamble(None), protocol::PROTOCOL_RON, &log())
+            .expect_err("no clock from a v12 source");
+        for old in [protocol::PROTOCOL_RON_V10, protocol::PROTOCOL_RON_V9] {
+            let skew = check_clock(&preamble(None), old, &log()).expect(old);
+            assert_eq!(skew, None, "{old}");
+        }
+
+        let hour_behind = now - 3_600 * 1_000_000_000;
+        check_clock(
+            &preamble(Some(hour_behind)),
+            protocol::PROTOCOL_RON,
+            &log(),
+        )
+        .expect_err("an hour of skew");
     }
 
     #[test]
@@ -508,8 +808,14 @@ mod pass_tests {
             source
         });
         let memctx = memctx();
-        receive_pass(&mut dest, &memctx, &status(), PassEnd::PauseSignal)
-            .expect("a well-formed pass");
+        receive_pass(
+            &mut dest,
+            &memctx,
+            &crate::NoStop,
+            &status(),
+            PassEnd::PauseSignal,
+        )
+        .expect("a well-formed pass");
         sender.join().expect("the sender finished");
 
         assert_eq!(read_page(&memctx, 0), page(0xAA));
@@ -536,8 +842,14 @@ mod pass_tests {
             source
         });
         let memctx = memctx();
-        receive_pass(&mut dest, &memctx, &status(), PassEnd::MemEnd)
-            .expect("a compressed pass");
+        receive_pass(
+            &mut dest,
+            &memctx,
+            &crate::NoStop,
+            &status(),
+            PassEnd::MemEnd,
+        )
+        .expect("a compressed pass");
         sender.join().expect("the sender finished");
         assert_eq!(read_page(&memctx, 0), page(0x11));
     }
@@ -554,9 +866,14 @@ mod pass_tests {
             source.send(&Message::MemEnd).expect("not a batch");
             source
         });
-        let error =
-            receive_pass(&mut dest, &memctx(), &status(), PassEnd::MemEnd)
-                .expect_err("a fetch without its batch");
+        let error = receive_pass(
+            &mut dest,
+            &memctx(),
+            &crate::NoStop,
+            &status(),
+            PassEnd::MemEnd,
+        )
+        .expect_err("a fetch without its batch");
         assert!(
             error.to_string().contains("PageBatch following MemFetch"),
             "{error}",
@@ -573,8 +890,14 @@ mod pass_tests {
             source.send(&Message::PauseSignal).expect("pause");
             source
         });
-        receive_pass(&mut dest, &memctx(), &status(), PassEnd::MemEnd)
-            .expect_err("a pause in the final pass");
+        receive_pass(
+            &mut dest,
+            &memctx(),
+            &crate::NoStop,
+            &status(),
+            PassEnd::MemEnd,
+        )
+        .expect_err("a pause in the final pass");
         sender.join().expect("the sender finished");
     }
 
@@ -588,9 +911,160 @@ mod pass_tests {
         };
         let (source, mut dest) = pair(deadlines);
         let started = std::time::Instant::now();
-        receive_pass(&mut dest, &memctx(), &status(), PassEnd::MemEnd)
-            .expect_err("a peer that says nothing");
+        receive_pass(
+            &mut dest,
+            &memctx(),
+            &crate::NoStop,
+            &status(),
+            PassEnd::MemEnd,
+        )
+        .expect_err("a peer that says nothing");
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(source);
     }
+
+    /// A gate a test can cancel, counting the commits it let through.
+    #[derive(Default)]
+    struct Gate {
+        cancel: bool,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StopGate for Gate {
+        fn cancelled(&self) -> bool {
+            self.cancel
+        }
+
+        fn commit(&self) -> Result<(), MigrateError> {
+            if self.cancel {
+                return Err(crate::cancelled());
+            }
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn on_stop(&self, _shut: Box<dyn FnOnce() + Send>) {}
+    }
+
+    /// Hooks whose resumes may not run.
+    fn hooks(gate: Gate) -> DestHooks {
+        DestHooks {
+            restore: Box::new(|_, _| Ok(())),
+            restore_platform: Box::new(|_, _| Ok(())),
+            attach: Box::new(|| panic!("disks attached")),
+            resume: Box::new(|| panic!("devices resumed")),
+            hyperv: Box::new(|_| false),
+            pause_vm: Box::new(|| Ok(())),
+            resume_vm: Box::new(|| panic!("vCPUs resumed")),
+            gate: Box::new(gate),
+        }
+    }
+
+    fn discard() -> slog::Logger {
+        slog::Logger::root(slog::Discard, slog::o!())
+    }
+
+    #[test]
+    fn a_cancelled_destination_never_says_it_holds_everything() {
+        // Its Okay lets the source commit, and a stopped destination
+        // would leave the guest running nowhere.
+        let (mut source, mut dest) = pair(Deadlines::default());
+        let gate = Gate {
+            cancel: true,
+            ..Gate::default()
+        };
+
+        let error = take_over(&mut dest, &hooks(gate), &status(), &discard())
+            .expect_err("cancelled");
+
+        assert!(crate::is_cancel(&error), "{error}");
+        drop(dest);
+        assert!(source.recv().is_err(), "the source heard an Okay");
+    }
+
+    #[test]
+    fn a_destination_resumes_nothing_the_source_did_not_commit() {
+        let (mut source, mut dest) = pair(Deadlines::default());
+        let sender = std::thread::spawn(move || {
+            assert!(matches!(source.recv(), Ok(Message::Okay)));
+            source
+                .send(&Message::Error(MigrateError::Phase(
+                    "rolled back".into(),
+                )))
+                .expect("abort");
+            source
+        });
+
+        take_over(&mut dest, &hooks(Gate::default()), &status(), &discard())
+            .expect_err("the source rolled back");
+        sender.join().expect("the source finished");
+    }
+
+    /// Hooks that log each step, with an attach that answers `attached`.
+    fn logging(
+        attached: Result<(), String>,
+    ) -> (DestHooks, Arc<Mutex<Vec<&'static str>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (a, r, v) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+        let hooks = DestHooks {
+            attach: Box::new(move || {
+                a.lock().expect("log").push("attach");
+                attached.clone()
+            }),
+            resume: Box::new(move || r.lock().expect("log").push("devices")),
+            resume_vm: Box::new(move || {
+                v.lock().expect("log").push("vcpus");
+                Ok(())
+            }),
+            ..hooks(Gate::default())
+        };
+        (hooks, log)
+    }
+
+    /// A source that says it holds everything and commits.
+    fn committing(
+        mut source: Chan<UnixStream>,
+    ) -> std::thread::JoinHandle<Chan<UnixStream>> {
+        std::thread::spawn(move || {
+            assert!(matches!(source.recv(), Ok(Message::Okay)));
+            source.send(&Message::Okay).expect("commit");
+            source
+        })
+    }
+
+    #[test]
+    fn the_disks_attach_after_the_commit_and_before_any_resume() {
+        let (source, mut dest) = pair(Deadlines::default());
+        let sender = committing(source);
+        let (hooks, log) = logging(Ok(()));
+        let status = status();
+        take_over(&mut dest, &hooks, &status, &discard()).expect("taken over");
+        assert_eq!(*log.lock().expect("log"), ["attach", "devices", "vcpus"]);
+        let mut source = sender.join().expect("the source finished");
+        assert!(matches!(source.recv(), Ok(Message::Okay)), "no started");
+    }
+
+    #[test]
+    fn a_disk_that_does_not_attach_keeps_the_guest_paused() {
+        let (source, mut dest) = pair(Deadlines::default());
+        let sender = committing(source);
+        let (hooks, log) = logging(Err("no engine".into()));
+        let status = status();
+        let error = take_over(&mut dest, &hooks, &status, &discard())
+            .expect_err("no attach");
+        assert!(error.to_string().contains("no engine"), "{error}");
+        assert_eq!(*log.lock().expect("log"), ["attach"]);
+        // The source committed: this side holds the guest, and says so.
+        assert_eq!(
+            status.lock().expect("status").phase,
+            MigrationPhase::Committed
+        );
+        drop(dest);
+        let mut source = sender.join().expect("the source finished");
+        assert!(source.recv().is_err(), "the source heard a start");
+    }
 }
+
+#[cfg(test)]
+mod platform_tests;

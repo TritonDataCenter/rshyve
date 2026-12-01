@@ -11,93 +11,33 @@
 
 use vmm_devices::lifecycle::DeviceStateError;
 
-use super::{PausedRing, RingState, VirtioViona, NET_NUM_QUEUES};
+use vmm_core::rings::RingGate;
+
+use super::gate::{stop_one, StopOne};
+use super::{RingState, VionaInner, VirtioViona};
 
 impl VirtioViona {
-    /// Stop every ring worker so the indices stay constant, and keep
-    /// each ring's state for a rollback.
+    /// Check that the export reads rings that hold still.
     ///
-    /// A ring that did not pause keeps consuming available entries while
-    /// the export reads its indices, so the failure fails the migration.
+    /// The VM pause stops every ring through the gate before
+    /// `VM_PAUSE`, and keeps them stopped until `VM_RESUME`, so there is
+    /// nothing left to do here. A ring that is not held stopped would
+    /// move the indices under the export, and the pause it lacks would
+    /// have taken the VM write lock with a worker alive.
     pub(super) fn pause_rings(&self) -> Result<(), DeviceStateError> {
-        let mut inner = self.inner.lock().expect("viona lock");
-        // The halt drops the device lock during an untimed kernel call.
-        // A pause here would wait for that call while it holds the lock
-        // every vCPU needs.
-        if inner.halted {
+        let inner = self.inner.lock().expect("viona lock");
+        if inner.halted || inner.stopped.is_some() {
             return Ok(());
         }
-        for ring in 0..NET_NUM_QUEUES as u16 {
-            if let Err(e) = inner.link_ref().ring_pause(ring) {
-                return Err(DeviceStateError::Export(format!(
-                    "viona ring {ring} pause failed: {e}"
-                )));
-            }
-            // Read after the pause. A running ring moves both cursors, so
-            // a rollback from an earlier read programs cursors the kernel
-            // already passed and replays the descriptors between them.
-            let idx = usize::from(ring);
-            match inner.link_ref().ring_get_state(ring) {
-                Ok(state) => inner.paused_rings[idx] = PausedRing::Saved(state),
-                Err(e) => {
-                    // Nothing can restart the ring: a paused ring needs a
-                    // reset and a state write, and the kernel refused the
-                    // state.
-                    inner.paused_rings[idx] = PausedRing::Lost;
-                    return Err(DeviceStateError::Export(format!(
-                        "viona ring {ring} state read failed: {e}"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        Err(DeviceStateError::Export(
+            "viona rings are not held stopped; the VM pause comes first".into(),
+        ))
     }
 
-    /// Restart the rings that [`Self::pause_rings`] stopped.
-    ///
-    /// A paused ring is `VRS_STOP` in the kernel, and
-    /// `viona_ioc_ring_kick` returns EBUSY for it, so a guest kick cannot
-    /// restart it. Only a reset and a state write can. This writes the
-    /// state that the pause saved.
+    /// The rings start again when the VM pause lets go of them, after
+    /// `VM_RESUME`. Nothing may start one sooner.
     pub(super) fn resume_rings(&self) -> Result<(), DeviceStateError> {
-        let mut inner = self.inner.lock().expect("viona lock");
-        if inner.halted {
-            return Ok(());
-        }
-        let mut failed: Vec<String> = Vec::new();
-        for ring in 0..NET_NUM_QUEUES as u16 {
-            let idx = usize::from(ring);
-            let state = match std::mem::take(&mut inner.paused_rings[idx]) {
-                PausedRing::Running => continue,
-                // No saved state, so the source guest keeps a dead ring.
-                PausedRing::Lost => {
-                    failed.push(format!("ring {ring} has no saved state"));
-                    continue;
-                }
-                PausedRing::Saved(state) => state,
-            };
-            // The guest ran between the pause and the abort and can have
-            // reset the device. Then the driver programs the rings again.
-            if inner.ring_state[idx] != RingState::Ready {
-                continue;
-            }
-            if let Err(e) = inner.link_ref().ring_reset(ring) {
-                failed.push(format!("ring {ring} reset: {e}"));
-                continue;
-            }
-            if let Err(e) = inner.link_ref().ring_set_state(&state) {
-                failed.push(format!("ring {ring} set state: {e}"));
-                continue;
-            }
-            Self::ring_kick(&mut inner, ring);
-        }
-        if failed.is_empty() {
-            return Ok(());
-        }
-        Err(DeviceStateError::Invalid(format!(
-            "viona rings stayed paused: {}",
-            failed.join("; ")
-        )))
+        Ok(())
     }
 
     /// Pause and reset all viona rings. Call before `ring_set_state`.
@@ -105,13 +45,24 @@ impl VirtioViona {
     /// A ring the kernel still runs would read its addresses while the
     /// restore writes new ones, so a refusal fails the migration.
     pub fn reset_all_rings(&self) -> Result<(), DeviceStateError> {
-        let inner = self.inner.lock().expect("viona lock");
-        // The halt already reset every ring, and it holds no device lock
-        // while it destroys the link.
+        let mut inner = self.inner.lock().expect("viona lock");
+        // The halt reset every ring already, and it holds no device
+        // lock while it destroys it.
         if inner.halted {
             return Ok(());
         }
-        for ring in 0..NET_NUM_QUEUES as u16 {
+        // Under the gate the kernel rings are reset already. Forget
+        // what they held, so the gate starts only what is restored.
+        let rings = inner.rings();
+        if let Some(stopped) = inner.stopped.as_mut() {
+            for ring in 0..rings {
+                stopped.set_saved(ring, None);
+            }
+            inner.ring_state.fill(RingState::Init);
+            inner.msi.fill(None);
+            return Ok(());
+        }
+        for ring in 0..rings {
             if let Err(e) = inner.link_ref().ring_pause(ring) {
                 return Err(DeviceStateError::Invalid(format!(
                     "viona ring {ring} pause failed: {e}"
@@ -131,9 +82,16 @@ impl VirtioViona {
     /// Programs the ring addresses and indices into the kernel.
     /// `ring_init` sets the indices to 0.
     ///
-    /// Every failure goes to the caller. The source commits the
-    /// migration on this result and discards its VM, so a false success
-    /// leaves the guest a NIC that nothing can repair.
+    /// Every failure below reaches the caller. The source commits the
+    /// migration on this answer and then discards its own VM, so a
+    /// destination that reported success over a refused ioctl leaves
+    /// the guest a NIC nothing can put right.
+    ///
+    /// The destination's VM pause holds the rings stopped. The ring is
+    /// still programmed here, so the kernel checks it before the
+    /// commit, and then stopped again for the gate to start after
+    /// `VM_RESUME`. The gate's lock keeps every write-lock ioctl out
+    /// while the worker lives.
     pub fn ring_set_state(
         &self,
         queue_idx: u16,
@@ -146,13 +104,49 @@ impl VirtioViona {
         msix_addr: u64,
         msix_data: u32,
     ) -> Result<(), DeviceStateError> {
-        let mut inner = self.inner.lock().expect("viona lock");
-        // A restore that races the halt must not program a destroyed
-        // link.
+        let state = viona_api::vioc_ring_state {
+            vrs_index: queue_idx,
+            vrs_avail_idx: avail_idx,
+            vrs_used_idx: used_idx,
+            vrs_qsize: size,
+            vrs_qaddr_desc: desc,
+            vrs_qaddr_avail: avail,
+            vrs_qaddr_used: used,
+        };
+        let msi = (msix_addr != 0).then_some((msix_addr, u64::from(msix_data)));
+        self.rings
+            .exclusive(|| {
+                let mut inner = self.inner.lock().expect("viona lock");
+                Self::restore_ring(&mut inner, &self.rings, state, msi)
+            })
+            .map_err(|e| {
+                DeviceStateError::Invalid(format!(
+                    "viona ring {queue_idx} restore: {e}"
+                ))
+            })?
+    }
+
+    fn restore_ring(
+        inner: &mut VionaInner,
+        rings: &RingGate,
+        state: viona_api::vioc_ring_state,
+        msi: Option<(u64, u64)>,
+    ) -> Result<(), DeviceStateError> {
+        let queue_idx = state.vrs_index;
+        let (size, avail_idx, used_idx) =
+            (state.vrs_qsize, state.vrs_avail_idx, state.vrs_used_idx);
+        // A restore that races the halt must not program a link that
+        // is already destroyed.
         if inner.halted {
             return Err(DeviceStateError::Invalid(format!(
                 "viona ring {queue_idx} restore after the link was destroyed"
             )));
+        }
+        // The transport restores every live queue through here. The
+        // control queue is one of them, and the kernel has no ring
+        // for it.
+        if !inner.is_kernel_ring(queue_idx) {
+            return Ok(());
         }
         if !indices_hold(size, avail_idx, used_idx) {
             return Err(DeviceStateError::Invalid(format!(
@@ -164,10 +158,10 @@ impl VirtioViona {
         // VERSION_1 sets `l_modern` in the kernel.
         if inner.negotiated_features != 0 {
             let features = inner.negotiated_features;
-            Self::set_kernel_features(&inner, features).map_err(|e| {
-                // VERSION_1 selects the modern ring layout that the
-                // addresses below use. Without it the kernel reads the
-                // wrong memory.
+            Self::set_kernel_features(inner, features).map_err(|e| {
+                // VERSION_1 is what puts the kernel rings in the modern
+                // layout the addresses below are read in, so a ring
+                // programmed without it reads the wrong memory.
                 DeviceStateError::Invalid(format!(
                     "viona features {features:#x} refused: {e}"
                 ))
@@ -182,17 +176,8 @@ impl VirtioViona {
         // have reclaimed the descriptors between used_idx and avail_idx,
         // and a replay makes the guest report "id N is not a head!".
         //
-        // If avail_idx == used_idx, the guest driver posts buffers again
-        // after the post-restore interrupt.
-        let state = viona_api::vioc_ring_state {
-            vrs_index: queue_idx,
-            vrs_avail_idx: avail_idx,
-            vrs_used_idx: used_idx,
-            vrs_qsize: size,
-            vrs_qaddr_desc: desc,
-            vrs_qaddr_avail: avail,
-            vrs_qaddr_used: used,
-        };
+        // If avail_idx == used_idx (zero available buffers), the guest
+        // driver must re-post buffers via the post-restore interrupt.
         if let Err(e) = inner.link_ref().ring_set_state(&state) {
             return Err(DeviceStateError::Invalid(format!(
                 "viona ring {queue_idx} set state failed: {e}"
@@ -200,29 +185,75 @@ impl VirtioViona {
         }
 
         let idx = queue_idx as usize;
-        if idx < NET_NUM_QUEUES {
-            inner.ring_state[idx] = RingState::Ready;
-        }
+        inner.ring_state[idx] = RingState::Ready;
+        inner.msi[idx] = msi;
 
-        if msix_addr != 0 {
-            let msi_rc = inner.link_ref().ring_set_msi(
-                queue_idx,
-                msix_addr,
-                u64::from(msix_data),
-            );
-            if let Err(e) = msi_rc {
-                return Err(DeviceStateError::Invalid(format!(
-                    "viona ring {queue_idx} set msi failed: {e}"
-                )));
+        // Program MSI-X interrupt delivery for this queue
+        let routed = match msi {
+            Some((addr, msg)) => {
+                inner.link_ref().ring_set_msi(queue_idx, addr, msg)
             }
+            None => Ok(()),
+        };
+
+        // The worker the state write started goes first, whatever the
+        // route did.
+        if inner.stopped.is_some() {
+            Self::stop_restored(inner, rings, queue_idx)?;
+        }
+        if let Err(e) = routed {
+            return Err(DeviceStateError::Invalid(format!(
+                "viona ring {queue_idx} set msi failed: {e}"
+            )));
         }
 
-        Self::ring_kick(&mut inner, queue_idx);
+        Self::ring_kick(inner, queue_idx);
         let log = inner.log();
         slog::info!(log, "viona ring state restored";
             "ring" => queue_idx, "avail_idx" => avail_idx,
-            "used_idx" => used_idx, "msi_addr" => msix_addr);
+            "used_idx" => used_idx,
+            "msi_addr" => msi.map_or(0, |(addr, _)| addr));
         Ok(())
+    }
+
+    /// Take away the worker a restore under the gate started, and keep
+    /// what the kernel holds for the gate to start.
+    ///
+    /// A ring that will not stop fails the restore, and the import with
+    /// it. One whose reset was refused may still have a worker, so the
+    /// gate is tainted: under the hold it would otherwise take the
+    /// write lock beside that worker.
+    fn stop_restored(
+        inner: &mut VionaInner,
+        rings: &RingGate,
+        ring: u16,
+    ) -> Result<(), DeviceStateError> {
+        let failed = match stop_one(inner.link_ref(), ring) {
+            StopOne::Kept(state) => {
+                if let Some(stopped) = inner.stopped.as_mut() {
+                    stopped.set_saved(ring, Some(state));
+                }
+                return Ok(());
+            }
+            StopOne::Lost(e) => e,
+            StopOne::Escaped(e) => {
+                slog::error!(inner.log(), "viona ring reset refused after a \
+                    restore; the ring gate is tainted and no write-lock \
+                    ioctl may run on this VM";
+                    "ring" => ring, "error" => %e);
+                rings.taint(&format!("viona ring {ring} reset refused: {e}"));
+                e
+            }
+        };
+        if let Some(stopped) = inner.stopped.as_mut() {
+            stopped.set_saved(ring, None);
+        }
+        if let Some(s) = inner.ring_state.get_mut(usize::from(ring)) {
+            *s = RingState::Error;
+        }
+        Err(DeviceStateError::Invalid(format!(
+            "viona ring {ring} did not stop after its restore: {failed}"
+        )))
     }
 
     /// Read one ring's `(avail_idx, used_idx)` for a migration export.
@@ -244,6 +275,14 @@ impl VirtioViona {
                 "viona ring {queue_idx} state read after the link was \
                  destroyed"
             )));
+        }
+        // Under the gate the kernel ring is reset, and its indices are
+        // the ones the gate read when it stopped it. A ring it holds
+        // nothing for was never programmed.
+        if let Some(stopped) = inner.stopped.as_ref() {
+            return Ok(stopped
+                .saved(queue_idx)
+                .map_or((0, 0), |s| (s.vrs_avail_idx, s.vrs_used_idx)));
         }
         match inner.link_ref().ring_get_state(queue_idx) {
             Ok(state) => Ok((state.vrs_avail_idx, state.vrs_used_idx)),

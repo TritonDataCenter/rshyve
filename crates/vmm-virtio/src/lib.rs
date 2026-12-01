@@ -34,11 +34,17 @@ pub mod block;
 pub mod chain_io;
 pub mod console;
 pub mod fs;
+pub mod gpu;
+pub mod input;
 pub mod pci;
 pub mod queue;
 pub mod rng;
 pub(crate) mod socket_accept;
 mod socket_halt;
+pub mod sound;
+pub mod tap;
+#[cfg(test)]
+mod testlog;
 pub mod viona;
 pub mod vsock;
 
@@ -71,6 +77,35 @@ pub fn cfg_read_bytes(cfg: &[u8], offset: u16, len: u8) -> u32 {
 }
 
 pub(crate) use queue::queue_drain_should_stop;
+
+/// Pop what the driver made available on `queue_idx`, hand each chain
+/// to [`VirtioDevice::process_queue`], and say whether the driver
+/// wants an interrupt for the answers.
+///
+/// This is the default [`VirtioDevice::notify_queue`], for a device
+/// that overrides that method and still serves some of its queues
+/// itself.
+pub fn process_avail<D: VirtioDevice + ?Sized>(
+    device: &D,
+    queue_idx: u16,
+    queues: &mut [VirtQueue],
+    physmap: &PhysMap,
+) -> bool {
+    let Some(queue) = queues.get_mut(usize::from(queue_idx)) else {
+        return false;
+    };
+
+    let old_used_idx = queue.read_used_idx(physmap);
+    let max_requests = usize::from(queue.size());
+    let popped = queue.drain_avail(physmap, max_requests, |queue, head| {
+        let written = device.process_queue(queue_idx, queue, head, physmap);
+        queue.push_used(physmap, head, written);
+    });
+    popped > 0 && queue.should_notify_guest(physmap, old_used_idx)
+}
+
+/// Work a device finishes after the transport lets go of its lock.
+pub type Handoff<'a> = Box<dyn FnOnce() + 'a>;
 
 /// Trait implemented by VirtIO backend devices.
 ///
@@ -131,19 +166,31 @@ pub trait VirtioDevice: Send + Sync + 'static {
         queues: &mut [VirtQueue],
         physmap: &PhysMap,
     ) -> bool {
-        let queue = match queues.get_mut(queue_idx as usize) {
-            Some(q) => q,
-            None => return false,
-        };
-
-        let old_used_idx = queue.read_used_idx(physmap);
-        let max_requests = usize::from(queue.size());
-        let popped = queue.drain_avail(physmap, max_requests, |queue, head| {
-            let written = self.process_queue(queue_idx, queue, head, physmap);
-            queue.push_used(physmap, head, written);
-        });
-        popped > 0 && queue.should_notify_guest(physmap, old_used_idx)
+        process_avail(self, queue_idx, queues, physmap)
     }
+
+    /// [`Self::notify_queue`] for a transport, which holds its
+    /// register lock across the call.
+    ///
+    /// A device puts the work that needs neither the rings nor that
+    /// lock in the returned [`Handoff`]. The transport runs it once the
+    /// lock is released and before it raises the interrupt.
+    fn notify_queue_split<'a>(
+        &'a self,
+        queue_idx: u16,
+        queues: &mut [VirtQueue],
+        physmap: &PhysMap,
+    ) -> (bool, Option<Handoff<'a>>) {
+        (self.notify_queue(queue_idx, queues, physmap), None)
+    }
+
+    /// Where the guest takes this queue's interrupt as an MSI-X
+    /// message, or `None` while it is masked, unassigned or on INTx.
+    ///
+    /// Only a device that injects from the kernel has a use for it.
+    /// The transport calls it again whenever the answer may have
+    /// moved, so the same route can arrive more than once.
+    fn queue_intr_route(&self, _queue_idx: u16, _route: Option<(u64, u64)>) {}
 
     /// Called when the guest programs or retires a queue's ring.
     ///
@@ -167,6 +214,17 @@ pub trait VirtioDevice: Send + Sync + 'static {
     ) -> Result<Option<(u16, u16)>, vmm_devices::lifecycle::DeviceStateError>
     {
         Ok(None)
+    }
+
+    /// Whether this device pops chains from `queue_idx` and holds them
+    /// unused until it has data for them.
+    ///
+    /// Those chains stay with the source process. A restore starts this
+    /// ring at its used cursor and drains it, so the device pops them
+    /// again; otherwise the guest has given every buffer away and never
+    /// posts more.
+    fn holds_chains(&self, _queue_idx: u16) -> bool {
+        false
     }
 
     /// Stop every ring before a migration restore programs them.
@@ -202,30 +260,78 @@ pub trait VirtioDevice: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Pause kernel ring threads for migration export.
+    /// Check that the kernel rings hold still for a migration export.
     ///
-    /// Runs before the vCPUs pause, so no ring entry is consumed
-    /// between the pause and the export. A failure fails the
-    /// migration, because the indices the export reads still move.
+    /// The VM pause stops them through the VM's ring gate before
+    /// `VM_PAUSE`. A failure fails the migration: the indices the
+    /// export would read are moving.
     fn pause_rings_for_export(
         &self,
     ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
         Ok(())
     }
 
-    /// Restart the rings that [`Self::pause_rings_for_export`] stopped,
-    /// after a migration that failed after the pause.
+    /// The end of a migration that failed past the pause.
     ///
-    /// A paused kernel ring is `VRS_STOP`, and viona answers a guest
-    /// kick on it with EBUSY. Without this, the source guest resumes
-    /// with a NIC whose rings never move again.
+    /// Kernel rings start again only when the VM pause lets go of
+    /// them, after `VM_RESUME`, so a backend whose rings live in the
+    /// gate has nothing to do here.
     fn resume_rings_after_migration(
         &self,
     ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
         Ok(())
     }
 
-    /// Program notification addresses after migration.
+    /// The state this device keeps behind its transport, for a
+    /// migration. `None`, the default, says it keeps none beyond its
+    /// rings. An error fails the export.
+    fn export_device_state(
+        &self,
+    ) -> Result<
+        Option<vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        vmm_devices::lifecycle::DeviceStateError,
+    > {
+        Ok(None)
+    }
+
+    /// Whether a driver that negotiated `features` could have left the
+    /// device in `state`. The transport asks before it applies any of
+    /// a payload. The default has nothing that depends on a feature.
+    fn check_device_state(
+        &self,
+        _state: Option<&vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        _features: u64,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
+        Ok(())
+    }
+
+    /// Take back the state [`Self::export_device_state`] gave on the
+    /// source. The transport calls this before it applies anything of
+    /// its own, so an implementation checks the whole payload before it
+    /// changes anything: an error fails the restore. The default keeps
+    /// no state and refuses any.
+    fn restore_device_state(
+        &self,
+        state: Option<&vmm_devices::lifecycle::VirtioDeviceMigrateState>,
+        _physmap: &PhysMap,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
+        match state {
+            None => Ok(()),
+            Some(state) => {
+                Err(vmm_devices::lifecycle::DeviceStateError::invalid(format!(
+                    "payload carries {} state, and this device keeps none",
+                    state.kind()
+                )))
+            }
+        }
+    }
+
+    /// The queue notify addresses the guest decodes now, 0 for one it
+    /// does not.
+    ///
+    /// The transport calls this whenever a BAR or the command register
+    /// moves them, and after a migration restore. A backend that hooks
+    /// them in the kernel has to follow.
     fn set_notify_addrs(&self, _pio_port: u16, _mmio_addr: u64) {}
 
     /// Start the deferred interrupt poll thread after a migration

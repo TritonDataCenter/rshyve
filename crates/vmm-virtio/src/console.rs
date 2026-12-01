@@ -562,7 +562,7 @@ impl VirtioConsole {
 impl VirtioDevice for VirtioConsole {
     fn device_features(&self) -> u64 {
         // Ring features only. The transport adds VERSION_1 and strips
-        // these two on the legacy path.
+        // EVENT_IDX on the legacy path.
         super::bits::VIRTIO_F_RING_EVENT_IDX
             | super::bits::VIRTIO_F_RING_INDIRECT_DESC
     }

@@ -4,22 +4,38 @@
 
 //! firehyve: a microVM built on the shared vmm crates.
 //!
-//! Direct-kernel boot, virtio devices only. No UEFI, no migration, no
-//! control socket, no PCI passthrough.
+//! Direct-kernel boot, virtio devices only. No UEFI, no live
+//! migration, no control socket, no PCI passthrough, and no device
+//! added after boot. A VM can be saved to disk and started again from
+//! it (`snapshot`). Once every device is open the privilege sets are
+//! locked and the process drops to a numeric uid
+//! (`vmm_machine::privilege`).
 
+mod argfile;
 mod console;
 mod control;
+mod desktop;
 mod devices;
+mod snapshot;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use slog::{error, info, warn};
 
 use vmm_config::Cli;
-use vmm_machine::{DeviceRegistry, HotplugEngine, HotplugEngines, VcpuSetup};
+use vmm_core::unixsock::peercred::{install_policy, ListenerOwner, PeerPolicy};
+use vmm_machine::devspec;
+use vmm_machine::privilege::{
+    LockReport, OpenWitness, PrivPlan, RunAs, SANDBOX_RUN_AS,
+};
+use vmm_machine::signal::GuestStop;
+use vmm_machine::{DeviceRegistry, HotplugEngines, VcpuSetup, VmPauseGate};
 use vmm_virtio::vsock::control::{ControlSink, ControlSlot};
+
+use control::{PrivStatus, Runtime, VmLifecycle};
 
 /// Kernel command line used when `--cmdline` is absent. It names
 /// `ttyS0`, which is why COM1 is always attached.
@@ -30,10 +46,69 @@ use vmm_config::DEFAULT_CMDLINE;
 const CONSOLE_FLUSH_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
-fn version_string() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let commit = env!("FIREHYVE_GIT_COMMIT");
-    format!("{version} ({commit})")
+/// What the sandbox path adds over the flags the device catalog reads.
+///
+/// The privilege drop has no off switch here: `--priv-drop=false` is
+/// refused, so every firehyve ends at `run_as`.
+#[derive(Debug)]
+struct Hardening {
+    run_as: RunAs,
+}
+
+/// Read the hardening flags and refuse what the lock would break.
+fn hardening_from_cli(cli: &Cli) -> anyhow::Result<Hardening> {
+    anyhow::ensure!(
+        cli.priv_drop != Some(false),
+        "the privilege drop is mandatory on firehyve; --priv-drop=false \
+         is refused"
+    );
+    let default = (SANDBOX_RUN_AS.uid, SANDBOX_RUN_AS.gid);
+    let (uid, gid) = cli.run_as_or(Some(default))?.unwrap_or(default);
+    // virtio-fs serves FUSE from this process and opens host files for
+    // the life of the VM. With file_write gone every write would fail
+    // after the lock, so a share is refused up front rather than left
+    // to break under the guest.
+    if let Some(spec) = cli
+        .pci_slot
+        .iter()
+        .find(|spec| devspec::parts(spec).driver == "virtio-fs")
+    {
+        anyhow::bail!(
+            "virtio-fs cannot run under the privilege lock; remove '-s {spec}'"
+        );
+    }
+    Ok(Hardening {
+        run_as: RunAs { uid, gid },
+    })
+}
+
+/// Lock the privilege sets and drop. One log line, because CI cannot
+/// run the syscalls and an operator has to be able to read that the
+/// VMM took the locked path.
+fn apply_privilege_lock(
+    plan: &PrivPlan,
+    hardening: &Hardening,
+    witness: &OpenWitness,
+    log: &slog::Logger,
+) -> anyhow::Result<PrivStatus> {
+    let report: LockReport = plan
+        .lock(witness, Some(hardening.run_as))
+        .map_err(|e| anyhow::anyhow!("privilege drop failed: {e}"))?;
+    info!(log, "privilege drop: on"; "sets" => report.summary());
+    Ok(PrivStatus {
+        floor: report.floor.iter().cloned().collect(),
+        uid: hardening.run_as.uid,
+        gid: hardening.run_as.gid,
+    })
+}
+
+fn build_info() -> vmm_machine::build_info::BuildInfo {
+    vmm_machine::build_info::BuildInfo {
+        name: "firehyve",
+        version: env!("CARGO_PKG_VERSION"),
+        stamp: vmm_machine::build_stamp!(),
+        migrate_protocols: &[],
+    }
 }
 
 /// Reject every shared-grammar flag firehyve cannot honor, so an
@@ -50,6 +125,10 @@ fn validate_cli(cli: &Cli, log: &slog::Logger) -> anyhow::Result<()> {
     anyhow::ensure!(
         cli.control_socket.is_none(),
         "firehyve does not support --control-socket"
+    );
+    anyhow::ensure!(
+        cli.ring_config.is_none(),
+        "firehyve does not support --ring-config; MantaBlock disks are rshyve only"
     );
     anyhow::ensure!(
         !cli.vtpm && cli.vtpm_state_dir.is_none(),
@@ -96,9 +175,46 @@ fn validate_cli(cli: &Cli, log: &slog::Logger) -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(
-        cli.kernel.is_some(),
+        cli.kernel.is_some() || cli.restore.is_some(),
         "firehyve has no UEFI path; --kernel is required"
     );
+    anyhow::ensure!(
+        cli.restore.is_none() || cli.display.is_none(),
+        "{}",
+        desktop::NO_SNAPSHOT
+    );
+    Ok(())
+}
+
+/// What a restored VM does when its guest asks for a reboot.
+///
+/// The brand restarts the zone with the same argv, `--restore` and
+/// all, so a reboot would put the guest back at the snapshot and lose
+/// everything it did since. It halts instead, and the host starts the
+/// zone again with a boot argv.
+fn restored_outcome(
+    outcome: vmm_machine::RunOutcome,
+    restored: bool,
+    log: &slog::Logger,
+) -> vmm_machine::RunOutcome {
+    if restored && outcome == vmm_machine::RunOutcome::Reboot {
+        warn!(log, "guest reboot after a restore; halting instead";
+            "reason" => "the zone would restore the same snapshot again");
+        return vmm_machine::RunOutcome::Halt;
+    }
+    outcome
+}
+
+/// The devices with no PCI address that a snapshot carries, under the
+/// ids rshyve uses for them.
+fn register_platform_devices(
+    registry: &DeviceRegistry,
+    devices: [(&str, Arc<dyn vmm_devices::Lifecycle>); 4],
+) -> anyhow::Result<()> {
+    for (id, device) in devices {
+        vmm_machine::register_platform(registry, id, device)
+            .map_err(|e| anyhow::anyhow!("failed to register {id}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -113,6 +229,7 @@ fn install_control_sink(
     num_cpus: u32,
     max_cpus: u32,
     mem_size: usize,
+    runtime: Runtime,
 ) -> Option<Arc<dyn ControlSink>> {
     if slots.is_empty() {
         return None;
@@ -123,11 +240,79 @@ fn install_control_sink(
         num_cpus,
         max_cpus,
         mem_size,
+        runtime,
     ));
     for slot in slots {
         slot.install(Arc::clone(&sink));
     }
     Some(sink)
+}
+
+/// Load the kernel and enter the BSP at its entry point.
+fn load_and_enter_kernel(
+    cli: &Cli,
+    machine: &vmm_core::machine::Machine,
+    cmdline: &str,
+    mem_size: usize,
+    acpi: &vmm_machine::AcpiTables,
+    log: &slog::Logger,
+) -> anyhow::Result<()> {
+    let kernel_path = cli
+        .kernel
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--kernel is required"))?;
+    // The protocol comes out of the file, so there is no --boot flag.
+    // Reading the image and copying it into guest memory are timed
+    // apart: they are the two largest items on the boot path and they
+    // have different fixes, so one number for both hides which is
+    // moving.
+    let t_read = Instant::now();
+    let kernel = vmm_boot::BootImage::open(kernel_path)?;
+    let initrd = cli
+        .initrd
+        .as_deref()
+        .map(vmm_boot::InitrdImage::open)
+        .transpose()?;
+    let read_us = t_read.elapsed().as_micros() as u64;
+
+    let t_load = Instant::now();
+    let entry = kernel.load(
+        machine.memctx(),
+        cmdline,
+        initrd.as_ref(),
+        mem_size,
+        acpi.rsdp_addr(),
+    )?;
+    info!(log, "kernel loaded";
+        "protocol" => format!("{:?}", kernel.protocol()),
+        "entry" => format!("{entry:#x}"),
+        "read_us" => read_us,
+        "load_us" => t_load.elapsed().as_micros() as u64,
+        "cmdline" => cmdline,
+    );
+
+    // `BspEntry::Custom` only borrows the closure, so it needs a name.
+    let setup_bsp = |bsp: &vmm_core::vcpu::Vcpu| kernel.setup_bsp(bsp);
+    vmm_machine::activate_vcpus(
+        machine,
+        cli.vmexit_on_hlt,
+        vmm_machine::BspEntry::Custom(&setup_bsp),
+        log,
+    )?;
+
+    Ok(())
+}
+
+/// Fix the peer policy for the life of the process, before any socket
+/// is bound and naming the identity the process ends at. Every listener
+/// bound after this is chowned to that identity.
+fn install_peer_policy(hardening: &Hardening) -> anyhow::Result<()> {
+    let policy = PeerPolicy::for_process(Some(ListenerOwner {
+        uid: hardening.run_as.uid,
+        gid: hardening.run_as.gid,
+    }))?;
+    install_policy(policy)
+        .map_err(|_| anyhow::anyhow!("the peer policy was installed twice"))
 }
 
 /// The phase sequence. Ordering is load-bearing: ACPI tables are written
@@ -142,10 +327,50 @@ fn run(
     // window is checked before the VM exists, so a bad window costs no
     // boot.
     validate_cli(&cli, log)?;
-    // Resolved before the VM exists, so a malformed or duplicate
-    // command line costs no VM. The bhyve zone brand splits its only
-    // pass-through attr on whitespace, so it can carry only
-    // `--cmdline-base64`.
+    let started = Instant::now();
+    // Opened before the VM exists, so a missing or unfinished snapshot
+    // costs no VM. It is checked against the VM once that is built.
+    let restore = cli
+        .restore
+        .as_deref()
+        .map(snapshot::restore::Opened::open)
+        .transpose()?;
+    if let Some(opened) = &restore {
+        info!(log, "restoring from a snapshot";
+            "dir" => cli.restore.as_deref().map(|d| d.display().to_string()),
+            // The file says this, so it is cut and escaped.
+            "saved_by" => opened
+                .manifest()
+                .vmm
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .escape_debug()
+                .to_string());
+    }
+    let restoring = restore.is_some();
+    // FreeBSD maps a restored VM's RAM from the memory file when it
+    // allocates it, so the image goes in before the VM exists.
+    #[cfg(target_os = "freebsd")]
+    let ram_image = restore.as_ref().map(|o| o.ram_image()).transpose()?;
+    #[cfg(not(target_os = "freebsd"))]
+    let ram_image = None;
+    let hardening = hardening_from_cli(&cli)?;
+    // Read before the lock: it names a password file.
+    let display = desktop::DisplayPlan::from_cli(&cli)?;
+    // The inherited set is read now, before any device opens, and the
+    // lock runs once the last one has. A platform without privilege
+    // sets refuses here rather than boot unreduced.
+    let plan = PrivPlan::begin_from_process()
+        .map_err(|e| anyhow::anyhow!("privilege drop cannot start: {e}"))?;
+    // Before the first socket is bound, because the peer gate runs for
+    // the life of the VM and every listener is chowned to the identity
+    // the process ends at.
+    install_peer_policy(&hardening)?;
+    // Resolved here, not at load time: a command line that is malformed
+    // or supplied twice must cost no VM. `--cmdline-base64` is the form
+    // the bhyve zone brand can carry, because it splits its only
+    // pass-through attr on whitespace.
     let cmdline = cli
         .kernel_cmdline()?
         .unwrap_or_else(|| DEFAULT_CMDLINE.to_string());
@@ -160,7 +385,7 @@ fn run(
     let num_cpus = vm_opts.num_cpus;
     let max_cpus = vm_opts.max_cpus;
     let mem_size = vm_opts.mem_size;
-    let version = version_string();
+    let version = build_info().short();
     let opts = vmm_machine::MachineOpts {
         vm_name: &cli.vm_name,
         num_cpus,
@@ -168,9 +393,10 @@ fn run(
         create_opts: vmm_core::hdl::CreateOpts {
             force: true,
             use_reservoir: cli.use_reservoir(),
-            // Dirty tracking exists to serve migration, which this
-            // binary does not have.
+            // Dirty tracking exists to serve live migration, which this
+            // binary does not have. A snapshot copies all of RAM.
             track_dirty: false,
+            ram_image,
         },
         banner: "firehyve starting",
         version: &version,
@@ -204,12 +430,12 @@ fn run(
     )?;
 
     // Phase 5: serial console, then the COM2 marker channel.
-    let _com1 =
+    let com1 =
         console::setup_console(&machine, &chipset_devs.pic, &cli.lpc, log)?;
-    let _com2 = console::setup_com2(&machine, &chipset_devs.pic, log)?;
+    let com2 = console::setup_com2(&machine, &chipset_devs.pic, log)?;
 
     // Phase 6: fw_cfg, ACPI, SMBIOS. No boot order, no TPM2 table.
-    let (_fwcfg, acpi) = vmm_machine::setup_fwcfg_and_acpi(
+    let (fwcfg, acpi) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
         num_cpus,
@@ -229,30 +455,50 @@ fn run(
         log,
     ));
     let ctx = vmm_machine::PciDeviceCtx::borrow_from(&owned_ctx);
-    // The factory borrows the slot list, so it ends with this block.
-    let mut control_slots: Vec<ControlSlot> = Vec::new();
+    // The factory borrows the list, so it ends with this block.
+    let mut attached = devices::Attached::default();
+    let mut desktop_devices = desktop::Attached::default();
+    let mut specs = cli.pci_slot.clone();
+    specs.extend(display.iter().flat_map(desktop::DisplayPlan::specs));
     let attachment = {
         let mut factory = |spec: &str, ctx: &vmm_machine::PciDeviceCtx<'_>| {
-            devices::create_pci_device(spec, num_cpus, ctx, &mut control_slots)
+            if let Some(made) = display
+                .as_ref()
+                .and_then(|plan| plan.create(spec, ctx, &mut desktop_devices))
+            {
+                return made;
+            }
+            devices::create_pci_device(
+                spec,
+                num_cpus,
+                ctx,
+                &mut attached,
+                restoring,
+            )
         };
-        vmm_machine::attach_pci_devices(&ctx, &cli.pci_slot, &mut factory)?
+        vmm_machine::attach_pci_devices(&ctx, &specs, &mut factory)?
     };
+    let control_slots = std::mem::take(&mut attached.control);
 
     // The PM phase runs before the registry exists, so its handles are
     // registered here. Without them the GPE0 block is not reset.
     vmm_machine::register_pm_devices(&attachment.registry, &timer_pm)?;
+    // The earlier phases built these outside the `-s` factory. A
+    // snapshot carries their state under these ids.
+    register_platform_devices(
+        &attachment.registry,
+        [
+            ("lpc/com1", com1),
+            ("lpc/com2", com2),
+            ("chipset/i440fx", Arc::clone(&chipset_devs.chipset) as _),
+            ("fwcfg", fwcfg),
+        ],
+    )?;
 
-    // The hotplug engine owns the thread that finishes an eject, so no
-    // teardown ever runs on a vCPU thread.
-    let pci_hotplug = timer_pm.hotplug.as_ref().map(|regs| {
-        HotplugEngine::start(
-            Arc::clone(&attachment.registry),
-            owned_ctx,
-            Arc::clone(&regs.pci),
-            devices::hotplug_factory(num_cpus),
-            log.new(slog::o!("component" => "hotplug")),
-        )
-    });
+    // No PCI hotplug engine: the device set is fixed at boot, so there
+    // is nothing to add and no eject to finish. CPU and memory hot-add
+    // keep their engines; neither opens a host file.
+    let pci_hotplug = None;
     let mem_hotplug = vmm_machine::start_mem_hotplug(
         mem_window,
         &machine,
@@ -260,48 +506,35 @@ fn run(
         log,
     )?;
 
-    // Phase 8: load the kernel, then enter the BSP at its entry point.
-    let kernel_path = cli
-        .kernel
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("--kernel is required"))?;
-    // The image file sets the boot protocol, so there is no --boot flag.
-    // Reading the image and copying it into guest memory are the two
-    // largest costs on the boot path, and each has a different fix. So
-    // each is timed separately.
-    let t_read = std::time::Instant::now();
-    let kernel = vmm_boot::BootImage::open(kernel_path)?;
-    let initrd = cli
-        .initrd
-        .as_deref()
-        .map(vmm_boot::InitrdImage::open)
-        .transpose()?;
-    let read_us = t_read.elapsed().as_micros() as u64;
+    let vm = snapshot::Vm {
+        hdl: Arc::clone(machine.hdl()),
+        physmap: Arc::clone(machine.physmap()),
+        registry: Arc::clone(&attachment.registry),
+        num_cpus,
+        max_cpus,
+        mem_size: mem_size as u64,
+        cpu_baseline: baseline,
+        vmm: version.clone(),
+        gate: VmPauseGate::over_hdl(Arc::clone(machine.hdl())),
+        log: log.clone(),
+    };
 
-    let t_load = std::time::Instant::now();
-    let entry = kernel.load(
-        machine.memctx(),
-        &cmdline,
-        initrd.as_ref(),
-        mem_size,
-        acpi.rsdp_addr(),
-    )?;
-    info!(log, "kernel loaded";
-        "protocol" => format!("{:?}", kernel.protocol()),
-        "entry" => format!("{entry:#x}"),
-        "read_us" => read_us,
-        "load_us" => t_load.elapsed().as_micros() as u64,
-        "cmdline" => &cmdline,
-    );
-
-    // `BspEntry::Custom` only borrows the closure, so it needs a name.
-    let setup_bsp = |bsp: &vmm_core::vcpu::Vcpu| kernel.setup_bsp(bsp);
-    vmm_machine::activate_vcpus(
-        &machine,
-        cli.vmexit_on_hlt,
-        vmm_machine::BspEntry::Custom(&setup_bsp),
-        log,
-    )?;
+    // Phase 8: load the kernel and enter the BSP at its entry point, or
+    // load the snapshot and hold the vCPUs paused for `release`.
+    match restore {
+        Some(opened) => {
+            let t_restore = Instant::now();
+            #[cfg(target_os = "freebsd")]
+            snapshot::freebsd::apply(opened, &vm, &machine, cli.vmexit_on_hlt)?;
+            #[cfg(not(target_os = "freebsd"))]
+            opened.apply(&vm, &machine, cli.vmexit_on_hlt)?;
+            info!(log, "snapshot restored; vCPUs held for release";
+                "restore_us" => t_restore.elapsed().as_micros() as u64);
+        }
+        None => load_and_enter_kernel(
+            &cli, &machine, &cmdline, mem_size, &acpi, log,
+        )?,
+    }
 
     // The guest can run now, so tell the brand. `vmadm create` waits on
     // this rename, not on the process, and stops after 300 s. C bhyve
@@ -310,8 +543,27 @@ fn run(
     // before any privilege drop.
     vmm_machine::provision::mark_provisioned(log);
 
-    // Phase 9: run. Use the fleet, not a fixed set, because a CPU added
-    // later must join the same event channel and roster.
+    // Phase 8b: lock. Every device is open, the kernel is loaded and
+    // the brand has its rename. From here the process holds file_read
+    // and its descriptors, and runs as a uid that cannot reopen
+    // /dev/vmm.
+    let witness = OpenWitness {
+        vmm_open: true,
+        expected_devices: devices::witness_ids(&cli.pci_slot)
+            .into_iter()
+            .chain(display.iter().flat_map(desktop::DisplayPlan::witness_ids))
+            .collect(),
+        present_devices: attachment
+            .registry
+            .list()
+            .into_iter()
+            .map(|device| device.id)
+            .collect(),
+    };
+    let privilege = apply_privilege_lock(&plan, &hardening, &witness, log)?;
+
+    // Phase 9: run. The fleet, not the fixed set, because a CPU added
+    // later has to join the same event channel and the same roster.
     let fleet = vmm_machine::spawn_vcpu_fleet(
         &machine,
         num_cpus,
@@ -338,6 +590,21 @@ fn run(
         cpu: cpu_hotplug,
         mem: mem_hotplug,
     };
+    let vcpu_metrics = fleet.metrics.clone();
+
+    // One stop for the signal path and the CONTROL halt verb. It goes
+    // through the lifecycle, so a paused VM still stops.
+    let vm_control = snapshot::VmControl::new(
+        vm,
+        std::mem::take(&mut attached.resets),
+        restoring,
+    );
+    vm_control.set_hotplug(hotplug.clone());
+    if display.is_some() {
+        vm_control.refuse_snapshots(desktop::NO_SNAPSHOT);
+    }
+    let stop: Arc<dyn GuestStop> = Arc::clone(&vm_control) as _;
+    let lifecycle: Arc<dyn VmLifecycle> = vm_control;
 
     // firehyve has no control socket, so the inventory is served on the
     // vsock host socket. The registry is complete only after the attach
@@ -351,6 +618,14 @@ fn run(
         num_cpus,
         max_cpus,
         mem_size,
+        Runtime {
+            stop: Arc::clone(&stop),
+            lifecycle,
+            started,
+            metrics: vcpu_metrics,
+            privilege,
+            desktop: desktop_devices.finish(),
+        },
     )
     .is_some()
     {
@@ -358,7 +633,7 @@ fn run(
             "sockets" => control_slots.len());
     }
 
-    vmm_machine::install_sigterm_handler(&machine, log);
+    vmm_machine::signal::install_sigterm_handler_with(stop, log);
     let outcome = vmm_machine::run_fleet_event_loop(
         &machine,
         fleet,
@@ -371,19 +646,26 @@ fn run(
     // The vsock control sink holds a handle. Without this call the
     // drain threads outlive the event loop.
     hotplug.shutdown();
-    outcome
+    outcome.map(|outcome| restored_outcome(outcome, restoring, log))
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
 
     if vmm_machine::entry::version_requested(&args) {
-        println!("firehyve {}", version_string());
-        return ExitCode::SUCCESS;
+        return build_info().print(vmm_machine::entry::json_requested(&args));
     }
     vmm_machine::entry::register_probes("firehyve");
 
-    let cli = Cli::parse_named("firehyve");
+    let args = match argfile::expand(args, 0) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("firehyve: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cli =
+        Cli::try_parse_named("firehyve", args).unwrap_or_else(|e| e.exit());
     let log = vmm_machine::entry::setup_logger("firehyve");
 
     let outcome = run(cli, &log);
@@ -484,6 +766,64 @@ mod tests {
         assert_eq!(setup.boot_cpus, hotplug.num_cpus);
     }
 
+    /// A stop nothing reaches: the tests here never halt a VM.
+    struct NoStop;
+
+    impl GuestStop for NoStop {
+        fn request_poweroff(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn halt(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A VM the tests never pause.
+    struct NoLifecycle;
+
+    impl VmLifecycle for NoLifecycle {
+        fn state(&self) -> &'static str {
+            "running"
+        }
+        fn pause(&self) -> vmm_virtio::vsock::control::ControlReply {
+            vmm_virtio::vsock::control::ControlReply::refused("test")
+        }
+        fn resume(&self) -> vmm_virtio::vsock::control::ControlReply {
+            vmm_virtio::vsock::control::ControlReply::refused("test")
+        }
+        fn release(&self) -> vmm_virtio::vsock::control::ControlReply {
+            vmm_virtio::vsock::control::ControlReply::refused("test")
+        }
+        fn snapshot(
+            &self,
+            _then: vmm_virtio::vsock::control::SnapshotThen,
+            _files: vmm_virtio::vsock::control::SnapshotFiles,
+        ) -> vmm_virtio::vsock::control::ControlReply {
+            vmm_virtio::vsock::control::ControlReply::refused("test")
+        }
+        fn grow(
+            &self,
+            add: &mut dyn FnMut() -> vmm_virtio::vsock::control::ControlReply,
+        ) -> vmm_virtio::vsock::control::ControlReply {
+            add()
+        }
+    }
+
+    fn runtime() -> Runtime {
+        Runtime {
+            stop: Arc::new(NoStop),
+            lifecycle: Arc::new(NoLifecycle),
+            started: Instant::now(),
+            metrics: Vec::new(),
+            privilege: PrivStatus {
+                floor: vec!["file_read".into()],
+                uid: 8123,
+                gid: 8123,
+            },
+            desktop: None,
+        }
+    }
+
     #[test]
     fn a_machine_with_no_vsock_device_arms_no_control_sink() {
         let registry = Arc::new(DeviceRegistry::new());
@@ -494,6 +834,7 @@ mod tests {
             2,
             2,
             1 << 30,
+            runtime(),
         )
         .is_none());
     }
@@ -521,6 +862,7 @@ mod tests {
             2,
             2,
             1 << 30,
+            runtime(),
         )
         .expect("armed");
 
@@ -682,8 +1024,48 @@ mod tests {
         assert_eq!(cli.kernel_cmdline().unwrap().as_deref(), Some(cmdline));
     }
 
-    /// Only the options the brand forces are accepted. An option that
-    /// changes guest behaviour is still refused.
+    /// The sandbox desktop words do not fit in the brand's one
+    /// attribute, so they come from an `@` file the node writes.
+    #[test]
+    fn an_at_file_supplies_the_display_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(
+            dir.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod");
+        let path = dir.path().join("args");
+        std::fs::write(
+            &path,
+            "-S --no-track-dirty --display 1280x800,rdp=unix:/rdp/rdp.sock,rdp-cert=/rdp/cert.pem,\
+             rdp-key=/rdp/key.pem,rdp-user=sandbox,rdp-password-file=/rdp/password\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        let at = format!("@{}", path.display());
+        let argv: Vec<OsString> =
+            ["firehyve", "--kernel", "/rt/vmlinux", &at, "guest"]
+                .iter()
+                .map(OsString::from)
+                .collect();
+        // SAFETY: geteuid takes no argument and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let argv = argfile::expand(argv, me).expect("expands");
+        assert_eq!(argv[3], "-S", "the words go where the @ word stood");
+        assert_eq!(argv.last().unwrap(), "guest");
+        let cli = Cli::try_parse_named("firehyve", argv).expect("parses");
+        assert!(
+            cli.display.as_deref().is_some_and(
+                |d| d.starts_with("1280x800,rdp=unix:/rdp/rdp.sock,")
+            )
+        );
+        assert_eq!(cli.vm_name, "guest");
+    }
+
+    /// The relaxations are scoped to what the brand forces. An option
+    /// that would change guest behaviour is still refused.
     ///
     /// Mutation this kills: accepting more than the two options the
     /// brand forces on every zone.
@@ -705,6 +1087,106 @@ mod tests {
                 .expect_err("must stay refused")
                 .to_string();
             assert!(err.contains(want), "for {want} got: {err}");
+        }
+    }
+
+    /// The drop has no off switch, and ends at the fixed numeric id.
+    #[test]
+    fn the_drop_is_mandatory_and_ends_at_8123() {
+        let cli = cli_from(&["firehyve", "--kernel", "/tmp/vmlinux", "guest"]);
+        let hardening = hardening_from_cli(&cli).expect("ok");
+        assert_eq!(hardening.run_as, SANDBOX_RUN_AS);
+
+        let cli = cli_from(&[
+            "firehyve",
+            "--kernel",
+            "/tmp/vmlinux",
+            "--priv-drop=false",
+            "guest",
+        ]);
+        let err = hardening_from_cli(&cli).expect_err("no off switch");
+        assert!(err.to_string().contains("--priv-drop=false"), "{err}");
+
+        // The bare flag says what happens anyway.
+        let cli = cli_from(&[
+            "firehyve",
+            "--kernel",
+            "/tmp/vmlinux",
+            "--priv-drop",
+            "guest",
+        ]);
+        hardening_from_cli(&cli).expect("on is the only setting");
+    }
+
+    #[test]
+    fn an_explicit_identity_replaces_the_default() {
+        let cli = cli_from(&[
+            "firehyve",
+            "--kernel",
+            "/tmp/vmlinux",
+            "--run-as-uid",
+            "5000",
+            "--run-as-gid",
+            "5001",
+            "guest",
+        ]);
+        let hardening = hardening_from_cli(&cli).expect("ok");
+        assert_eq!(
+            hardening.run_as,
+            RunAs {
+                uid: 5000,
+                gid: 5001
+            }
+        );
+    }
+
+    /// The peer policy names the identity every listener is chowned to
+    /// and the uid the accept loop admits: the one the process ends at.
+    #[test]
+    fn the_peer_policy_carries_the_run_as_identity() {
+        let hardening = Hardening {
+            run_as: RunAs {
+                uid: 5000,
+                gid: 5001,
+            },
+        };
+        let policy = PeerPolicy::for_process(Some(ListenerOwner {
+            uid: hardening.run_as.uid,
+            gid: hardening.run_as.gid,
+        }))
+        .expect("policy");
+        assert_eq!(policy.uid, 5000);
+        assert_eq!(
+            policy.owner,
+            Some(ListenerOwner {
+                uid: 5000,
+                gid: 5001
+            })
+        );
+    }
+
+    /// virtio-fs opens host files for the life of the VM, which the
+    /// lock forbids. Refused up front, not left to fail under the
+    /// guest, and the spec is read the way the attach pass reads it,
+    /// so a space after the comma does not slip past.
+    #[test]
+    fn virtio_fs_is_refused_under_the_drop() {
+        for spec in [
+            "5,virtio-fs,tag=share,path=/export",
+            "5, virtio-fs,tag=share,path=/export",
+            " 5 ,virtio-fs ,tag=share,path=/export",
+        ] {
+            let cli = cli_from(&[
+                "firehyve",
+                "--kernel",
+                "/tmp/vmlinux",
+                "-s",
+                spec,
+                "guest",
+            ]);
+            let err = hardening_from_cli(&cli)
+                .expect_err("virtio-fs cannot run locked");
+            assert!(err.to_string().contains("virtio-fs"), "{spec}: {err}");
         }
     }
 

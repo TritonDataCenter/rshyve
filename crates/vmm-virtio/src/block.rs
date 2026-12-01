@@ -21,12 +21,16 @@
 //! paths corrupt the used index.
 
 use std::fs::File;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use vmm_devices::blkdev::DiskCache;
-use vmm_devices::lifecycle::Indicator;
+use vmm_devices::blkdev::{BackingDisk, DiskSync};
+use vmm_devices::lifecycle::{
+    BackingAttach, BlockMigrateState, DeviceStateError, Indicator,
+    VirtioDeviceMigrateState, BLOCK_KIND,
+};
 use vmm_devices::{FlushError, FlushIntent, Lifecycle, QuiesceGate};
 
 use vmm_core::mem::PhysMap;
@@ -41,11 +45,13 @@ mod probes {
 }
 
 use super::bits;
-use super::queue::{ChainBuf, VirtQueue, VirtioCompletion};
-use super::VirtioDevice;
+use super::queue::{ChainBuf, Take, VirtQueue, VirtioCompletion};
+use super::{Handoff, VirtioDevice};
 
 mod access;
+mod budget;
 mod discard;
+mod ident;
 mod io;
 #[cfg(test)]
 mod tests;
@@ -53,9 +59,15 @@ mod worker;
 
 use crate::access::{GuestAccess, RingTag, Session};
 use crate::pci::intr::{BackendIntr, IntrSlot};
+use crate::pci::notify::{BackendKick, KickSlot};
 use access::BackendBarrier;
-use io::{parse_header, write_status};
-use worker::{blk_io_worker, needs_backend, BlkIoRequest, WorkerCtx};
+use budget::{Budget, Charge, PauseGrace};
+use io::{parse_header, write_status, ReqLimits};
+use worker::{
+    blk_io_worker, needs_backend, BlkIoRequest, WorkerCtx, WorkerMsg,
+};
+
+pub use ident::BlockId;
 
 /// Default I/O workers for a single-queue virtio-blk device.
 ///
@@ -94,6 +106,9 @@ pub struct VirtioBlockOpts {
     /// `min(num_vcpus, 4)`). Capped at 8: a zvol has one SPA sync
     /// pipeline, so more queues add worker threads and no throughput.
     pub num_queues: Option<u16>,
+    /// C bhyve's `ser=`: the device ID in place of the one made from
+    /// the backing path.
+    pub serial: Option<String>,
 }
 
 impl Default for VirtioBlockOpts {
@@ -103,6 +118,7 @@ impl Default for VirtioBlockOpts {
             nodelete: false,
             sector_size: 512,
             num_queues: None,
+            serial: None,
         }
     }
 }
@@ -116,6 +132,37 @@ struct DiskLimits {
     nodelete: bool,
 }
 
+/// A request taken from a ring: its head, header, chain and budget,
+/// and the worker it goes to.
+type Request = (u16, VirtioBlkReqHdr, Vec<ChainBuf>, Charge, usize);
+
+/// Requests taken from one ring and not yet handed to a worker.
+struct Taken<'a> {
+    dev: &'a VirtioBlock,
+    _admission: vmm_devices::quiesce::Admission<'a>,
+    tag: RingTag,
+    completion: Arc<VirtioCompletion>,
+    requests: Vec<Request>,
+}
+
+impl Taken<'_> {
+    fn dispatch(self) {
+        #[cfg(test)]
+        worker::run_park(&self.dev.ctx.parks.before_dispatch);
+        for (head, header, chain, charge, worker) in self.requests {
+            self.dev.dispatch(
+                self.tag,
+                &self.completion,
+                head,
+                &header,
+                chain,
+                charge,
+                worker,
+            );
+        }
+    }
+}
+
 /// VirtIO block device.
 pub struct VirtioBlock {
     capacity: u64,
@@ -124,9 +171,15 @@ pub struct VirtioBlock {
     /// Suppress DISCARD, matching bhyve's `nodelete` block-device option.
     nodelete: bool,
     num_queues: u16,
+    /// What GET_ID answers.
+    id: Mutex<BlockId>,
+    /// Feature bits the driver accepted. They set which request limits
+    /// apply.
+    features: AtomicU64,
+    /// Number of I/O worker threads per queue.
     workers_per_queue: usize,
-    /// Indexed by `queue_idx * workers_per_queue + worker_idx`.
-    io_txs: Vec<mpsc::Sender<BlkIoRequest>>,
+    /// Per-worker I/O sender channels (flat: queue_idx * workers_per_queue + worker_idx).
+    io_txs: Arc<[mpsc::Sender<WorkerMsg>]>,
     /// Per-queue round-robin counter for dispatching to workers.
     next_worker: Vec<AtomicUsize>,
     physmap: Arc<PhysMap>,
@@ -135,43 +188,145 @@ pub struct VirtioBlock {
     interrupt: Arc<IntrSlot>,
     /// Per-queue completion handlers, created on first notification.
     completions: Mutex<Vec<Option<Arc<VirtioCompletion>>>>,
-    /// Held for its lifetime: it owns the zvol write-cache setting.
-    _cache: DiskCache,
     /// The backing store. Shared with every worker, so the descriptor
     /// outlives a device that is dropped while a syscall is running.
     /// A worker holding a bare fd number would resume against whatever
     /// the host reopened on it.
-    file: Arc<File>,
+    disk: Arc<BackingDisk>,
+    /// Lifecycle state indicator.
     indicator: Indicator,
     gate: Arc<QuiesceGate>,
+    pause_grace: PauseGrace,
     /// Shared with every I/O worker.
     ctx: WorkerCtx,
 }
 
 impl VirtioBlock {
+    fn pause_for(&self, grace: Duration) {
+        self.indicator.pause();
+        self.gate.pause_with_grace(grace);
+    }
+
     /// Install the transport interrupt path once the transport exists.
     pub fn install_interrupt(&self, intr: Arc<BackendIntr>) {
         self.interrupt.install(intr);
     }
 
+    /// Install the path a worker drains a starved ring through, once
+    /// the transport exists.
+    pub fn install_kick(&self, kick: Arc<BackendKick>) {
+        self.ctx.kick.install(kick);
+    }
+
+    /// Write cache warnings go to a discarding logger. Use
+    /// [`new_with_logger`](Self::new_with_logger) to see them.
+    ///
+    /// A device over a bare file has no path, so without a `serial` its
+    /// ID is the one C bhyve would make from an empty path.
     pub fn new(
         file: File,
         opts: &VirtioBlockOpts,
         physmap: Arc<PhysMap>,
         num_queues: u16,
     ) -> std::io::Result<Self> {
-        let metadata = file.metadata()?;
+        Self::new_with_logger(
+            file,
+            opts,
+            physmap,
+            num_queues,
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )
+    }
+
+    pub fn new_with_logger(
+        file: File,
+        opts: &VirtioBlockOpts,
+        physmap: Arc<PhysMap>,
+        num_queues: u16,
+        log: &slog::Logger,
+    ) -> std::io::Result<Self> {
+        Self::with_budget(
+            file,
+            opts,
+            physmap,
+            num_queues,
+            budget::INFLIGHT_BYTES,
+            PauseGrace::DEFAULT,
+            log,
+        )
+    }
+
+    /// A device over `disk`, which a migration destination opens only
+    /// at [`Lifecycle::attach_backing`], answering GET_ID with `id`.
+    pub fn with_disk(
+        disk: BackingDisk,
+        opts: &VirtioBlockOpts,
+        id: BlockId,
+        physmap: Arc<PhysMap>,
+        num_queues: u16,
+    ) -> std::io::Result<Self> {
+        Self::build(
+            disk,
+            opts,
+            id,
+            physmap,
+            num_queues,
+            budget::INFLIGHT_BYTES,
+            PauseGrace::DEFAULT,
+        )
+    }
+
+    fn with_budget(
+        file: File,
+        opts: &VirtioBlockOpts,
+        physmap: Arc<PhysMap>,
+        num_queues: u16,
+        inflight_bytes: u64,
+        pause_grace: PauseGrace,
+        log: &slog::Logger,
+    ) -> std::io::Result<Self> {
+        // Turns a zvol's write cache on before any I/O, so first guest
+        // writes already hit the fast path.
+        let disk = DiskSync::new(Arc::new(file), opts.read_only, log)?;
+        let disk = BackingDisk::from_disk(Arc::new(disk), opts.read_only, log)?;
+        let id =
+            BlockId::bhyve(opts.serial.as_deref(), std::path::Path::new(""));
+        Self::build(
+            disk,
+            opts,
+            id,
+            physmap,
+            num_queues,
+            inflight_bytes,
+            pause_grace,
+        )
+    }
+
+    fn build(
+        disk: BackingDisk,
+        opts: &VirtioBlockOpts,
+        id: BlockId,
+        physmap: Arc<PhysMap>,
+        num_queues: u16,
+        inflight_bytes: u64,
+        pause_grace: PauseGrace,
+    ) -> std::io::Result<Self> {
+        if num_queues > budget::MAX_QUEUES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "virtio-blk takes at most {} queues",
+                    budget::MAX_QUEUES
+                ),
+            ));
+        }
         // VirtIO 1.3 sec 5.2.4: capacity is in 512-byte sectors
         // whatever `blk_size` is, and sec 5.2.6 puts the request
         // sector in the same units. `sector_size` is the logical block
         // size the guest is told to align to, not the unit of either.
-        let capacity = metadata.len() / bits::SECTOR_SIZE;
+        let capacity = disk.capacity() / bits::SECTOR_SIZE;
         let read_only = opts.read_only;
-        let file = Arc::new(file);
-
-        // Enable the zvol write-back cache (DKIOCSETWCE=1) before any
-        // I/O, so the first guest writes already use the fast path.
-        let cache = DiskCache::new(Arc::clone(&file), read_only);
+        let disk = Arc::new(disk);
 
         let limits = DiskLimits {
             capacity,
@@ -186,6 +341,9 @@ impl VirtioBlock {
             gate: Arc::clone(&gate),
             access: Arc::new(GuestAccess::new(num_queues as usize)),
             backend: Arc::new(BackendBarrier::new()),
+            budget: Budget::new(inflight_bytes),
+            kick: Arc::new(KickSlot::new()),
+            slot: 0,
             #[cfg(test)]
             parks: Arc::new(worker::WorkerParks::default()),
         };
@@ -194,14 +352,15 @@ impl VirtioBlock {
 
         for q in 0..num_queues {
             for i in 0..workers_per_queue {
-                let (tx, rx) = mpsc::channel::<BlkIoRequest>();
-                let ctx = ctx.clone();
-                let file = Arc::clone(&file);
+                let (tx, rx) = mpsc::channel::<WorkerMsg>();
+                let mut ctx = ctx.clone();
+                ctx.slot = i;
+                let disk = Arc::clone(&disk);
 
                 thread::Builder::new()
                     .name(format!("virtio-blk-q{q}-io-{i}"))
                     .spawn(move || {
-                        blk_io_worker(rx, file, limits, ctx);
+                        blk_io_worker(rx, disk, limits, ctx);
                     })
                     .expect("failed to spawn virtio-blk I/O worker");
 
@@ -209,6 +368,19 @@ impl VirtioBlock {
             }
             next_worker.push(AtomicUsize::new(0));
         }
+
+        let io_txs: Arc<[mpsc::Sender<WorkerMsg>]> = io_txs.into();
+        // Weak, because the workers hold the gate: an owning reference
+        // would keep their channels open after the device is gone.
+        let wake = Arc::downgrade(&io_txs);
+        gate.on_hold(move || {
+            if let Some(txs) = wake.upgrade() {
+                for tx in txs.iter() {
+                    // A worker that has gone needs no wake.
+                    let _ = tx.send(WorkerMsg::Wake);
+                }
+            }
+        });
 
         let completions = (0..num_queues as usize).map(|_| None).collect();
 
@@ -218,16 +390,18 @@ impl VirtioBlock {
             read_only: opts.read_only,
             nodelete: opts.nodelete,
             num_queues,
+            id: Mutex::new(id),
+            features: AtomicU64::new(0),
             workers_per_queue,
             io_txs,
             next_worker,
             physmap,
             interrupt: Arc::new(IntrSlot::new()),
             completions: Mutex::new(completions),
-            _cache: cache,
-            file,
+            disk,
             indicator: Indicator::new(),
             gate,
+            pause_grace,
             ctx,
         })
     }
@@ -240,13 +414,9 @@ impl VirtioBlock {
         BLK_CONFIG_SIZE_EXT
     }
 
-    /// Return a device ID string for GET_ID requests.
+    /// What GET_ID answers.
     fn device_id(&self) -> [u8; VIRTIO_BLK_ID_BYTES] {
-        let mut id = [0u8; VIRTIO_BLK_ID_BYTES];
-        let s = b"vmm-virtio-blk";
-        let n = s.len().min(VIRTIO_BLK_ID_BYTES);
-        id[..n].copy_from_slice(&s[..n]);
-        id
+        self.id.lock().expect("block id lock").0
     }
 
     /// Return the queue's `VirtioCompletion`, and create it on first
@@ -349,8 +519,6 @@ impl VirtioBlock {
         );
     }
 
-    /// Check one chain and return its request header.
-    ///
     /// On refusal the status byte is written and the used length the
     /// guest is owed is returned. A refused head still goes back on the
     /// used ring: `pop_avail` has already taken it out of the available
@@ -359,7 +527,7 @@ impl VirtioBlock {
         &self,
         chain: &[ChainBuf],
         physmap: &PhysMap,
-    ) -> Result<VirtioBlkReqHdr, u32> {
+    ) -> Result<(VirtioBlkReqHdr, usize), u32> {
         let refuse = |chain: &[ChainBuf]| {
             write_status(physmap, chain, bits::VIRTIO_BLK_S_IOERR)
         };
@@ -371,7 +539,9 @@ impl VirtioBlock {
         };
         // Segment count and segment size are the guest's to pick, so
         // the advertised limits hold only where they are checked.
-        let Some(data_bytes) = io::span(chain) else {
+        let limits =
+            ReqLimits::negotiated(self.features.load(Ordering::Acquire));
+        let Some(data_bytes) = io::span(chain, &limits) else {
             return Err(refuse(chain));
         };
 
@@ -394,7 +564,7 @@ impl VirtioBlock {
                 return Err(refuse(chain));
             }
         }
-        Ok(header)
+        Ok((header, data_bytes))
     }
 
     /// Run a request that touches guest memory and nothing else.
@@ -450,7 +620,8 @@ impl VirtioBlock {
         }
     }
 
-    /// Hand a request to one of the queue's workers.
+    /// Hand a request to the worker `take_queue` chose for it.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         tag: RingTag,
@@ -458,22 +629,177 @@ impl VirtioBlock {
         head: u16,
         header: &VirtioBlkReqHdr,
         chain: Vec<ChainBuf>,
+        charge: Charge,
+        worker: usize,
     ) {
         probes::vioblk_dispatch!(|| (head, header.rtype, header.sector));
-        let queue_idx = usize::from(tag.queue_idx());
-        let base = queue_idx * self.workers_per_queue;
-        let idx = self.next_worker[queue_idx].fetch_add(1, Ordering::Relaxed)
-            % self.workers_per_queue;
+        let base = usize::from(tag.queue_idx()) * self.workers_per_queue;
         // A closed channel means the worker is gone during shutdown.
         // The request carries its ring, so nothing else has to undo.
-        let _ = self.io_txs[base + idx].send(BlkIoRequest {
-            rtype: header.rtype,
-            sector: header.sector,
-            chain,
-            head,
-            completion: Arc::clone(completion),
+        if let Some(tx) = self.io_txs.get(base + worker) {
+            let _ = tx.send(WorkerMsg::Io(BlkIoRequest {
+                rtype: header.rtype,
+                sector: header.sector,
+                chain,
+                head,
+                completion: Arc::clone(completion),
+                tag,
+                charge,
+            }));
+        }
+    }
+
+    /// Take what the ring holds, answer what needs no worker, and
+    /// return the rest for [`Taken::dispatch`].
+    ///
+    /// ALL used ring writes go through VirtioCompletion, never through
+    /// VirtQueue::push_used(). Two paths tracking the used index
+    /// independently make it diverge.
+    ///
+    /// The whole body runs under one guest-access session and makes no
+    /// backing-store call, so a reset waiting for it waits for ring
+    /// walks and short memory copies, bounded by the queue size.
+    fn take_queue<'a>(
+        &'a self,
+        queue_idx: u16,
+        queues: &mut [VirtQueue],
+        physmap: &PhysMap,
+    ) -> (bool, Option<Taken<'a>>) {
+        let queue = match queues.get_mut(queue_idx as usize) {
+            Some(q) => q,
+            None => return (false, None),
+        };
+        // The chains stay in the ring; the resume after the attach
+        // kicks every queue.
+        if !self.disk.is_attached() {
+            return (false, None);
+        }
+
+        // Held until the hand-off to a worker. A pause waits for it,
+        // so it never sees parked workers with a request still on the
+        // way.
+        let Some(admission) = self.gate.admit() else {
+            return (false, None);
+        };
+
+        let Some(session) = self.ctx.access.enter_current(queue_idx) else {
+            // A retirement owns the ring. Its queue state goes with it.
+            return (false, None);
+        };
+        let completion = self.get_completion(&session, queue_idx, queue);
+        let tag = session.tag();
+
+        // Bound the work retained by one notification to the queue size.
+        let max_requests = usize::from(queue.size());
+        let mut requests: Vec<Request> = Vec::new();
+        // Results already finished, published together at the end.
+        let mut finished: Vec<(u16, u32)> = Vec::new();
+
+        let flow = completion.flow();
+        let mut on_head = |queue: &mut VirtQueue, head: u16| -> Take {
+            let chain = match queue.collect_chain(physmap, head) {
+                Some(c) => c,
+                None => {
+                    // `pop_avail` already took this head out of the
+                    // available ring, so it has to go back on the
+                    // used ring. Dropping it burns the descriptor
+                    // for the life of the device: the block layer
+                    // has no abort path for virtio-blk.
+                    finished.push((head, 0));
+                    return Take::Keep;
+                }
+            };
+
+            let (header, span) = match self.check_request(&chain, physmap) {
+                Ok(checked) => checked,
+                Err(len) => {
+                    finished.push((head, len));
+                    return Take::Keep;
+                }
+            };
+
+            if needs_backend(header.rtype) {
+                // Out of budget, the chain stays in the ring. The
+                // completion that frees budget kicks this queue.
+                let cost = budget::cost(header.rtype, span);
+                let Some(charge) = self.ctx.budget.charge(queue_idx, cost)
+                else {
+                    return Take::GiveBack;
+                };
+                let turn = self.next_worker[usize::from(queue_idx)]
+                    .fetch_add(1, Ordering::Relaxed);
+                let worker = flow.assign(self.workers_per_queue, turn);
+                requests.push((head, header, chain, charge, worker));
+                return Take::Keep;
+            }
+
+            probes::vioblk_inline!(|| (head, header.rtype, header.sector));
+            let (status, written) =
+                self.local_request(&header, &chain, physmap);
+            write_status(physmap, &chain, status);
+            probes::vioblk_complete!(|| (head, status));
+            finished.push((head, written));
+            Take::Keep
+        };
+
+        // With every worker of this queue busy a kick starts nothing
+        // sooner, so the ring is left unarmed and the next worker to
+        // finish drains it. Only EVENT_IDX can leave it unarmed.
+        if queue.event_idx_enabled() {
+            let mut left = max_requests;
+            let mut armed = false;
+            loop {
+                let before = queue.last_avail_idx();
+                left -= queue.drain_avail_quiet(physmap, left, &mut on_head);
+                // Armed, told of a new entry, and the cursor still has
+                // not moved: the entry cannot be read, and asking again
+                // would spin. A head the drain refused does move it.
+                if armed && queue.last_avail_idx() == before {
+                    break;
+                }
+                if flow.go_quiet(self.workers_per_queue) {
+                    break;
+                }
+                #[cfg(test)]
+                worker::run_park(&self.ctx.parks.before_arm);
+                // The threshold moves here, so the ring is read again
+                // whatever the drain took. An entry the guest added
+                // before the arm was judged against the old threshold
+                // and is never kicked for (sec 2.7.10).
+                queue.update_used_event(physmap);
+                armed = true;
+                if left == 0 || !queue.has_new_avail(physmap) {
+                    break;
+                }
+            }
+        } else {
+            queue.drain_avail_until(physmap, max_requests, &mut on_head);
+        }
+
+        probes::vioblk_notify!(|| (
+            queue_idx,
+            (finished.len() + requests.len()) as u32
+        ));
+
+        let raise = completion.publish_batch(&finished);
+        drop(session);
+
+        let taken = (!requests.is_empty()).then_some(Taken {
+            dev: self,
+            _admission: admission,
             tag,
+            completion,
+            requests,
         });
+        (raise, taken)
+    }
+
+    /// Drain every ring, not only the starved ones: a migration
+    /// destination does not have the source's starved marks.
+    fn kick_all(&self) {
+        for queue_idx in 0..self.num_queues {
+            self.ctx.kick.kick(queue_idx);
+        }
     }
 }
 
@@ -497,18 +823,15 @@ impl VirtioDevice for VirtioBlock {
         if self.num_queues > 1 {
             f |= bits::VIRTIO_BLK_F_MQ;
         }
-        // The modern transport advertises the ring features. The legacy
-        // transport strips them, because EVENT_IDX deadlocks a legacy
-        // Linux 6.14 guest.
+        // Ring features. The legacy transport strips EVENT_IDX, which
+        // deadlocks a legacy Linux 6.14 guest.
         f |= bits::VIRTIO_F_RING_EVENT_IDX;
         f |= bits::VIRTIO_F_RING_INDIRECT_DESC;
         f
     }
 
-    fn set_features(&self, _features: u64) {
-        // Each offered bit changes what the guest may ask for, not how
-        // the device answers. The transport tells the queues what was
-        // negotiated.
+    fn set_features(&self, features: u64) {
+        self.features.store(features, Ordering::Release);
     }
 
     fn cfg_read(&self, offset: u16, len: u8) -> u32 {
@@ -551,92 +874,40 @@ impl VirtioDevice for VirtioBlock {
     /// Pop available chains, run or dispatch each one, and complete
     /// them.
     ///
-    /// Every used-ring write goes through `VirtioCompletion`, never
-    /// `VirtQueue::push_used`. Two paths that track the used index
-    /// independently make it diverge.
-    ///
-    /// The body runs under one guest-access session and makes no
-    /// backing-store call. A reset that waits for it waits only for
-    /// ring walks and short copies, bounded by the queue size.
-    ///
-    /// The return value asks the transport to raise the interrupt. This
-    /// runs under the transport's register lock, and a reset on another
-    /// vCPU must take that lock to start. An injection here would put a
-    /// kernel call on the reset's path, so the transport raises it after
-    /// it drops the lock. Workers hold no transport lock and raise their
-    /// own completions.
+    /// The return value asks the transport to raise the interrupt,
+    /// rather than raising it here. This runs under the transport's
+    /// register lock, and a reset on another vCPU has to take that
+    /// lock before it can start, so an interrupt injected here would
+    /// put a call into the kernel on the reset's path. The transport
+    /// drops the lock first. Workers raise their own completions:
+    /// they hold no transport lock.
     fn notify_queue(
         &self,
         queue_idx: u16,
         queues: &mut [VirtQueue],
         physmap: &PhysMap,
     ) -> bool {
-        let queue = match queues.get_mut(queue_idx as usize) {
-            Some(q) => q,
-            None => return false,
-        };
-
-        let Some(session) = self.ctx.access.enter_current(queue_idx) else {
-            // A retirement owns the ring. Its queue state goes with it.
-            return false;
-        };
-        let completion = self.get_completion(&session, queue_idx, queue);
-        let tag = session.tag();
-
-        // Bound the work retained by one notification to the queue size.
-        let max_requests = usize::from(queue.size());
-        let mut requests: Vec<(u16, VirtioBlkReqHdr, Vec<ChainBuf>)> =
-            Vec::with_capacity(max_requests);
-        // Results already finished, published together at the end.
-        let mut finished: Vec<(u16, u32)> = Vec::new();
-
-        queue.drain_avail(physmap, max_requests, |queue, head| {
-            let chain = match queue.collect_chain(physmap, head) {
-                Some(c) => c,
-                None => {
-                    // `pop_avail` already took this head off the
-                    // available ring, so it must go on the used ring.
-                    // A dropped head loses the descriptor for the life
-                    // of the device: virtio-blk has no abort path.
-                    finished.push((head, 0));
-                    return;
-                }
-            };
-
-            let header = match self.check_request(&chain, physmap) {
-                Ok(header) => header,
-                Err(len) => {
-                    finished.push((head, len));
-                    return;
-                }
-            };
-
-            if needs_backend(header.rtype) {
-                requests.push((head, header, chain));
-                return;
-            }
-
-            probes::vioblk_inline!(|| (head, header.rtype, header.sector));
-            let (status, written) =
-                self.local_request(&header, &chain, physmap);
-            write_status(physmap, &chain, status);
-            probes::vioblk_complete!(|| (head, status));
-            finished.push((head, written));
-        });
-
-        probes::vioblk_notify!(|| (
-            queue_idx,
-            (finished.len() + requests.len()) as u32
-        ));
-
-        let raise = completion.publish_batch(&finished);
-        drop(session);
-
-        for (head, header, chain) in requests {
-            self.dispatch(tag, &completion, head, &header, chain);
+        let (raise, taken) = self.take_queue(queue_idx, queues, physmap);
+        if let Some(taken) = taken {
+            taken.dispatch();
         }
-
         raise
+    }
+
+    /// Waking a worker is a call into the kernel, so the hand-off runs
+    /// after the transport lock is released. A request that crosses a
+    /// reset there is dropped by the worker on its ring tag, as one
+    /// already queued to it is.
+    fn notify_queue_split<'a>(
+        &'a self,
+        queue_idx: u16,
+        queues: &mut [VirtQueue],
+        physmap: &PhysMap,
+    ) -> (bool, Option<Handoff<'a>>) {
+        let (raise, taken) = self.take_queue(queue_idx, queues, physmap);
+        let handoff = taken
+            .map(|taken| Box::new(move || taken.dispatch()) as Handoff<'a>);
+        (raise, handoff)
     }
 
     fn process_queue(
@@ -681,12 +952,44 @@ impl VirtioDevice for VirtioBlock {
     /// waited for: injection is a kernel call, and this runs on a vCPU.
     fn reset(&self) {
         self.retire_rings(None);
+        self.features.store(0, Ordering::Release);
+    }
+
+    fn export_device_state(
+        &self,
+    ) -> Result<Option<VirtioDeviceMigrateState>, DeviceStateError> {
+        Ok(Some(VirtioDeviceMigrateState::Block(BlockMigrateState {
+            id: self.device_id(),
+        })))
+    }
+
+    /// A guest names the disk after its ID, so this disk answers what
+    /// the source did until the next cold boot, whatever its own path or
+    /// serial gives. State that carries no ID is from a build whose
+    /// disks all answered one constant.
+    fn restore_device_state(
+        &self,
+        state: Option<&VirtioDeviceMigrateState>,
+        _physmap: &PhysMap,
+    ) -> Result<(), DeviceStateError> {
+        let id = match state {
+            Some(VirtioDeviceMigrateState::Block(s)) => BlockId(s.id),
+            None => BlockId::UNCARRIED,
+            Some(other) => {
+                return Err(DeviceStateError::WrongKind {
+                    want: BLOCK_KIND,
+                    got: other.kind(),
+                })
+            }
+        };
+        *self.id.lock().expect("block id lock") = id;
+        Ok(())
     }
 }
 
 impl Lifecycle for VirtioBlock {
     fn type_name(&self) -> &'static str {
-        "virtio-blk"
+        BLOCK_KIND
     }
 
     fn lifecycle_state(
@@ -701,29 +1004,64 @@ impl Lifecycle for VirtioBlock {
     }
 
     fn pause(&self) {
-        self.indicator.pause();
-        self.gate.pause();
+        self.pause_for(self.pause_grace.unknown());
     }
 
+    fn pause_within(&self, budget: Duration) {
+        self.pause_for(self.pause_grace.within(budget));
+    }
+
+    /// The budget check matters: a worker can park with work still
+    /// queued to it.
     fn is_quiesced(&self) -> bool {
-        self.gate.is_quiesced()
+        self.gate.is_quiesced() && self.ctx.budget.is_idle()
     }
 
     fn resume(&self) {
+        // Nothing may reach a store that is not open yet.
+        if !self.disk.is_attached() {
+            return;
+        }
         self.gate.resume();
         self.indicator.resume();
+        self.kick_all();
     }
 
     fn halt(&self) {
         self.indicator.halt();
     }
 
+    fn backing_attached(&self) -> bool {
+        self.disk.is_attached()
+    }
+
+    fn attach_backing(
+        &self,
+        how: &BackingAttach,
+    ) -> Result<(), DeviceStateError> {
+        self.disk
+            .attach(how.until)
+            .map_err(|e| DeviceStateError::Invalid(format!("virtio-blk: {e}")))
+    }
+
     fn flush_backing(&self, intent: FlushIntent) -> Result<(), FlushError> {
-        vmm_devices::quiesce::flush_file(
+        // Nothing was written to a store that never opened.
+        let Some(disk) = self.disk.get() else {
+            return Ok(());
+        };
+        // A parked worker can still take queued work.
+        let budget = &self.ctx.budget;
+        let flushed = vmm_devices::quiesce::flush_file_when(
             &self.gate,
-            &self.file,
+            disk,
             intent,
             "virtio-blk",
-        )
+            || budget.is_idle(),
+        );
+        // Kicks during the flush left their chains in the ring.
+        if !self.gate.is_paused() {
+            self.kick_all();
+        }
+        flushed
     }
 }

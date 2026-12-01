@@ -18,7 +18,7 @@ These are the flags that the zone brand's `boot.c` builds.
 | `-m <SIZE>` | Memory size. A bare number is MiB. Suffixes K, M, G, T |
 | `-s <slot,driver[,config]>` | PCI device, repeatable. See [devices.md](devices.md) |
 | `-l <device,config>` | LPC device, repeatable: `bootrom`, `com1`, `com2` |
-| `-U <UUID>` | VM UUID, for SMBIOS Type 1 and the metadata key `sdc:uuid` |
+| `-U <UUID>` | VM UUID, for SMBIOS Type 1 and the metadata key `sdc:uuid`. NVMe disk names are made from it ([NVMe disk names](#nvme-disk-names)). A value that is not a UUID is a startup error, as in C bhyve. Any form that `uuid` parses is accepted and used in lowercase with hyphens |
 | `-B <smbios>` | SMBIOS fields: `1,manufacturer=X,product=Y,...` |
 | `-H` | Exit the vCPU to the VMM on HLT (`VM_CAP_HALT_EXIT`). The VMM runs the vCPU again at once |
 | `-S` | Take guest memory from the VMM reservoir (`VCF_RESERVOIR_MEM`). In C bhyve, `-S` means wired memory, which this VMM does not implement. Guest memory is always wired |
@@ -48,6 +48,7 @@ These are the flags that the zone brand's `boot.c` builds.
 | `--migrate-listen <ADDR>` | Start as a migration destination. `host:port` binds TCP and accepts one connection, with no address check. A path that starts with `/` or ends in `.sock` is a Unix socket that the VMM connects to |
 | `--no-track-dirty` | Turn off dirty-page tracking. It is on otherwise, and migration needs it |
 | `--cpu-baseline <PROFILE>` | CPU feature mask: `host` (default) or `native`, `avx2` or `no-avx512`, `sse42` or `sse4.2` or `westmere` |
+| `--migrate-protocols` | Print the migration stream versions that this build sends and accepts, one per line, newest first, then exit. It must be the only argument |
 
 See [migration.md](migration.md).
 
@@ -126,6 +127,7 @@ none of them, and the ACPI tables do not change.
 
 ```
 -s 4,nvme,/dev/zvol/rdsk/zones/disk0
+-s 5,nvme,mantablock=/var/run/mantablock/<uuid>.sock,volume=<uuid>
 -s 6,virtio-net-viona,net0,promiscphys
 -s 0:5:0,passthru,/dev/ppt0
 -s 30:0,fbuf,vga=off,unix=/var/run/rshyve/myvm/vnc.sock
@@ -135,6 +137,66 @@ none of them, and the ACPI tables do not change.
 
 Add `bootindex=N` to a disk spec to set the firmware boot order
 (rshyve).
+
+### NVMe disk names
+
+An NVMe controller reports the serial number, model and firmware
+revision that C bhyve reports for the same slot. Its namespace has an
+NGUID and no EUI-64, where C bhyve reports an EUI-64 alone. NVMe
+requires an EUI-64 to be globally unique or 0h, and C bhyve's holds
+only 16 bits of the VM name hashed with the address, so two
+controllers of a VM, or two VMs, can share one. The NGUID holds 80
+bits of the MD5 of the `-U` UUID and the controller's PCI address
+whole, so no two controllers of a VM share one. The SUBNQN is also
+derived from the `-U` UUID where C bhyve uses the VM name. The bhyve
+brand passes the zone's UUID, which is the same on every host; the VM
+name it passes, `SYSbhyve-<zone did>`, comes from a host-local
+counter. Without `-U` the VM name is used. `eui64=` reports the given
+EUI-64 and no NGUID, as C bhyve does.
+
+A guest names its disks after these (illumos takes a disk's devid
+from the NGUID, else the EUI-64; Linux's WWID prefers the NGUID too),
+so a VM moved between C bhyve and this VMM sees its NVMe disks
+renamed. So does a guest first started under an earlier build of
+this VMM, which reported NVMe 1.0 with no EUI-64, the serial
+`TRITON-NVME-<n>` and the model `Triton VMM NVMe Controller`: Linux's
+`/dev/disk/by-id/nvme-*` names and illumos's devids change once.
+Mounting by filesystem UUID or label is unaffected.
+
+### NVMe on a MantaBlock volume
+
+```
+-s <slot>,nvme,mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>][,ser=<serial>][,eui64=<n>]
+```
+
+When the first field after `nvme` is `mantablock=`, the namespace is a
+MantaBlock volume and not a file. rshyve connects to the engine's Unix
+socket at `<socket>` (an absolute path) and attaches `<uuid>`. A spec
+whose first field is a path is the file disk it always was.
+
+| Option | Meaning |
+|--------|---------|
+| `mantablock=<socket>` | Required, first. The engine's socket for the volume |
+| `volume=<uuid>` | Required. The volume to attach |
+| `allow-volatile` | Take an engine whose writes are not durable when they complete. For tests and measurement |
+| `spin-us=<n>` | How long each queue's completion thread polls after its last completion before it sleeps, 0 to 10000 µs. Default 50. While I/O comes faster than this, the thread keeps one CPU busy; a sleep costs about 15 µs of latency on the next completion |
+| `ser=<serial>` | The controller's serial number in place of `NVME-<slot>-<func>`, cut to 20 bytes and space-padded, as in C bhyve. Also taken after a file path |
+| `eui64=<n>` | A namespace EUI-64, reported with no NGUID in place of the NGUID made from the VM UUID and address, as C bhyve reports it, read as C's `strtoull(n, NULL, 0)` reads it (`0x` hex, leading `0` octal) and reported most significant byte first, so `eui64=0x0102030405060708` reads back as `01:02:...:08`. C bhyve on x86 reports the bytes reversed. `0` is no value, as in C bhyve, and keeps the made NGUID. Also taken after a file path |
+
+The namespace has 4 KiB logical blocks. It reports no volatile write
+cache when the engine says every write is durable when it completes.
+An engine that does not say so is refused at startup, unless
+`allow-volatile` is given: the namespace then reports a volatile write
+cache, and the guest sends flushes.
+
+The grammar is strict: an unknown option, a repeated option or a
+relative socket path is a startup error. A ring option after a file
+path (`nvme,/disk,volume=...`) is an error too, so a misplaced option
+cannot boot the guest on the file. If the engine cannot be reached or
+refuses the volume, rshyve does not start.
+
+A VM with such a disk cannot migrate yet, as a source or as a
+destination.
 
 ## LPC device syntax
 
@@ -183,7 +245,7 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 `shutdown`, `reset` and `stop` do not ask the guest, and they do not
 stop the devices first. `migrate-source` and `migrate-dest` refuse a
 loopback address, the wildcard address and port 0.
-[migration.md](migration.md#control-commands) has the migration
+[migration.md](migration.md#usage) has the migration
 details.
 
 ### Hotplug commands
@@ -228,7 +290,9 @@ stop an unmodified brand from starting the binary.
 | `--migrate-listen`, `--control-socket` | Refused |
 | `--vtpm`, `--vtpm-state-dir`, `--hyperv`, `--tsc-freq-hz` | Refused |
 | `--mdata-nics`, `--mdata-resolvers`, `--mdata-ssh-keys`, `--mdata-root-pw` | Refused. `--mdata-root-pw-file` is accepted and ignored |
-| `--hotplug` | Accepted, with the same `-c maxcpus=` and `-o hotplug.*` options. The commands arrive on the vsock `CONTROL` verb, so the VM also needs a `-s <slot>,virtio-vsock,<path>,cid=<n>` device |
+| `--hotplug` | Accepted for CPU and memory hot-add, with the same `-c maxcpus=` and `-o hotplug.*` options. There is no PCI hot-add: the device set is fixed at boot. The commands arrive on the vsock `CONTROL` verb, so the VM also needs a `-s <slot>,virtio-vsock,<path>,cid=<n>` device |
+
+| Privilege drop | Mandatory; `--priv-drop=false` is refused. Once every device is open the privilege sets are locked to `file_read` (plus `proc_clock_highres` when inherited) with the inheritable set cleared, and the process drops to `--run-as-uid`/`--run-as-gid`, default 8123:8123, a numeric id with no passwd entry. Before the drop, every listener socket is chowned to that identity when no other user can write any directory on its canonical path; elsewhere it stays root-owned. The run-as identity needs search on every directory of that path. One log line reports the sets and ids. `virtio-fs` is refused, because it opens host files for the life of the VM. A guest-initiated vsock connect to `<path>_<port>` is refused after the drop, because an AF_UNIX connect needs `file_write`; host-initiated connects still work. Give each VM its own run-as uid: listeners admit that uid, so two VMs that share one admit each other |
 
 A guest reset ends the firehyve process with exit code 0. A poweroff
 gives 1, a halt 2, a triple fault 3 and a guest fault 4.
@@ -245,7 +309,7 @@ firehyve -c 2 -m 512M \
 
 ### firehyve CONTROL verb
 
-firehyve has no control socket. It serves the hotplug commands on the
+firehyve has no control socket. It serves its commands on the
 host socket of a `virtio-vsock` device. A peer that sends `CONNECT
 <port>` joins a guest port. A peer that sends `CONTROL` talks to the VMM
 and reaches no guest. One request per line, and one answer line: `OK
@@ -254,29 +318,50 @@ and reaches no guest. One request per line, and one answer line: `OK
 ```
 CONTROL
 device-list                     -> OK 2 virtio-blk@4,0.4.0,present ...
-device-add 5,virtio-blk,/path   -> OK virtio-blk@5
-device-remove virtio-blk@5      -> OK virtio-blk@5,remove-pending
 cpu-list                        -> OK 4 0,present,boot 2,absent,hotplug ...
 cpu-add 2                       -> OK 2,present
 mem-list                        -> OK 1 boot,1073741824,present
 mem-add 134217728               -> OK slot0,present
+status                          -> OK 9 state,running uptime_ms,1234 cpus_online,2 ...
+metrics                         -> OK 20 uptime_ms,1234 vcpus,2 total.exits,70 ... vcpu0.exits,40 ...
+halt                            -> OK halt,requested
+device-add 5,virtio-blk,/path   -> ERR device-add is not supported: ...
+shutdown                        -> ERR shutdown is not supported: ...
 ```
 
-A list answer is `OK <count>` and then one field per record. A record is
-its values joined by commas. So a client splits on spaces and then on
-commas. No value holds a space or a comma. `mem-add` takes bytes on both
-transports, not the `-m` grammar.
+Every answer is one line, at most 16 KiB. A list answer is `OK
+<count>` followed by one field per record, and a record is its values
+joined by commas, so a client splits on whitespace and then on commas.
+No value carries a space or a comma. `status` and `metrics` answer
+`key,value` records only. `metrics` gives the uptime, the vCPU count,
+each exit bucket summed over every vCPU (`total.*`, hot-added vCPUs
+included), then each vCPU's own buckets; the line at the 64-vCPU
+ceiling fits the cap. `mem-add` takes BYTES on both transports, not
+the `-m` size grammar. `halt` is the hard stop. `shutdown` is refused
+by name: a microVM has no ACPI power button, so a graceful stop is the
+guest agent's Shutdown frame over vsock, followed by `halt`.
+`device-add` and `device-remove` are gone: the device set is fixed at
+boot, and after the privilege lock the VMM could not open a new
+backing file anyway.
 
 The socket is the path in the device spec, for example
-`-s 9,virtio-vsock,/var/run/firehyve/guest.sock,cid=3`. It is 0600 in a
-0700 directory, so the peer is the VMM's own user:
+`-s 9,virtio-vsock,/var/run/firehyve/guest.sock,cid=3`. Two gates
+stand in front of it: the socket is 0600, and it is owned by the
+run-as identity when no other user can write any directory on its
+canonical path (otherwise it stays root-owned). The VMM makes only the
+socket's own directory, which must sit in one that exists; on a secure
+path that directory stays root-owned with mode 0711. And the accept loop reads the peer's
+credentials with `getpeerucred(3C)` and admits the VMM's own uid in
+its own zone or uid 0 in the global zone. A global-zone peer connecting
+through a path under the zone root is reported with zone id 0, so that
+is the case the CN agent is, and it is the only peer that can reach a
+path under the zone root. There is no token: after the lock it would
+protect nothing the peer gate does not.
 
 ```bash
-printf 'CONTROL\ncpu-add 2\n' | socat - UNIX-CONNECT:/var/run/firehyve/guest.sock
+printf 'CONTROL\ncpu-add 2\n' \
+  | socat - UNIX-CONNECT:/var/run/firehyve/guest.sock
 ```
-
-`virtio-vsock` cannot be hot-added: its CONTROL channel is set up once,
-at startup.
 
 ## Example: the boot.c command line
 

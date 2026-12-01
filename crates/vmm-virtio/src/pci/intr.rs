@@ -498,6 +498,33 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         }
     }
 
+    /// Tell the backend where each queue's interrupt goes now.
+    ///
+    /// Called after anything that can move a route: a queue's vector,
+    /// an MSI-X table entry or its mask, the capability's enable bit
+    /// and function mask, and a device reset. A backend that injects
+    /// from the kernel gets a route only while the guest would take
+    /// the message, so it cannot send past a mask. Takes no transport
+    /// lock, so a caller may hold one.
+    pub(super) fn sync_queue_routes(&self) {
+        let Some(msix) = self.msix.as_ref() else {
+            return;
+        };
+        // Two writers that read in one order and applied in the other
+        // would leave the older route in place.
+        let _order = self
+            .route_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (idx, vector) in self.msix_queue_vectors.iter().enumerate() {
+            let vector = vector.load(std::sync::atomic::Ordering::Acquire);
+            let route = (vector != bits::VIRTIO_MSI_NO_VECTOR)
+                .then(|| msix.route(vector))
+                .flatten();
+            self.device.queue_intr_route(idx as u16, route);
+        }
+    }
+
     /// Send `vector` as a message, if the driver is on MSI-X.
     ///
     /// Returns true when MSI-X handles this interrupt. That includes

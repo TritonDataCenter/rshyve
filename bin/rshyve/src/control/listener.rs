@@ -13,12 +13,11 @@ use std::thread;
 use std::time::Duration;
 
 use slog::{info, warn, Logger};
-use vmm_core::unixsock::{accept, write_all_bounded};
+use vmm_core::unixsock::{accept, close_after_write, write_all_bounded};
 
 use super::dispatch::dispatch;
 use super::protocol::{Command, Response};
 use super::{ControlError, VmController};
-use crate::peercred::PeerCred;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
@@ -29,7 +28,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// life. A peer that stops reading would keep its slot for ever, and
 /// eight such peers would take the control socket away from every
 /// later client, including the one that stops or migrates the VM.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a closing connection waits for the client to close first.
+/// It still holds its slot until then.
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running control listener.
 ///
@@ -44,9 +46,27 @@ pub struct ControlListener {
 }
 
 impl ControlListener {
+    /// A listener whose accept thread `handle` stops on `shutdown`.
+    pub(super) fn from_parts(
+        path: PathBuf,
+        shutdown: Arc<AtomicBool>,
+        handle: thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            path,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
     /// The socket file, for the caller that removes it at teardown.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Tell the accept thread to stop, without waiting for it.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
     }
 
     /// Stop accepting and wait for the accept thread.
@@ -76,6 +96,24 @@ pub fn spawn_control_thread(
     ctrl: Arc<VmController>,
     log: Logger,
 ) -> io::Result<ControlListener> {
+    let connection_log = log.clone();
+    spawn_listener(path, log, move |stream| {
+        if let Err(e) = handle_connection(&ctrl, &stream, &connection_log) {
+            warn!(connection_log, "control connection error"; "error" => %e);
+        }
+        close_after_write(stream, CLOSE_TIMEOUT);
+    })
+}
+
+/// Bind `path` and serve each client with `handler` on its own thread.
+fn spawn_listener<F>(
+    path: &Path,
+    log: Logger,
+    handler: F,
+) -> io::Result<ControlListener>
+where
+    F: Fn(UnixStream) + Send + Sync + 'static,
+{
     let listener = vmm_core::unixsock::bind_restricted(
         path,
         vmm_core::unixsock::SocketPolicy::default(),
@@ -83,16 +121,12 @@ pub fn spawn_control_thread(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&shutdown);
-    let handle = thread::Builder::new()
-        .name("control".into())
-        .spawn(move || {
-            let connection_log = log.clone();
-            serve_connections(listener, &thread_shutdown, log, move |stream| {
-                if let Err(e) = handle_connection(&ctrl, &stream, &connection_log) {
-                    warn!(connection_log, "control connection error"; "error" => %e);
-                }
-            });
-        })?;
+    let handle =
+        thread::Builder::new()
+            .name("control".into())
+            .spawn(move || {
+                serve_connections(listener, &thread_shutdown, log, handler);
+            })?;
 
     Ok(ControlListener {
         path: path.to_path_buf(),
@@ -111,6 +145,8 @@ impl Drop for ConnectionGuard {
     }
 }
 
+// `try_update` replaces this from Rust 1.95, and the MSRV is 1.94.
+#[allow(deprecated)]
 fn acquire_connection(active: &Arc<AtomicUsize>) -> Option<ConnectionGuard> {
     active
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -139,10 +175,10 @@ fn set_connection_deadlines(
 
 /// Accept clients until `shutdown`, one thread each.
 ///
-/// The shared accept loop retries a transient error such as `EMFILE`
-/// with a backoff. If the loop ended, the control socket would be gone
-/// for the life of the VM.
-fn serve_connections<F>(
+/// The accept itself is the shared loop, which retries a transient
+/// error such as `EMFILE` with a backoff instead of ending: one accept
+/// error used to take the control socket away for the life of the VM.
+pub(super) fn serve_connections<F>(
     listener: UnixListener,
     shutdown: &AtomicBool,
     log: Logger,
@@ -167,6 +203,8 @@ fn serve_connections<F>(
             ) {
                 warn!(log, "failed to reject excess control connection"; "error" => %e);
             }
+            // A plain close: the accept thread must not wait for this
+            // peer to close as well.
             return;
         };
 
@@ -184,27 +222,6 @@ fn serve_connections<F>(
     });
 }
 
-/// illumos global zone id. A global-zone peer already has full authority
-/// over this zone, so refusing it would protect nothing and would break
-/// a global-zone orchestrator, which drives the control socket of a VMM
-/// inside a zone.
-const GLOBAL_ZONEID: i32 = 0;
-
-fn peer_is_authorized(peer: &PeerCred, euid: u32, zoneid: Option<i32>) -> bool {
-    if peer.uid != euid {
-        return false;
-    }
-    match (peer.zoneid, zoneid) {
-        (Some(peer_zone), Some(own_zone)) => {
-            peer_zone == own_zone || peer_zone == GLOBAL_ZONEID
-        }
-        // Platforms without zones: the uid check is the whole policy.
-        (None, None) => true,
-        // One side reported a zone and the other did not. Fail closed.
-        _ => false,
-    }
-}
-
 fn request_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -212,9 +229,9 @@ fn request_too_large() -> io::Error {
     )
 }
 
-/// Read one newline-delimited request. `buf` never grows past the cap.
-/// Returns `false` only at EOF before any byte of a request.
-fn read_request<R: BufRead>(
+/// Read one newline-delimited request without allowing `buf` to exceed the cap.
+/// Returns `false` only when EOF is reached before any request bytes are read.
+pub(super) fn read_request<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> io::Result<bool> {
@@ -257,7 +274,7 @@ fn read_request<R: BufRead>(
 /// is a file-status flag that the `BufReader` clone of this socket
 /// shares, so it would break the request reads. `write_all_bounded`
 /// polls for space instead.
-fn write_response(
+pub(super) fn write_response(
     stream: &UnixStream,
     payload: &[u8],
     budget: Duration,
@@ -265,7 +282,7 @@ fn write_response(
     write_all_bounded(stream, payload, budget)
 }
 
-fn write_error_response(
+pub(super) fn write_error_response(
     stream: &UnixStream,
     message: &str,
     budget: Duration,
@@ -283,16 +300,10 @@ fn handle_connection(
     stream: &UnixStream,
     log: &Logger,
 ) -> Result<(), ControlError> {
-    let peer = crate::peercred::peer_cred(stream)?;
-    // SAFETY: geteuid takes no arguments, touches no memory and cannot
-    // fail.
-    let euid = unsafe { libc::geteuid() };
-    let zoneid = crate::peercred::process_zoneid()?;
-    if !peer_is_authorized(&peer, euid, zoneid) {
-        warn!(log, "rejected control connection"; "uid" => peer.uid);
-        return Ok(());
-    }
-
+    // The accept loop already applied the process peer policy
+    // (`vmm_core::unixsock::peercred`), so a socket that reaches here
+    // is this process's own uid in its zone, or root in the global
+    // zone.
     let mut reader = BufReader::new(stream);
     let mut request = Vec::with_capacity(256);
 
@@ -406,80 +417,6 @@ mod tests {
 
         assert!(present);
         assert_eq!(request.len(), MAX_REQUEST_BYTES - 1);
-    }
-
-    #[test]
-    fn peer_authorization_checks_uid_and_zone() {
-        let local = PeerCred {
-            uid: 42,
-            gid: 7,
-            zoneid: None,
-        };
-        let foreign_uid = PeerCred {
-            uid: 43,
-            gid: 7,
-            zoneid: None,
-        };
-        let same_zone = PeerCred {
-            uid: 42,
-            gid: 7,
-            zoneid: Some(3),
-        };
-        let foreign_zone = PeerCred {
-            uid: 42,
-            gid: 7,
-            zoneid: Some(4),
-        };
-
-        assert!(peer_is_authorized(&local, 42, None));
-        assert!(!peer_is_authorized(&foreign_uid, 42, None));
-        assert!(peer_is_authorized(&same_zone, 42, Some(3)));
-        assert!(!peer_is_authorized(&foreign_zone, 42, Some(3)));
-    }
-
-    #[test]
-    fn global_zone_peer_is_authorized_against_a_zoned_vmm() {
-        // A migration orchestrator runs in the GZ and drives the control
-        // socket of a VMM inside a zone. Rejecting it would break migration.
-        let gz_peer = PeerCred {
-            uid: 0,
-            gid: 0,
-            zoneid: Some(GLOBAL_ZONEID),
-        };
-        assert!(peer_is_authorized(&gz_peer, 0, Some(7)));
-
-        // A sibling zone is still refused.
-        let sibling = PeerCred {
-            uid: 0,
-            gid: 0,
-            zoneid: Some(8),
-        };
-        assert!(!peer_is_authorized(&sibling, 0, Some(7)));
-
-        // A GZ peer with the wrong uid is still refused.
-        let wrong_uid = PeerCred {
-            uid: 1,
-            gid: 0,
-            zoneid: Some(GLOBAL_ZONEID),
-        };
-        assert!(!peer_is_authorized(&wrong_uid, 0, Some(7)));
-    }
-
-    #[test]
-    fn mismatched_zone_reporting_fails_closed() {
-        let zoned = PeerCred {
-            uid: 0,
-            gid: 0,
-            zoneid: Some(0),
-        };
-        assert!(!peer_is_authorized(&zoned, 0, None));
-
-        let unzoned = PeerCred {
-            uid: 0,
-            gid: 0,
-            zoneid: None,
-        };
-        assert!(!peer_is_authorized(&unzoned, 0, Some(0)));
     }
 
     /// A client that stops reading must not hold its connection, and

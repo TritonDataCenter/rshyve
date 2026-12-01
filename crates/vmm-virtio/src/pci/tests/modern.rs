@@ -63,7 +63,101 @@ fn transport(
         pci: Default::default(),
         msix: None,
         queues,
+        device: None,
     }
+}
+
+fn sound_state() -> vmm_devices::lifecycle::VirtioDeviceMigrateState {
+    vmm_devices::lifecycle::VirtioDeviceMigrateState::Sound(
+        vmm_devices::lifecycle::SoundMigrateState {
+            buffer_bytes: Some(4096),
+            prepared: true,
+            running: true,
+        },
+    )
+}
+
+/// The state a device keeps behind the transport goes out with the
+/// transport's own; a device that keeps none sends none.
+#[test]
+fn an_export_carries_the_state_behind_the_transport() {
+    let dev = make_tracking_device();
+    dev.device
+        .state
+        .lock()
+        .expect("tracking state lock")
+        .exports = Some(sound_state());
+    assert_eq!(exported(&dev).device, Some(sound_state()));
+    assert_eq!(exported(&make_test_device()).device, None);
+}
+
+#[test]
+fn a_restore_hands_the_device_its_state() {
+    let dev = make_tracking_device();
+    let mut state = transport(bits::VIRTIO_F_VERSION_1, vec![live_queue()]);
+    state.device = Some(sound_state());
+    dev.restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .expect("a sane payload restores");
+    let tracked = dev.device.state.lock().expect("tracking state lock");
+    assert_eq!(tracked.restored_device, vec![Some(sound_state())]);
+}
+
+/// The device checks its state before the transport applies anything,
+/// so a payload it refuses leaves the transport untouched.
+#[test]
+fn a_refused_device_state_fails_the_restore_before_the_transport_moves() {
+    let physmap = Arc::new(
+        PhysMap::new_anon(MIGRATE_RING_GPA, MIGRATE_RING_LEN)
+            .expect("create guest memory"),
+    );
+    let dev =
+        build_tracking_device(physmap, None, Some(RefusedStep::DeviceState));
+    let mut state = transport(bits::VIRTIO_F_VERSION_1, vec![live_queue()]);
+    state.device = Some(sound_state());
+    assert!(dev
+        .restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .is_err());
+    let tracked = dev.device.state.lock().expect("tracking state lock");
+    assert_eq!(tracked.reset_all_rings, 0);
+    assert!(tracked.set_features.is_empty());
+    assert!(tracked.restored_rings.is_empty());
+    drop(tracked);
+    assert_eq!(dev.virtio_state.lock().expect("virtio lock").status, 0);
+}
+
+/// What a device may hold can depend on the features the driver
+/// accepted, so the device sees the two together before it takes
+/// either.
+#[test]
+fn a_device_that_refuses_the_payloads_features_is_handed_nothing() {
+    let physmap = Arc::new(
+        PhysMap::new_anon(MIGRATE_RING_GPA, MIGRATE_RING_LEN)
+            .expect("create guest memory"),
+    );
+    let dev =
+        build_tracking_device(physmap, None, Some(RefusedStep::DeviceCheck));
+    let mut state = transport(bits::VIRTIO_F_VERSION_1, vec![live_queue()]);
+    state.device = Some(sound_state());
+    assert!(dev
+        .restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .is_err());
+    let tracked = dev.device.state.lock().expect("tracking state lock");
+    assert_eq!(tracked.checked_features, [bits::VIRTIO_F_VERSION_1]);
+    assert!(tracked.restored_device.is_empty());
+    assert_eq!(tracked.reset_all_rings, 0);
+}
+
+/// A device that keeps no state refuses a payload that says it does:
+/// the peer is describing some other device.
+#[test]
+fn device_state_for_a_device_that_keeps_none_is_refused() {
+    let dev = make_test_device();
+    let mut state = transport(0, vec![]);
+    state.device = Some(sound_state());
+    let error = dev
+        .restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .expect_err("a stateless device has nowhere to put it");
+    assert!(error.to_string().contains("virtio-snd"), "{error}");
 }
 
 #[test]
@@ -176,6 +270,7 @@ fn restore_virtio_state_replays_pci_transport_state() {
     state.pci = vmm_devices::lifecycle::MigratePciState {
         command: command.bits(),
         bar_addrs: [0xC120, 0, 0xFEC0_0000, 0, 0, 0],
+        intr_line: Some(11),
     };
 
     dev.restore_migrate_state(&DeviceMigrateState::Virtio(state))
@@ -190,6 +285,7 @@ fn restore_virtio_state_replays_pci_transport_state() {
         dev.cfg_read(vmm_devices::pci::bits::REG_COMMAND, 2),
         u32::from(command.bits()),
     );
+    assert_eq!(dev.cfg_read(vmm_devices::pci::bits::REG_INTR_LINE, 1), 11);
 
     let tracked = dev.device.state.lock().expect("tracking state lock");
     assert_eq!(tracked.reset_all_rings, 1);
@@ -215,6 +311,20 @@ fn restore_virtio_state_replays_pci_transport_state() {
             0xFEC0_0000 + bits::MODERN_BAR_NOTIFY_OFFSET as u64,
         )],
     );
+}
+
+#[test]
+fn the_notify_hook_is_set_before_any_ring_runs() {
+    let dev = make_tracking_device();
+    let mut state = transport(bits::VIRTIO_F_VERSION_1, vec![live_queue()]);
+    state.pci.bar_addrs = [0xC120, 0, 0xFEC0_0000, 0, 0, 0];
+    state.pci.command = (vmm_devices::pci::bits::RegCmd::IO_EN
+        | vmm_devices::pci::bits::RegCmd::MMIO_EN)
+        .bits();
+    dev.restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .expect("a sane payload restores");
+    let tracked = dev.device.state.lock().expect("tracking state lock");
+    assert_eq!(tracked.order, vec!["notify", "ring"]);
 }
 
 #[test]
@@ -514,6 +624,23 @@ fn a_vector_past_the_table_is_refused() {
         .restore_migrate_state(&DeviceMigrateState::Virtio(state))
         .expect_err("vector 9 in a 2-entry table");
     assert!(error.to_string().contains("past the 2-entry"), "{error}");
+}
+
+/// A table of another size is another device shape, as a NIC with a
+/// different number of queue pairs has. The device is not handed its
+/// state first.
+#[test]
+fn a_table_of_another_size_is_refused_before_the_device_moves() {
+    let dev = make_tracking_device_with_msix(Some(null_msix(2)));
+    let mut state = transport(bits::VIRTIO_F_VERSION_1, vec![live_queue()]);
+    state.msix = Some(null_msix(3).export_state());
+    let error = dev
+        .restore_migrate_state(&DeviceMigrateState::Virtio(state))
+        .expect_err("a 3-entry table into a 2-entry device");
+    assert!(error.to_string().contains("MSI-X table"), "{error}");
+    let tracked = dev.device.state.lock().expect("tracking state lock");
+    assert!(tracked.restored_device.is_empty());
+    assert_eq!(tracked.reset_all_rings, 0);
 }
 
 #[test]
@@ -826,4 +953,116 @@ fn a_modern_driver_can_shrink_the_ring_and_a_bad_size_is_refused() {
     // A reset restores the offered size.
     write_modern_u16(&dev, bits::COMMON_CFG_DEVICE_STATUS, 0);
     assert_eq!(read_modern_u16(&dev, bits::COMMON_CFG_QUEUE_SIZE), 256);
+}
+
+/// A backend that holds the chains it pops from queue 0 until it has
+/// data for them, as vsock does with its receive ring.
+struct HoldingDevice {
+    holds: bool,
+    /// The available cursor each drain of queue 0 started from.
+    drained_at: Mutex<Vec<u16>>,
+}
+
+impl VirtioDevice for HoldingDevice {
+    fn device_features(&self) -> u64 {
+        bits::VIRTIO_F_VERSION_1
+    }
+
+    fn set_features(&self, _features: u64) {}
+
+    fn cfg_read(&self, _offset: u16, _len: u8) -> u32 {
+        0
+    }
+
+    fn cfg_write(&self, _offset: u16, _val: u32, _len: u8) {}
+
+    fn process_queue(
+        &self,
+        _queue_idx: u16,
+        _queue: &mut VirtQueue,
+        _head: u16,
+        _physmap: &PhysMap,
+    ) -> u32 {
+        0
+    }
+
+    fn notify_queue(
+        &self,
+        queue_idx: u16,
+        queues: &mut [VirtQueue],
+        _physmap: &PhysMap,
+    ) -> bool {
+        if queue_idx == 0 {
+            self.drained_at
+                .lock()
+                .expect("drained lock")
+                .push(queues[0].last_avail_idx());
+        }
+        false
+    }
+
+    fn holds_chains(&self, queue_idx: u16) -> bool {
+        self.holds && queue_idx == 0
+    }
+
+    fn reset(&self) {}
+}
+
+impl Lifecycle for HoldingDevice {
+    fn type_name(&self) -> &'static str {
+        "holding"
+    }
+}
+
+fn restored_holding_device(holds: bool) -> Arc<VirtioPciDevice<HoldingDevice>> {
+    let physmap = Arc::new(
+        PhysMap::new_anon(MIGRATE_RING_GPA, MIGRATE_RING_LEN)
+            .expect("create guest memory"),
+    );
+    let dev = VirtioPciDevice::new(
+        HoldingDevice {
+            holds,
+            drained_at: Mutex::new(Vec::new()),
+        },
+        bits::VIRTIO_DEV_TYPE_VSOCK,
+        1,
+        256,
+        8,
+        None,
+        physmap,
+        Arc::new(PioBus::new()),
+        Arc::new(MmioBus::new()),
+        None,
+    );
+    dev.restore_migrate_state(&DeviceMigrateState::Virtio(transport(
+        bits::VIRTIO_F_VERSION_1,
+        vec![live_queue()],
+    )))
+    .expect("restores");
+    dev
+}
+
+#[test]
+fn a_restore_gives_held_chains_back_to_the_device() {
+    // The source held the chains between the two cursors, and they went
+    // with its process. The guest gave them away and posts no more, so
+    // the device has to pop them again or it never has a buffer.
+    let dev = restored_holding_device(true);
+    let cursor = dev.virtio_state.lock().expect("virtio lock").queues[0]
+        .last_avail_idx();
+    assert_eq!(cursor, live_queue().used_idx);
+    assert_eq!(
+        *dev.device.drained_at.lock().expect("drained lock"),
+        vec![live_queue().used_idx],
+    );
+}
+
+#[test]
+fn a_restore_keeps_the_cursor_of_a_device_that_holds_nothing() {
+    let dev = restored_holding_device(false);
+    let cursor = dev.virtio_state.lock().expect("virtio lock").queues[0]
+        .last_avail_idx();
+    assert_eq!(cursor, live_queue().avail_idx);
+    let drained = dev.device.drained_at.lock().expect("drained lock");
+    assert!(drained.is_empty());
 }

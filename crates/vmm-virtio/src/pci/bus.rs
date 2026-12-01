@@ -34,7 +34,7 @@ use vmm_devices::pci::bar::BarDefine;
 use vmm_devices::pci::device::{DeviceState, PciDevice};
 use vmm_devices::pci::BarN;
 
-use super::{VirtioDevice, VirtioPciDevice};
+use super::{bits, VirtioDevice, VirtioPciDevice};
 
 impl<D: VirtioDevice> VirtioPciDevice<D> {
     /// Unregister the recorded BAR0 PIO base and clear the record.
@@ -61,8 +61,39 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         }
     }
 
-    /// Update the PIO bus registration for BAR0 from the current
-    /// config state.
+    /// Give the backend the notify addresses the guest decodes now.
+    ///
+    /// Read from the registration records, so a BAR that is dark has
+    /// no notify address either. The lock is held across the call so
+    /// that, of two vCPUs moving BARs at once, the last to register is
+    /// the last one sent.
+    pub(super) fn sync_notify_hook(&self) {
+        let mut sent = self.notify_sent.lock().expect("notify lock");
+        let pio = self
+            .registered_bar
+            .lock()
+            .expect("bar lock poisoned")
+            .and_then(|port| port.checked_add(bits::LEGACY_REG_QUEUE_NOTIFY))
+            .unwrap_or(0);
+        let mmio = self
+            .registered_bar2
+            .lock()
+            .expect("bar2 lock")
+            .and_then(|addr| {
+                addr.checked_add(u64::from(bits::MODERN_BAR_NOTIFY_OFFSET))
+            })
+            .unwrap_or(0);
+        if *sent == (pio, mmio) {
+            return;
+        }
+        *sent = (pio, mmio);
+        self.device.set_notify_addrs(pio, mmio);
+    }
+
+    /// Update PIO bus registration for BAR0 based on current state.
+    ///
+    /// Must be called with an Arc<Self> available. Registers or
+    /// unregisters the PIO handler as needed.
     fn update_bar_registration(self: &Arc<Self>, pci: &DeviceState) {
         let io_enabled = pci
             .command()
@@ -207,12 +238,21 @@ impl<D: VirtioDevice> PciDevice for VirtioPciDevice<D> {
         // device on the buses.
         let dword_off = offset & 0xFC;
         if dword_off == 0x04 || (0x10..=0x24).contains(&dword_off) {
-            let weak = self.self_ref.lock().expect("self_ref lock");
-            if let Some(arc_self) = weak.as_ref().and_then(|w| w.upgrade()) {
-                drop(pci);
+            let arc_self = self
+                .self_ref
+                .lock()
+                .expect("self_ref lock")
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            drop(pci);
+            if let Some(arc_self) = arc_self {
                 let pci_ref = arc_self.pci_state.lock().expect("pci lock");
                 arc_self.update_bar_registration(&pci_ref);
                 arc_self.update_mmio_registration(&pci_ref);
+                // The backend may stop its rings for this, so no PCI
+                // lock is held.
+                drop(pci_ref);
+                arc_self.sync_notify_hook();
             }
         }
     }
@@ -240,6 +280,7 @@ impl<D: VirtioDevice> PciDevice for VirtioPciDevice<D> {
                             let released =
                                 msix.table_write_deferred(offset, val);
                             self.deliver_released(session, msix, released);
+                            self.sync_queue_routes();
                         }
                     }
                 }

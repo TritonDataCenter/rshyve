@@ -6,12 +6,12 @@
 #
 # Regenerate with: tools/check-safety-comments.py --write
 
-bin/rshyve 12
+bin/rshyve 1
 crates/bhyve-api 6
 crates/dladm 5
-crates/viona-api 19
+crates/viona-api 1
 crates/vmm-boot 1
-crates/vmm-core 65
+crates/vmm-core 61
 crates/vmm-hid 1
 crates/vmm-tpm 10
 crates/vmm-tpm-sys 2

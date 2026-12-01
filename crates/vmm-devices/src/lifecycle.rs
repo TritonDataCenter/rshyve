@@ -16,7 +16,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::migrate::Migrator;
@@ -48,6 +47,17 @@ pub enum FlushError {
     TimedOut,
 }
 
+/// How a backing store attaches before the guest runs again.
+#[derive(Debug, Clone, Copy)]
+pub struct BackingAttach {
+    /// Retry until this instant. On a migration destination the store
+    /// opens only after the orchestrator has moved it.
+    pub until: Instant,
+    /// Take a store that cannot prove a fresh attachment is new for the
+    /// volume. For a lab only: a reused attachment id can drop a write.
+    pub allow_unproven: bool,
+}
+
 /// The deadline a device halt holds itself to when it does not say.
 ///
 /// This value covers every halt in the tree that waits on purpose:
@@ -63,9 +73,21 @@ pub const DEFAULT_HALT_BUDGET: Duration = Duration::from_secs(5);
 mod state;
 
 pub use state::{
-    DeviceMigrateState, DeviceStateError, DeviceStatePayload,
-    HypervMigrateState, MigratePciState, NvmeMigrateCq, NvmeMigrateSq,
-    NvmeMigrateState, VirtioMigrateQueue, VirtioMigrateState, WireBdf,
+    AcpiGpeMigrateState, AcpiPmMigrateState, BlockMigrateState,
+    ChipsetMigrateState, CpuHotplugMigrateState, DeviceMigrateState,
+    DeviceStateError, DeviceStatePayload, FbufMigrateState, FbufMigrateVram,
+    FwCfgMigrateState, GpuMigrateBlob, GpuMigrateBlobImage, GpuMigrateCursor,
+    GpuMigrateResource, GpuMigrateScanout, GpuMigrateState, HypervMigrateState,
+    MemHotplugMigrateState, MigratePciState, NetMigrateState,
+    NvmeMigrateBackend, NvmeMigrateCq, NvmeMigrateCqe, NvmeMigrateIdentity,
+    NvmeMigrateNamespace, NvmeMigrateQueueCounts, NvmeMigrateSq,
+    NvmeMigrateState, PlatformIdentity, PlatformStatePayload,
+    Ps2KbdMigrateState, Ps2MigrateState, Ps2MouseMigrateState,
+    SoundMigrateState, TestFaultMigrateState, UartMigrateState,
+    VirtioDeviceMigrateState, VirtioMigrateQueue, VirtioMigrateState,
+    VsockMigrateState, WireBdf, XhciMigrateEventRing, XhciMigrateRing,
+    XhciMigrateState, XhciMigrateTablet, BLOCK_KIND, GPU_KIND, NET_KIND,
+    NVME_KIND, SOUND_KIND, VSOCK_KIND,
 };
 
 /// General trait for emulated devices in the system.
@@ -103,6 +125,16 @@ pub trait Lifecycle: Send + Sync + 'static {
     /// queue new work from other devices.
     fn pause(&self) {}
 
+    /// [`pause`](Lifecycle::pause), from a caller that then waits up
+    /// to `budget` for [`is_quiesced`](Lifecycle::is_quiesced).
+    ///
+    /// A device that lets work already started run on for a while can
+    /// size that time to the wait, and not fail a long one early.
+    fn pause_within(&self, _budget: Duration) {
+        self.pause();
+    }
+
+    /// Directs this device to resume servicing the guest after pausing.
     fn resume(&self) {}
 
     /// Reset to cold-start state. Only called on paused devices.
@@ -131,6 +163,12 @@ pub trait Lifecycle: Send + Sync + 'static {
         Migrator::Empty
     }
 
+    /// Why no migration can carry this device, or `None`. Every
+    /// migration entry point refuses a VM with a device that gives one.
+    fn migration_blocker(&self) -> Option<String> {
+        None
+    }
+
     /// Stop the kernel-side ring workers before the vCPUs pause, so
     /// no entry is consumed between the pause and the export. Only a
     /// device with rings in the kernel (viona) has anything to do.
@@ -146,10 +184,10 @@ pub trait Lifecycle: Send + Sync + 'static {
     /// export and the ZFS barrier. Teardown uses
     /// [`FlushIntent::BestEffort`].
     ///
-    /// With zvol `DKIOCSETWCE=1` (set by `blkdev::DiskCache`), writes
-    /// complete from the zvol cache before they reach the pool. A
-    /// `zfs send` incremental captures only pool state, so the
-    /// destination loses any write not synced before the send.
+    /// With zvol `DKIOCSETWCE=1` (enabled by `blkdev::DiskSync`), writes
+    /// return OK from the zvol cache without hitting the ZFS pool. A
+    /// `zfs send` incremental only captures pool state, so any buffered
+    /// writes not fsynced before the send would be lost on the destination.
     ///
     /// Implementors must let in-flight worker writes complete before
     /// the sync, so the barrier covers every write the guest saw
@@ -165,6 +203,19 @@ pub trait Lifecycle: Send + Sync + 'static {
         &self,
     ) -> Result<Option<DeviceMigrateState>, DeviceStateError> {
         Ok(None)
+    }
+
+    /// Whether [`Self::export_migrate_state`] always has state to carry,
+    /// so a payload with none for this device is malformed.
+    fn always_exports_state(&self) -> bool {
+        false
+    }
+
+    /// Whether a migration carries this device's state although it has
+    /// no PCI address. The wire then names it by its registry id, and
+    /// the destination must have a device under that id too.
+    fn migrates_by_id(&self) -> bool {
+        false
     }
 
     /// Take the state this device exported on the source. The caller
@@ -192,8 +243,44 @@ pub trait Lifecycle: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Wake rings and start interrupt polling after
-    /// `restore_migrate_state`.
+    /// Why a migration should not carry this device, when an operator
+    /// may still accept the risk for one migration. `None` otherwise.
+    fn migration_waivable(&self) -> Option<String> {
+        None
+    }
+
+    /// Options a migration destination must add to this device's `-s`
+    /// spec, or `None`.
+    fn migration_spec_options(&self) -> Option<String> {
+        None
+    }
+
+    /// Attach the backing store before the guest runs again: on a
+    /// migration destination after the source committed, or on a source
+    /// told to take the guest back. Called on a paused device with
+    /// nothing in flight. A device whose store is always attached does
+    /// nothing.
+    fn attach_backing(
+        &self,
+        _how: &BackingAttach,
+    ) -> Result<(), DeviceStateError> {
+        Ok(())
+    }
+
+    /// Give the backing store up after the source committed, without a
+    /// halt. Called on a paused device with nothing in flight.
+    fn detach_backing(&self) -> Result<(), DeviceStateError> {
+        Ok(())
+    }
+
+    /// False while the backing store is detached and the device must not
+    /// resume.
+    fn backing_attached(&self) -> bool {
+        true
+    }
+
+    /// Post-restore kick: called after restore_migrate_state to wake
+    /// rings and start interrupt polling. Default: no-op.
     fn post_restore_kick(&self) {}
 }
 
@@ -426,7 +513,7 @@ pub fn prepare_unplug(
     }
 
     if state != Some(IndicatedState::Pause) {
-        dev.pause();
+        dev.pause_within(budget);
     }
 
     if !wait_device_quiesced(dev.as_ref(), budget) {
@@ -457,8 +544,34 @@ pub fn prepare_unplug(
     }
 }
 
-/// Poll `is_quiesced` against a deadline. The loop sleeps between loads
-/// so the budget stays enforceable.
+/// Give `dev` the state a migration carried for it, which may be none.
+///
+/// None is a valid payload only for a device that can export none. A
+/// device that always has state would otherwise stay at reset under a
+/// guest driver that configured it.
+///
+/// The device is left paused either way, as a restore leaves it: the
+/// attach that follows the commit needs a paused device.
+pub fn restore_migrate_payload(
+    dev: &dyn Lifecycle,
+    state: Option<&DeviceMigrateState>,
+) -> Result<(), DeviceStateError> {
+    match state {
+        Some(state) => dev.restore_migrate_state(state),
+        None if dev.always_exports_state() => Err(DeviceStateError::invalid(
+            format!("payload carries no {} state", dev.type_name()),
+        )),
+        None => {
+            dev.pause();
+            Ok(())
+        }
+    }
+}
+
+/// Poll `is_quiesced` against a deadline.
+///
+/// The poll must not block: [`Lifecycle::is_quiesced`] is an atomic load, and
+/// this loop sleeps between loads so the budget stays enforceable.
 fn wait_device_quiesced(dev: &dyn Lifecycle, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     loop {
@@ -469,7 +582,7 @@ fn wait_device_quiesced(dev: &dyn Lifecycle, budget: Duration) -> bool {
         if now >= deadline {
             return false;
         }
-        thread::sleep(UNPLUG_POLL_INTERVAL.min(deadline - now));
+        vmm_core::thread::sleep(UNPLUG_POLL_INTERVAL.min(deadline - now));
     }
 }
 

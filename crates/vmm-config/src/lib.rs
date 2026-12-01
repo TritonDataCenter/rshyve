@@ -51,6 +51,16 @@ pub const OPT_MAXMEM: &str = "hotplug.maxmem";
 /// `-o hotplug.memslot=SIZE`: the size of one hot-add memory slot.
 pub const OPT_MEMSLOT: &str = "hotplug.memslot";
 
+/// `-U` in the one form every reader sees: lowercase and hyphenated.
+///
+/// NVMe disk names hash this text, so a UUID written in capitals must
+/// name the same disks. C bhyve refuses a `-U` that is not a UUID.
+fn parse_vm_uuid(text: &str) -> Result<String, String> {
+    uuid::Uuid::parse_str(text)
+        .map(|uuid| uuid.hyphenated().to_string())
+        .map_err(|err| format!("not a UUID: {err}"))
+}
+
 /// The key C bhyve reads to draw guest memory from the VMM reservoir.
 ///
 /// C bhyve's `bhyverun.c` turns it into `VCF_RESERVOIR_MEM`. The control
@@ -193,8 +203,8 @@ pub struct Cli {
     #[arg(short = 'l', action = clap::ArgAction::Append)]
     pub lpc: Vec<String>,
 
-    /// VM UUID
-    #[arg(short = 'U')]
+    /// VM UUID, kept in its canonical form
+    #[arg(short = 'U', value_parser = parse_vm_uuid)]
     pub uuid: Option<String>,
 
     /// SMBIOS info: type,key=value,...
@@ -260,11 +270,54 @@ pub struct Cli {
     #[arg(long)]
     pub initrd: Option<PathBuf>,
 
+    /// firehyve only: a `WxH` desktop the guest drives with its
+    /// virtio-gpu and virtio-input drivers, and the RDP keys to serve it
+    /// on a Unix socket: `WxH[,rdp=unix:/path,rdp-cert=/path,
+    /// rdp-key=/path,rdp-user=name,rdp-password-file=/path]`. rshyve
+    /// takes `-s <slot>,virtio-gpu,...` instead and refuses this.
+    #[arg(long)]
+    pub display: Option<String>,
+
     /// Migration destination: listen for incoming migration on this address
     /// (e.g., "0.0.0.0:4567"). When set, the VM is created with RAM but
     /// does NOT start vCPUs. It waits for migration data.
     #[arg(long)]
     pub migrate_listen: Option<String>,
+
+    /// Migration destination: how long each MantaBlock ring disk may
+    /// take to attach after the source commits, in ms. The engine opens
+    /// the volume only after the orchestrator moved it.
+    #[arg(long, default_value_t = 120_000)]
+    pub migrate_ring_attach_timeout_ms: u64,
+
+    /// Migration destination: take a ring engine that does not report
+    /// migrate-v1. For a lab only: a reused attachment id can drop a
+    /// write.
+    #[arg(long)]
+    pub migrate_allow_unproven_engine: bool,
+
+    /// Lab and CI only: add a device that fails this many migration
+    /// exports, then works. Both ends need the device, so a VM started
+    /// with either of the two fault flags migrates only to another one.
+    #[arg(long, hide = true)]
+    pub migrate_test_fail_exports: Option<usize>,
+
+    /// Lab and CI only: the same device, failing this many imports.
+    #[arg(long, hide = true)]
+    pub migrate_test_fail_imports: Option<usize>,
+
+    /// A file of MantaBlock ring disks (`-s` specs) and migration
+    /// settings, read at start and merged into this command line. It
+    /// keeps the ring disks out of the brand's `bhyve-extra-opts`,
+    /// which one ring disk nearly fills. rshyve only.
+    #[arg(long)]
+    pub ring_config: Option<PathBuf>,
+
+    /// Start from a snapshot directory instead of booting the kernel.
+    /// The vCPUs wait, paused, for the `release` control verb.
+    /// firehyve only.
+    #[arg(long, value_name = "DIR")]
+    pub restore: Option<PathBuf>,
 
     /// Network config for mdata agent (JSON, e.g. from zone config).
     /// Format: '[{"ip":"10.0.0.5","netmask":"255.255.255.0","gateway":"10.0.0.1","primary":true}]'
@@ -340,6 +393,32 @@ pub struct Cli {
     /// ports stay free.
     #[arg(long)]
     pub hotplug: bool,
+
+    /// Lock the privilege sets to file_read once every device is open,
+    /// then drop to --run-as-uid/--run-as-gid.
+    ///
+    /// `--priv-drop` alone means on; `--priv-drop=false` means off.
+    /// rshyve defaults off and logs which it did. firehyve always
+    /// drops and refuses `=false`. The value needs `=`, because the
+    /// zone brand puts the VM name right after its extra options and
+    /// a bare flag would swallow it.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub priv_drop: Option<bool>,
+
+    /// The numeric uid to run as after the privilege lock. Both ids or
+    /// neither; the sandbox default is 8123, which has no passwd entry.
+    #[arg(long)]
+    pub run_as_uid: Option<u32>,
+
+    /// The numeric gid to run as after the privilege lock.
+    #[arg(long)]
+    pub run_as_gid: Option<u32>,
 
     /// VM name
     pub vm_name: String,
@@ -500,23 +579,74 @@ impl Cli {
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
+    /// Whether to lock privileges, with the binary's own default.
+    pub fn priv_drop_or(&self, default: bool) -> bool {
+        self.priv_drop.unwrap_or(default)
+    }
+
+    /// The identity to drop to, as `(uid, gid)`.
+    ///
+    /// Both flags or neither: one without the other would drop half
+    /// an identity, and `default` is what the binary uses when neither
+    /// is given. Uid 0 is refused, because a drop to root drops
+    /// nothing.
+    pub fn run_as_or(
+        &self,
+        default: Option<(u32, u32)>,
+    ) -> anyhow::Result<Option<(u32, u32)>> {
+        let ids = match (self.run_as_uid, self.run_as_gid) {
+            (Some(uid), Some(gid)) => Some((uid, gid)),
+            (None, None) => default,
+            _ => anyhow::bail!(
+                "--run-as-uid and --run-as-gid go together; give both or \
+                 neither"
+            ),
+        };
+        if let Some((0, _) | (_, 0)) = ids {
+            anyhow::bail!("--run-as-uid and --run-as-gid must not be 0");
+        }
+        Ok(ids)
+    }
+
     /// Refuse a `hotplug.` key this tree does not read.
     ///
     /// Every other `-o` key is left alone, because bhyve's `-o` is a
     /// free key space that this VMM shares with its callers.
     pub fn check_hotplug_options(&self) -> anyhow::Result<()> {
+        self.check_options_under(HOTPLUG_PREFIX, &[OPT_MAXMEM, OPT_MEMSLOT])
+    }
+
+    /// The name an NVMe controller's NGUID and SUBNQN are derived
+    /// from.
+    ///
+    /// The VM's UUID (`-U`): the bhyve brand passes the zone's UUID,
+    /// which stays the same on every host, so a guest's disk names
+    /// survive a migration. C bhyve uses the VM name instead, which the
+    /// brand makes from the host-local zone ID. Without `-U` the VM
+    /// name is the only name there is.
+    pub fn nvme_identity_name(&self) -> &str {
+        self.uuid.as_deref().unwrap_or(&self.vm_name)
+    }
+
+    /// Refuse a key under `prefix` that is not one of `known`, or that
+    /// has no value. Keys under any other prefix are left alone.
+    fn check_options_under(
+        &self,
+        prefix: &str,
+        known: &[&str],
+    ) -> anyhow::Result<()> {
         for opt in &self.config_option {
             let (key, has_value) = match opt.split_once('=') {
                 Some((key, _)) => (key.trim(), true),
                 None => (opt.trim(), false),
             };
-            if !key.starts_with(HOTPLUG_PREFIX) {
+            if !key.starts_with(prefix) {
                 continue;
             }
             anyhow::ensure!(
-                key == OPT_MAXMEM || key == OPT_MEMSLOT,
-                "unknown option '-o {key}'; this VMM reads \
-                 {OPT_MAXMEM} and {OPT_MEMSLOT}",
+                known.contains(&key),
+                "unknown option '-o {key}'; this VMM reads {}",
+                known.join(" and "),
             );
             anyhow::ensure!(has_value, "'-o {key}' needs a value");
         }
@@ -913,6 +1043,72 @@ mod tests {
     }
 
     #[test]
+    fn priv_drop_is_on_off_or_the_binary_default() {
+        let cli = cli_from(&["firehyve", "guest"]);
+        assert_eq!(cli.priv_drop, None);
+        assert!(cli.priv_drop_or(true));
+        assert!(!cli.priv_drop_or(false));
+
+        let cli = cli_from(&["firehyve", "--priv-drop", "guest"]);
+        assert_eq!(cli.priv_drop, Some(true));
+        assert!(cli.priv_drop_or(false));
+
+        let cli = cli_from(&["rshyve", "--priv-drop=false", "guest"]);
+        assert_eq!(cli.priv_drop, Some(false));
+        assert!(!cli.priv_drop_or(true));
+
+        // The brand's argv ends with the VM name, so the bare flag
+        // must not take it as a value.
+        let cli = cli_from(&["firehyve", "--priv-drop=true", "guest"]);
+        assert_eq!(cli.vm_name, "guest");
+        assert_eq!(cli.priv_drop, Some(true));
+    }
+
+    #[test]
+    fn run_as_takes_both_ids_or_neither() {
+        let cli = cli_from(&["firehyve", "guest"]);
+        assert_eq!(
+            cli.run_as_or(Some((8123, 8123))).unwrap(),
+            Some((8123, 8123))
+        );
+        assert_eq!(cli.run_as_or(None).unwrap(), None);
+
+        let cli = cli_from(&[
+            "firehyve",
+            "--run-as-uid",
+            "5000",
+            "--run-as-gid",
+            "5001",
+            "guest",
+        ]);
+        assert_eq!(
+            cli.run_as_or(Some((8123, 8123))).unwrap(),
+            Some((5000, 5001))
+        );
+
+        let cli = cli_from(&["firehyve", "--run-as-uid", "5000", "guest"]);
+        let err = cli.run_as_or(None).expect_err("half an identity");
+        assert!(err.to_string().contains("both or neither"), "{err}");
+    }
+
+    /// A drop to root drops nothing, and the default must not be able
+    /// to smuggle one in either.
+    #[test]
+    fn run_as_root_is_refused() {
+        let cli = cli_from(&[
+            "firehyve",
+            "--run-as-uid",
+            "0",
+            "--run-as-gid",
+            "0",
+            "guest",
+        ]);
+        assert!(cli.run_as_or(None).is_err());
+        let cli = cli_from(&["firehyve", "guest"]);
+        assert!(cli.run_as_or(Some((0, 8123))).is_err());
+    }
+
+    #[test]
     fn parse_named_uses_the_binary_name() {
         let cli = Cli::try_parse_named(
             "firehyve",
@@ -1064,5 +1260,64 @@ mod tests {
             cli_from(&["rshyve", "guest"]).kernel_cmdline().unwrap(),
             None
         );
+    }
+
+    const UUID: &str = "3b2f6a1c-8d4e-4f0a-9b1c-2d3e4f5a6b7c";
+
+    #[test]
+    fn nvme_disks_are_named_after_the_uuid() {
+        // The brand passes the zone's UUID, which a migration keeps.
+        let cli = cli_from(&["rshyve", "-U", UUID, "SYSbhyve-5"]);
+        assert_eq!(cli.nvme_identity_name(), UUID);
+    }
+
+    /// The disk names hash the UUID's text, so one UUID written two
+    /// ways must give one text.
+    #[test]
+    fn the_uuid_is_kept_in_its_canonical_form() {
+        for given in [
+            "3B2F6A1C-8D4E-4F0A-9B1C-2D3E4F5A6B7C",
+            "3b2f6a1c8d4e4f0a9b1c2d3e4f5a6b7c",
+            "{3b2f6a1c-8d4e-4f0a-9b1c-2d3e4f5a6b7c}",
+        ] {
+            let cli = cli_from(&["rshyve", "-U", given, "guest"]);
+            assert_eq!(cli.uuid.as_deref(), Some(UUID), "{given}");
+            assert_eq!(cli.nvme_identity_name(), UUID, "{given}");
+        }
+    }
+
+    /// C bhyve refuses a `-U` that is not a UUID, and SMBIOS would
+    /// otherwise report a nil one.
+    #[test]
+    fn a_uuid_that_is_not_one_is_refused() {
+        for given in ["", "SYSbhyve-5", "3b2f6a1c-8d4e-4f0a-9b1c-2d3e4f5a6b7"] {
+            let parsed = Cli::try_parse_named(
+                "rshyve",
+                ["rshyve", "-U", given, "guest"],
+            );
+            assert!(parsed.is_err(), "{given}");
+        }
+    }
+
+    #[test]
+    fn nvme_disks_without_a_uuid_are_named_after_the_vm() {
+        let cli = cli_from(&["rshyve", "SYSbhyve-5"]);
+        assert_eq!(cli.nvme_identity_name(), "SYSbhyve-5");
+    }
+
+    /// C bhyve's names come from the host-local VM name, so there is no
+    /// way back to them: an `nvme.` key is a key of someone else's.
+    #[test]
+    fn no_option_names_nvme_disks_after_the_vm() {
+        let cli = cli_from(&[
+            "rshyve",
+            "-U",
+            UUID,
+            "-o",
+            "nvme.identity=bhyve",
+            "SYSbhyve-5",
+        ]);
+        cli.check_hotplug_options().expect("not a hotplug key");
+        assert_eq!(cli.nvme_identity_name(), UUID);
     }
 }
