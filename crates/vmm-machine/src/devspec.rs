@@ -76,7 +76,7 @@ pub fn split(spec: &str) -> anyhow::Result<(Bdf, &str, &str)> {
 }
 
 /// Parse a virtio-blk or nvme config:
-/// `path[,nodelete][,ro][,sectorsize=N][,num-queues=N]`.
+/// `path[,nodelete][,ro][,sectorsize=N][,num-queues=N][,ser=S|,serial=S]`.
 ///
 /// Unknown options are ignored so an older binary still boots a config
 /// written for a newer one. A path cannot contain a comma, so the split
@@ -84,6 +84,8 @@ pub fn split(spec: &str) -> anyhow::Result<(Bdf, &str, &str)> {
 pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
     let mut opts = VirtioBlockOpts::default();
     let mut path = config;
+    // C bhyve's virtio-blk reads `serial=` before `ser=`.
+    let mut ser = None;
 
     if let Some(comma) = config.find(',') {
         path = &config[..comma];
@@ -105,28 +107,78 @@ pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
                         }
                     }
                 }
+                s if s.starts_with("serial=") => {
+                    opts.serial = Some(s["serial=".len()..].to_string());
+                }
+                s if s.starts_with("ser=") => {
+                    ser = Some(s["ser=".len()..].to_string());
+                }
                 _ => {}
             }
         }
     }
+    opts.serial = opts.serial.or(ser);
 
     (path, opts)
 }
 
-/// Split a viona config into the VNIC name and the promiscphys flag.
+/// What a viona config asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VionaSpec<'a> {
+    pub vnic: &'a str,
+    /// Physical promiscuous mode, which a zone with MAC spoofing
+    /// allowed needs.
+    pub promiscphys: bool,
+    /// `qpair=N`, the queue pairs to offer the guest. `None` leaves
+    /// the count to the binary.
+    pub qpair: Option<u16>,
+}
+
+/// Split a viona config into the VNIC name and its options.
 ///
-/// promiscphys puts the VNIC in physical promiscuous mode, which a zone
-/// with MAC spoofing allowed needs.
-pub fn parse_viona_config(config: &str) -> (&str, bool) {
-    match config.find(',') {
-        Some(comma) => {
-            let promisc = config[comma + 1..]
-                .split(',')
-                .any(|o| o == "promiscphys" || o == "promiscphys=true");
-            (&config[..comma], promisc)
+/// An option this VMM does not have is passed over, as before. A
+/// `qpair` that is not a count is refused, because the guest would
+/// otherwise get a queue layout the operator did not ask for.
+pub fn parse_viona_config(config: &str) -> anyhow::Result<VionaSpec<'_>> {
+    let mut fields = config.split(',');
+    let mut spec = VionaSpec {
+        vnic: fields.next().unwrap_or(config),
+        promiscphys: false,
+        qpair: None,
+    };
+    for opt in fields {
+        match opt.split_once('=') {
+            None if opt == "promiscphys" => spec.promiscphys = true,
+            Some(("promiscphys", "true")) => spec.promiscphys = true,
+            Some(("qpair", n)) => {
+                let pairs: u16 = n.parse().map_err(|_| {
+                    anyhow::anyhow!("viona qpair '{n}' is not a count")
+                })?;
+                anyhow::ensure!(pairs >= 1, "viona qpair must be 1 or more");
+                spec.qpair = Some(pairs);
+            }
+            _ => {}
         }
-        None => (config, false),
     }
+    Ok(spec)
+}
+
+/// Parse a virtio-net-tap config: `path,mac=aa:bb:cc:dd:ee:ff`.
+pub fn parse_tap_config(config: &str) -> anyhow::Result<(PathBuf, [u8; 6])> {
+    let mut fields = config.split(',');
+    let path = fields.next().unwrap_or("");
+    anyhow::ensure!(!path.is_empty(), "virtio-net-tap requires a tap path");
+    let mut mac = None;
+    for opt in fields.filter(|o| !o.is_empty()) {
+        if let Some(v) = opt.strip_prefix("mac=") {
+            mac = Some(vmm_virtio::tap::parse_mac(v)?);
+        } else {
+            anyhow::bail!("virtio-net-tap: unknown option '{opt}'");
+        }
+    }
+    let mac = mac
+        .ok_or_else(|| anyhow::anyhow!("virtio-net-tap requires mac=<mac>"))?;
+    Ok((PathBuf::from(path), mac))
 }
 
 /// Parse a virtio-console config, which is a socket path and nothing
@@ -247,6 +299,195 @@ pub fn parse_ahci_cd_path(config: &str) -> anyhow::Result<&str> {
     Ok(path)
 }
 
+/// What an `nvme` spec names.
+#[derive(Debug, Clone)]
+pub enum NvmeSpec<'a> {
+    /// A disk file or zvol, in the virtio-blk grammar.
+    File(&'a str, VirtioBlockOpts, NvmeIdentOpts),
+    /// A MantaBlock volume, reached through the engine on this CN.
+    MantaBlock(MantaBlockOpts),
+}
+
+/// C bhyve's `ser=` and `eui64=`. `ser=` replaces the serial number a
+/// controller would report for its address; `eui64=` reports that
+/// EUI-64 in place of the NGUID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NvmeIdentOpts {
+    pub serial: Option<String>,
+    /// Never 0: C bhyve takes `eui64=0` as no value.
+    pub eui64: Option<u64>,
+}
+
+/// An NVMe namespace on a MantaBlock volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MantaBlockOpts {
+    /// The engine's Unix socket for the volume.
+    pub socket: PathBuf,
+    pub volume: uuid::Uuid,
+    /// Take an engine whose writes are not durable when they complete.
+    pub allow_volatile: bool,
+    /// How long a completion thread polls before it sleeps, in µs.
+    pub spin_us: Option<u32>,
+    /// The ring shape the guest saw on the migration source, in the
+    /// text form of `vmm_mantablock::RingShape`. A destination builds
+    /// the disk from it and attaches only after the commit.
+    pub ring_shape: Option<String>,
+    pub ident: NvmeIdentOpts,
+}
+
+/// More would keep a CPU busy for little gain.
+const MAX_SPIN_US: u32 = 10_000;
+
+const MANTABLOCK_KEYS: [&str; 5] = [
+    "mantablock=",
+    "volume=",
+    "allow-volatile",
+    "spin-us=",
+    "ring-shape=",
+];
+
+/// Parse an nvme config: `path[,blk options]`, or
+/// `mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>]`
+/// `[,ring-shape=<shape>]`. Either takes `[,ser=<serial>][,eui64=<n>]`.
+///
+/// The MantaBlock form is new, so an unknown option there is an error.
+pub fn parse_nvme_config(config: &str) -> anyhow::Result<NvmeSpec<'_>> {
+    anyhow::ensure!(!config.is_empty(), "nvme requires a disk path");
+    if config.starts_with("mantablock=") {
+        return parse_mantablock_config(config).map(NvmeSpec::MantaBlock);
+    }
+    // The file grammar ignores unknown options. Without this check a
+    // misplaced ring option would boot the guest on the file instead.
+    if let Some(opt) = config
+        .split(',')
+        .skip(1)
+        .find(|o| MANTABLOCK_KEYS.iter().any(|k| o.starts_with(k)))
+    {
+        anyhow::bail!("nvme: '{opt}' needs mantablock=<socket> first");
+    }
+    let (path, opts) = parse_blk_config(config);
+    let mut ident = NvmeIdentOpts::default();
+    for opt in config.split(',').skip(1) {
+        nvme_ident_opt(&mut ident, opt)?;
+    }
+    Ok(NvmeSpec::File(path, opts, ident.finish()))
+}
+
+/// Take `opt` into `ident` if it is `ser=` or `eui64=`, and say whether
+/// it was.
+fn nvme_ident_opt(
+    ident: &mut NvmeIdentOpts,
+    opt: &str,
+) -> anyhow::Result<bool> {
+    if let Some(v) = opt.strip_prefix("ser=") {
+        anyhow::ensure!(ident.serial.is_none(), "nvme: ser= given twice");
+        ident.serial = Some(v.to_string());
+    } else if let Some(v) = opt.strip_prefix("eui64=") {
+        anyhow::ensure!(ident.eui64.is_none(), "nvme: eui64= given twice");
+        let eui64 = parse_c_u64(v).ok_or_else(|| {
+            anyhow::anyhow!("nvme: eui64= takes a 64-bit number, got '{v}'")
+        })?;
+        ident.eui64 = Some(eui64);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+impl NvmeIdentOpts {
+    /// A repeat of `eui64=0` is still a repeat, so zero is dropped only
+    /// once every option is read.
+    fn finish(mut self) -> Self {
+        self.eui64 = self.eui64.filter(|&v| v != 0);
+        self
+    }
+}
+
+/// A number the way `strtoull(text, NULL, 0)` reads it: `0x` is hex, a
+/// leading `0` octal, anything else decimal. Unlike strtoull, trailing
+/// text, a sign or white space is refused rather than ignored.
+fn parse_c_u64(text: &str) -> Option<u64> {
+    let (digits, radix) = if let Some(hex) =
+        text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (&text[1..], 8)
+    } else {
+        (text, 10)
+    };
+    let all_digits =
+        !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix));
+    all_digits
+        .then(|| u64::from_str_radix(digits, radix).ok())
+        .flatten()
+}
+
+fn parse_mantablock_config(config: &str) -> anyhow::Result<MantaBlockOpts> {
+    let mut socket: Option<PathBuf> = None;
+    let mut volume: Option<uuid::Uuid> = None;
+    let mut allow_volatile = false;
+    let mut spin_us: Option<u32> = None;
+    let mut ring_shape: Option<String> = None;
+    let mut ident = NvmeIdentOpts::default();
+    for opt in config.split(',') {
+        if opt.is_empty() {
+            anyhow::bail!("nvme: an empty mantablock option in '{config}'");
+        } else if let Some(v) = opt.strip_prefix("mantablock=") {
+            anyhow::ensure!(socket.is_none(), "nvme: mantablock= given twice");
+            let path = PathBuf::from(v);
+            // A relative path would resolve against the cwd of rshyve,
+            // which the zone sets, not the operator.
+            anyhow::ensure!(
+                path.is_absolute(),
+                "nvme: mantablock= needs an absolute socket path, got '{v}'"
+            );
+            socket = Some(path);
+        } else if let Some(v) = opt.strip_prefix("volume=") {
+            anyhow::ensure!(volume.is_none(), "nvme: volume= given twice");
+            let id = uuid::Uuid::parse_str(v)
+                .map_err(|_| anyhow::anyhow!("nvme: bad volume '{v}'"))?;
+            anyhow::ensure!(!id.is_nil(), "nvme: the nil volume is not one");
+            volume = Some(id);
+        } else if opt == "allow-volatile" {
+            allow_volatile = true;
+        } else if let Some(v) = opt.strip_prefix("spin-us=") {
+            anyhow::ensure!(spin_us.is_none(), "nvme: spin-us= given twice");
+            let n = v
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= MAX_SPIN_US)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "nvme: spin-us= takes 0 to {MAX_SPIN_US}, got '{v}'"
+                    )
+                })?;
+            spin_us = Some(n);
+        } else if let Some(v) = opt.strip_prefix("ring-shape=") {
+            anyhow::ensure!(
+                ring_shape.is_none(),
+                "nvme: ring-shape= given twice"
+            );
+            anyhow::ensure!(!v.is_empty(), "nvme: an empty ring-shape=");
+            ring_shape = Some(v.to_string());
+        } else if !nvme_ident_opt(&mut ident, opt)? {
+            anyhow::bail!("nvme: unknown mantablock option '{opt}'");
+        }
+    }
+    Ok(MantaBlockOpts {
+        socket: socket.ok_or_else(|| {
+            anyhow::anyhow!("nvme requires mantablock=<socket>")
+        })?,
+        volume: volume.ok_or_else(|| {
+            anyhow::anyhow!("nvme: mantablock= requires volume=<uuid>")
+        })?,
+        allow_volatile,
+        spin_us,
+        ring_shape,
+        ident: ident.finish(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use vmm_virtio::fs::FS_QUEUE_SIZE_DEFAULT;
@@ -297,6 +538,22 @@ mod tests {
         assert_eq!(opts.num_queues, Some(2));
     }
 
+    /// C bhyve's virtio-blk takes `serial=` and `ser=`, and `serial=`
+    /// wins wherever it stands.
+    #[test]
+    fn blk_config_takes_a_serial() {
+        let (_, opts) = parse_blk_config("/d.img");
+        assert_eq!(opts.serial, None);
+        let (path, opts) = parse_blk_config("/d.img,ser=disk0,ro");
+        assert_eq!(path, "/d.img");
+        assert!(opts.read_only);
+        assert_eq!(opts.serial.as_deref(), Some("disk0"));
+        let (_, opts) = parse_blk_config("/d.img,serial=a,ser=b");
+        assert_eq!(opts.serial.as_deref(), Some("a"));
+        let (_, opts) = parse_blk_config("/d.img,ser=b,serial=a");
+        assert_eq!(opts.serial.as_deref(), Some("a"));
+    }
+
     #[test]
     fn blk_config_rejects_out_of_range_values() {
         // Values outside the accepted range leave the defaults in place
@@ -309,14 +566,31 @@ mod tests {
 
     #[test]
     fn viona_config_splits_name_and_promisc() {
-        assert_eq!(parse_viona_config("vnic0"), ("vnic0", false));
-        assert_eq!(parse_viona_config("vnic0,promiscphys"), ("vnic0", true));
-        assert_eq!(
-            parse_viona_config("vnic0,promiscphys=true"),
-            ("vnic0", true)
-        );
+        let parse = |config| {
+            let spec = parse_viona_config(config).expect("a valid config");
+            (spec.vnic, spec.promiscphys)
+        };
+        assert_eq!(parse("vnic0"), ("vnic0", false));
+        assert_eq!(parse("vnic0,promiscphys"), ("vnic0", true));
+        assert_eq!(parse("vnic0,promiscphys=true"), ("vnic0", true));
         // An unknown option must not turn promiscuous mode on.
-        assert_eq!(parse_viona_config("vnic0,mtu=9000"), ("vnic0", false));
+        assert_eq!(parse("vnic0,mtu=9000"), ("vnic0", false));
+    }
+
+    #[test]
+    fn viona_config_takes_a_queue_pair_count() {
+        let qpair = |config| parse_viona_config(config).map(|s| s.qpair);
+        assert_eq!(qpair("vnic0").expect("no count"), None);
+        assert_eq!(qpair("vnic0,qpair=4").expect("a count"), Some(4));
+        assert_eq!(
+            qpair("vnic0,promiscphys,qpair=1").expect("a count"),
+            Some(1)
+        );
+        // A count the guest cannot have must not fall back to the
+        // default in silence.
+        assert!(qpair("vnic0,qpair=0").is_err());
+        assert!(qpair("vnic0,qpair=four").is_err());
+        assert!(qpair("vnic0,qpair=").is_err());
     }
 
     #[test]
@@ -337,6 +611,22 @@ mod tests {
             parse_console_config("/tmp/c.sock").expect("path"),
             "/tmp/c.sock"
         );
+    }
+
+    #[test]
+    fn tap_config_needs_a_path_and_a_mac() {
+        let (path, mac) =
+            parse_tap_config("/dev/tap3,mac=02:00:00:00:00:01").expect("ok");
+        assert_eq!(path, PathBuf::from("/dev/tap3"));
+        assert_eq!(mac, [2, 0, 0, 0, 0, 1]);
+        for bad in [
+            "",
+            "/dev/tap3",
+            ",mac=02:00:00:00:00:01",
+            "/dev/tap3,mac=02:00:00:00:00:01,promisc",
+        ] {
+            assert!(parse_tap_config(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -426,5 +716,151 @@ mod tests {
         let error = parse_ahci_cd_path("/x.iso,rw").unwrap_err();
         assert_eq!(error.to_string(), "ahci-cd takes no options, got 'rw'");
         assert_eq!(parse_ahci_cd_path("/x.iso").expect("path"), "/x.iso");
+    }
+
+    const VOL: &str = "6c1e3b8e-2f43-4d0c-9a51-3f0f5b0d8a11";
+
+    #[test]
+    fn nvme_with_a_path_is_the_file_disk_it_always_was() {
+        let spec =
+            parse_nvme_config("/dev/zvol/rdsk/tank/d0,ro,bogus").expect("file");
+        let NvmeSpec::File(path, opts, _) = spec else {
+            panic!("not the file form: {spec:?}");
+        };
+        assert_eq!(path, "/dev/zvol/rdsk/tank/d0");
+        assert!(opts.read_only);
+        let error = parse_nvme_config("").unwrap_err();
+        assert_eq!(error.to_string(), "nvme requires a disk path");
+    }
+
+    #[test]
+    fn a_ring_option_after_a_path_is_refused() {
+        for opt in ["mantablock=/s", "volume=x", "allow-volatile"] {
+            let error = parse_nvme_config(&format!("/disk,{opt}")).unwrap_err();
+            assert!(error.to_string().contains(opt), "{error}");
+        }
+    }
+
+    #[test]
+    fn nvme_on_a_mantablock_volume() {
+        let config = format!("mantablock=/var/run/mb/{VOL}.sock,volume={VOL}");
+        let spec = parse_nvme_config(&config).expect("ring");
+        let NvmeSpec::MantaBlock(opts) = spec else {
+            panic!("not the ring form: {spec:?}");
+        };
+        assert_eq!(
+            opts.socket,
+            PathBuf::from(format!("/var/run/mb/{VOL}.sock"))
+        );
+        assert_eq!(opts.volume.to_string(), VOL);
+        assert!(!opts.allow_volatile);
+        assert_eq!(opts.spin_us, None);
+
+        let config =
+            format!("mantablock=/s,volume={VOL},allow-volatile,spin-us=0");
+        let spec = parse_nvme_config(&config).expect("ring");
+        assert!(matches!(
+            spec,
+            NvmeSpec::MantaBlock(MantaBlockOpts {
+                allow_volatile: true,
+                spin_us: Some(0),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_mantablock_spec_is_strict() {
+        let bad = [
+            ("mantablock=/s".to_string(), "requires volume="),
+            ("mantablock=s,volume=x".to_string(), "absolute"),
+            (format!("mantablock=/s,volume={VOL},ro"), "unknown"),
+            ("mantablock=/s,volume=nope".to_string(), "bad volume"),
+            (
+                "mantablock=/s,volume=00000000-0000-0000-0000-000000000000"
+                    .to_string(),
+                "nil",
+            ),
+            (format!("mantablock=/s,volume={VOL},volume={VOL}"), "twice"),
+            (format!("mantablock=/s,mantablock=/t,volume={VOL}"), "twice"),
+            (format!("mantablock=/s,volume={VOL},spin-us=10001"), "0 to"),
+            (format!("mantablock=/s,volume={VOL},spin-us=-1"), "0 to"),
+            (
+                format!("mantablock=/s,volume={VOL},spin-us=5,spin-us=5"),
+                "twice",
+            ),
+            (format!("mantablock=/s,,volume={VOL}"), "empty"),
+            (format!("mantablock=/s,volume={VOL},"), "empty"),
+        ];
+        for (config, why) in bad {
+            let error = parse_nvme_config(&config).unwrap_err().to_string();
+            assert!(error.contains(why), "{config}: {error}");
+        }
+    }
+    #[test]
+    fn nvme_takes_c_bhyve_s_serial_and_eui64() {
+        let spec =
+            parse_nvme_config("/d,ro,ser=disk0,eui64=0x589cfc2000000001")
+                .expect("file");
+        let NvmeSpec::File(path, opts, ident) = spec else {
+            panic!("not the file form: {spec:?}");
+        };
+        assert_eq!(path, "/d");
+        assert!(opts.read_only);
+        assert_eq!(ident.serial.as_deref(), Some("disk0"));
+        assert_eq!(ident.eui64, Some(0x589c_fc20_0000_0001));
+
+        let config = format!("mantablock=/s,volume={VOL},ser=a,eui64=17");
+        let NvmeSpec::MantaBlock(opts) =
+            parse_nvme_config(&config).expect("ring")
+        else {
+            panic!("not the ring form");
+        };
+        assert_eq!(
+            opts.ident,
+            NvmeIdentOpts {
+                serial: Some("a".into()),
+                eui64: Some(17),
+            }
+        );
+    }
+
+    /// strtoull(value, NULL, 0), as C bhyve reads `eui64=`.
+    #[test]
+    fn an_eui64_is_read_in_c_s_bases() {
+        for (text, want) in [
+            ("0x10", Some(16)),
+            ("0X10", Some(16)),
+            ("010", Some(8)),
+            ("10", Some(10)),
+            ("0", None),
+            ("0x0", None),
+        ] {
+            let config = format!("/d,eui64={text}");
+            let spec = parse_nvme_config(&config).expect("file");
+            let NvmeSpec::File(_, _, ident) = spec else {
+                panic!("not the file form");
+            };
+            assert_eq!(ident.eui64, want, "{text}");
+        }
+    }
+
+    /// An identity the guest names its disks by is not a value to
+    /// guess at.
+    #[test]
+    fn a_bad_or_repeated_identity_option_is_refused() {
+        for config in [
+            "/d,eui64=".to_string(),
+            "/d,eui64=0x".to_string(),
+            "/d,eui64=nope".to_string(),
+            "/d,eui64=089".to_string(),
+            "/d,eui64=0x10000000000000000".to_string(),
+            "/d,ser=a,ser=b".to_string(),
+            "/d,eui64=1,eui64=2".to_string(),
+            format!("mantablock=/s,volume={VOL},eui64=nope"),
+            format!("mantablock=/s,volume={VOL},ser=a,ser=b"),
+        ] {
+            assert!(parse_nvme_config(&config).is_err(), "{config}");
+        }
     }
 }

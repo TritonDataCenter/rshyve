@@ -5,7 +5,7 @@
 //! rshyve: a Rust bhyve VMM with live migration support.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -17,9 +17,11 @@ use vmm_boot::direct;
 use vmm_config::Cli;
 use vmm_core::machine::Machine;
 use vmm_core::msr::MsrHandler;
+use vmm_core::unixsock::peercred::{install_policy, ListenerOwner, PeerPolicy};
 use vmm_devices::InputBroker;
+use vmm_machine::privilege::{OpenWitness, PrivPlan, RunAs};
 use vmm_machine::{
-    DeviceRegistry, HotplugEngine, HotplugEngines, RegisteredDevice,
+    devspec, DeviceRegistry, HotplugEngine, HotplugEngines, RegisteredDevice,
     RunOutcome, VcpuSetup,
 };
 
@@ -32,15 +34,16 @@ mod input;
 mod mdata;
 mod msix;
 mod pcidev;
-mod peercred;
+mod platform;
 mod reboot;
-mod secret;
+mod ringcfg;
 mod serial;
 mod varstore;
 
 use create::{create_machine, MachineCreation};
 use input::setup_ps2;
 use reboot::reexec_for_reboot;
+use vmm_machine::secret;
 
 /// Kernel command line used when neither `--cmdline` nor
 /// `--cmdline-base64` is given. It names `ttyS0`, which is why COM1 is
@@ -113,19 +116,62 @@ fn migrate_devices(
         .collect()
 }
 
+/// The fault-injection device, when a lab flag asks for it. Only a
+/// build with the `migrate-test-faults` feature has it; a release build
+/// refuses the flags.
+fn test_fault_device(
+    cli: &Cli,
+    log: &Logger,
+) -> anyhow::Result<Option<Arc<dyn vmm_devices::Lifecycle>>> {
+    let (exports, imports) =
+        (cli.migrate_test_fail_exports, cli.migrate_test_fail_imports);
+    if exports.is_none() && imports.is_none() {
+        return Ok(None);
+    }
+    if !cfg!(any(test, feature = "migrate-test-faults")) {
+        anyhow::bail!(
+            "--migrate-test-fail-* needs a build with the \
+             migrate-test-faults feature"
+        );
+    }
+    Ok(Some(vmm_devices::testdev::MigrateFault::new(
+        exports.unwrap_or(0),
+        imports.unwrap_or(0),
+        log,
+    )))
+}
+
+/// The spec check in pcidev already refused these. This one reads the
+/// devices themselves, so a driver that check does not know about is
+/// refused too.
+fn refuse_unmigratable_devices(
+    registry: &DeviceRegistry,
+) -> anyhow::Result<()> {
+    match control::device_blockers(registry) {
+        Some(why) => anyhow::bail!(why),
+        None => Ok(()),
+    }
+}
+
 /// Handle migration destination mode: activate vCPUs, take a migration
 /// connection, and import VM state from the source.
+#[allow(clippy::too_many_arguments)]
 fn run_migration_destination(
     machine: &Machine,
     listen_addr: &str,
+    control_socket: Option<&Path>,
+    attach_budget: std::time::Duration,
+    allow_unproven: bool,
     num_cpus: u32,
     mem_size: usize,
     registry: &DeviceRegistry,
     cpu_baseline: vmm_core::cpuid::CpuBaseline,
     hyperv: Option<Arc<vmm_hyperv::HyperV>>,
     log: &Logger,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<control::ControlListener>> {
     info!(log, "migration destination mode"; "listen" => listen_addr);
+
+    refuse_unmigratable_devices(registry)?;
 
     // Activate and reset vCPUs. The reset initializes the VMCS/VMCB
     // host-state fields. The migration import then overwrites the
@@ -139,12 +185,15 @@ fn run_migration_destination(
     }
 
     let devices = migrate_devices(registry);
+    let platform = platform::devices(registry);
     let config = vmm_migrate::destination::DestConfig {
         num_cpus,
         mem_size: mem_size as u64,
         cpu_baseline,
         devices: devices.iter().map(|(ident, _)| ident.clone()).collect(),
+        platform: platform.iter().map(|(ident, _)| ident.clone()).collect(),
         deadlines: vmm_migrate::wire::Deadlines::default(),
+        hyperv: hyperv.is_some(),
         // The control socket's migrate-dest carries the override. A VM
         // started this way has no operator to ask mid-migration.
         allow_cpu_feature_mismatch: false,
@@ -153,6 +202,12 @@ fn run_migration_destination(
     let by_bdf = devices.clone();
     let for_resume: Vec<Arc<dyn vmm_devices::Lifecycle>> =
         registry.lifecycle_devices();
+    let for_attach = for_resume.clone();
+    // Set before the attach failure returns, so the import status stops
+    // saying the import holds the guest before this process exits.
+    let attach_gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gave_up = Arc::clone(&attach_gave_up);
+    let (pause_vm, resume_vm) = vmm_migrate::hdl_pause_hooks(machine.hdl());
     let hooks = vmm_migrate::destination::DestHooks {
         restore: Box::new(move |bdf, state| {
             let device = by_bdf
@@ -164,7 +219,27 @@ fn run_migration_destination(
                         "no device at {bdf}"
                     ))
                 })?;
-            device.restore_migrate_state(state)
+            vmm_devices::lifecycle::restore_migrate_payload(
+                device.as_ref(),
+                state,
+            )
+        }),
+        restore_platform: Box::new(move |id, state| {
+            platform::restore(&platform, id, state)
+        }),
+        // The budget runs from the commit, not from the start.
+        attach: Box::new(move || {
+            let how = vmm_devices::lifecycle::BackingAttach {
+                until: std::time::Instant::now() + attach_budget,
+                allow_unproven,
+            };
+            for dev in for_attach.iter().filter(|d| !d.backing_attached()) {
+                if let Err(e) = dev.attach_backing(&how) {
+                    gave_up.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(format!("{}: {e}", dev.type_name()));
+                }
+            }
+            Ok(())
         }),
         resume: Box::new(move || {
             for dev in &for_resume {
@@ -181,6 +256,10 @@ fn run_migration_destination(
             // gone. A mismatch, not a silent drop.
             None => false,
         }),
+        pause_vm,
+        resume_vm,
+        // No control plane exists yet to cancel this import.
+        gate: Box::new(vmm_migrate::NoStop),
     };
 
     let status = Arc::new(std::sync::Mutex::new(
@@ -189,9 +268,39 @@ fn run_migration_destination(
     let memctx = vmm_core::mem::MemCtx::new(machine.physmap().clone());
     let hdl = machine.hdl().clone();
 
-    // One driver serves both stream kinds. Only a Unix socket works
-    // inside a bhyve zone, where /dev/poll is unavailable. The GZ agent
-    // bridges it to the peer.
+    // Held until the import returns; the full control socket binds the
+    // same path once the guest runs.
+    let import_status = match control_socket {
+        Some(path) => {
+            let phase = Arc::clone(&status);
+            Some(
+                control::spawn_import_status(
+                    path,
+                    move || {
+                        if attach_gave_up
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return vmm_migrate::MigrationPhase::Error;
+                        }
+                        phase
+                            .lock()
+                            .map_or(vmm_migrate::MigrationPhase::Error, |s| {
+                                s.phase
+                            })
+                    },
+                    log.clone(),
+                )
+                .with_context(|| {
+                    format!("serve the import status at {}", path.display())
+                })?,
+            )
+        }
+        None => None,
+    };
+
+    // One driver over either stream. A Unix socket is the only kind
+    // that works inside a bhyve zone, where /dev/poll is unavailable;
+    // the GZ agent bridges it to the peer.
     if listen_addr.starts_with('/') || listen_addr.ends_with(".sock") {
         let stream = connect_migration_socket(listen_addr, log)?;
         vmm_migrate::destination::run_destination(
@@ -215,7 +324,12 @@ fn run_migration_destination(
     // The interrupt kick happens after the vCPU threads are spawned:
     // one injected before the spawn is lost.
     info!(log, "migration import complete, starting vCPUs");
-    Ok(())
+    // Its thread takes up to a few hundred ms to see the stop, and the
+    // guest is still paused: the caller waits for it after the vCPUs run.
+    if let Some(l) = &import_status {
+        l.stop();
+    }
+    Ok(import_status)
 }
 
 /// Connect to the agent's socket, waiting for it to appear.
@@ -296,14 +410,141 @@ fn spawn_control_socket(
 /// What `run` hands `main`.
 ///
 /// The hot-added specs travel with the outcome because only `run` can
+/// rshyve keeps its inherited privileges unless told otherwise: the
+/// control socket, migration and the vTPM all open host files after
+/// start, and the drop would break them.
+const PRIV_DROP_DEFAULT: bool = false;
+
+/// The privilege lock rshyve was asked for, checked against the
+/// features the lock would break.
+#[derive(Debug, PartialEq, Eq)]
+struct PrivRequest {
+    drop: bool,
+    run_as: Option<RunAs>,
+}
+
+/// Read `--priv-drop` and refuse it beside a feature that opens host
+/// files after start. Pure, so the rule is testable without a VM.
+fn priv_request(cli: &Cli) -> anyhow::Result<PrivRequest> {
+    let drop = cli.priv_drop_or(PRIV_DROP_DEFAULT);
+    if !drop {
+        anyhow::ensure!(
+            cli.run_as_uid.is_none() && cli.run_as_gid.is_none(),
+            "--run-as-uid and --run-as-gid need --priv-drop"
+        );
+        return Ok(PrivRequest { drop, run_as: None });
+    }
+    // virtio-fs serves FUSE from this process and opens host files for
+    // the life of the VM, which the floor has no file_write for.
+    // firehyve refuses the same combination.
+    if let Some(spec) = cli
+        .pci_slot
+        .iter()
+        .find(|spec| devspec::parts(spec).driver == "virtio-fs")
+    {
+        anyhow::bail!(
+            "virtio-fs cannot run under the privilege lock; remove '-s {spec}'"
+        );
+    }
+    // A MantaBlock disk connects to the engine socket again after an
+    // engine restart, and a connect needs file_write.
+    if let Some(spec) = cli.pci_slot.iter().find(|spec| {
+        let parts = devspec::parts(spec);
+        parts.driver == "nvme"
+            && parts
+                .config
+                .split(',')
+                .any(|field| field.trim().starts_with("mantablock="))
+    }) {
+        anyhow::bail!(
+            "a MantaBlock disk cannot run under the privilege lock; \
+             remove '-s {spec}'"
+        );
+    }
+    let blockers: Vec<&str> = [
+        ("--control-socket", cli.control_socket.is_some()),
+        ("--migrate-listen", cli.migrate_listen.is_some()),
+        ("--vtpm", cli.vtpm),
+        ("--mdata-root-pw-file", cli.mdata_root_pw_file.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, set)| set.then_some(flag))
+    .collect();
+    anyhow::ensure!(
+        blockers.is_empty(),
+        "--priv-drop cannot be combined with {}: each opens host files \
+         after the lock",
+        blockers.join(", ")
+    );
+    let run_as = cli.run_as_or(None)?.map(|(uid, gid)| RunAs { uid, gid });
+    Ok(PrivRequest { drop, run_as })
+}
+
+/// Refuse the flags only firehyve reads, which would otherwise be
+/// parsed here and do nothing.
+fn refuse_firehyve_flags(cli: &Cli) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cli.display.is_none(),
+        "rshyve does not support --display; it is firehyve only. Use \
+         -s <slot>,virtio-gpu,... with an xhci tablet"
+    );
+    anyhow::ensure!(
+        cli.restore.is_none(),
+        "rshyve does not support --restore; snapshots are firehyve only"
+    );
+    Ok(())
+}
+
+/// What the argv attached, for the lock's open-device witness.
+fn witness_ids(specs: &[String]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|spec| {
+            // The same grammar the attachment parser reads, which trims
+            // the driver. An untrimmed compare here would put the
+            // chipset of `-s "0, hostbridge"` into the witness, and the
+            // lock would then refuse to start a VM whose argv is legal.
+            !matches!(devspec::parts(spec).driver, "hostbridge" | "lpc" | "")
+        })
+        .map(|spec| devspec::device_id(spec))
+        .collect()
+}
+
 /// see the registry, and only `main` has argv to rebuild.
 struct RunResult {
     outcome: RunOutcome,
     /// `-s` specs for the devices an operator added while the VM ran.
     hotplug_specs: Vec<String>,
+    /// Whether the privilege lock ran. A locked process has no
+    /// `proc_exec`, so the reboot path must not try to re-exec itself.
+    locked: bool,
 }
 
 fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
+    refuse_firehyve_flags(&cli)?;
+    // The inherited set is read before any device opens; the lock runs
+    // after the last one. Off by default here, and said so.
+    let privilege = priv_request(&cli)?;
+    let plan =
+        if privilege.drop {
+            Some(PrivPlan::begin_from_process().map_err(|e| {
+                anyhow::anyhow!("privilege drop cannot start: {e}")
+            })?)
+        } else {
+            info!(log, "privilege drop: off";
+            "reason" => "rshyve default; pass --priv-drop to lock");
+            None
+        };
+    // Before the first socket is bound, naming the uid the process
+    // ends at.
+    let owner = privilege.run_as.map(|r| ListenerOwner {
+        uid: r.uid,
+        gid: r.gid,
+    });
+    if install_policy(PeerPolicy::for_process(owner)?).is_err() {
+        anyhow::bail!("the peer policy was installed twice");
+    }
+
     // Read once. The MADT slot count, the CPU register file and the
     // hot-add engine all read this, so the guest cannot be told about
     // a slot no engine can fill.
@@ -343,9 +584,9 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     let input = Arc::new(InputBroker::default());
 
     // Phase 4: Serial ports and mdata agent
-    let (_com1, _com2) =
+    let (com1, com2) =
         serial::setup_serial(&machine, &chipset_devs.pic, &cli, log)?;
-    let _ps2 = setup_ps2(
+    let ps2 = setup_ps2(
         &machine,
         &chipset_devs.pic,
         Arc::clone(&timer_pm_devs.suspend_sink),
@@ -354,7 +595,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     );
 
     // Phase 5: fw_cfg, ACPI tables, SMBIOS, E820, boot order
-    let (_fwcfg, acpi_tables) = vmm_machine::setup_fwcfg_and_acpi(
+    let (fwcfg, acpi_tables) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
         num_cpus,
@@ -378,6 +619,28 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // and its migration payload is never asked for.
     vmm_machine::register_pm_devices(&registry, &timer_pm_devs)
         .context("failed to register the PM devices")?;
+    // The same reason for the devices with no PCI address that the
+    // earlier phases built. Their ids are their names on the
+    // migration wire.
+    let lpc: [(&str, Arc<dyn vmm_devices::Lifecycle>); 5] = [
+        ("lpc/com1", com1),
+        ("lpc/com2", com2),
+        ("lpc/ps2", ps2),
+        ("chipset/i440fx", Arc::clone(&chipset_devs.chipset) as _),
+        ("fwcfg", fwcfg),
+    ];
+    for (id, device) in lpc {
+        vmm_machine::register_platform(&registry, id, device)
+            .with_context(|| format!("failed to register {id}"))?;
+    }
+    if let Some(fault) = test_fault_device(&cli, log)? {
+        vmm_machine::register_platform(
+            &registry,
+            vmm_devices::testdev::ID,
+            fault,
+        )
+        .context("failed to register the migration fault device")?;
+    }
 
     if let Some(vs) = varstore.clone() {
         // The firmware phase builds the variable store, so it never
@@ -405,10 +668,16 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     )?;
 
     // Phase 8: vCPU activation (migration or normal)
+    let mut import_status = None;
     if let Some(ref listen_addr) = cli.migrate_listen {
-        run_migration_destination(
+        import_status = run_migration_destination(
             &machine,
             listen_addr,
+            cli.control_socket.as_deref(),
+            std::time::Duration::from_millis(
+                cli.migrate_ring_attach_timeout_ms,
+            ),
+            cli.migrate_allow_unproven_engine,
             num_cpus,
             mem_size,
             &registry,
@@ -440,6 +709,24 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // bhyve calls `mark_provisioned` at the same point in `main`
     // (bhyverun.c).
     vmm_machine::provision::mark_provisioned(log);
+
+    // Phase 8b: lock, when asked. Every device is open and the brand
+    // has its rename.
+    if let Some(plan) = plan.as_ref() {
+        let witness = OpenWitness {
+            vmm_open: true,
+            expected_devices: witness_ids(&cli.pci_slot),
+            present_devices: registry
+                .list()
+                .into_iter()
+                .map(|device| device.id)
+                .collect(),
+        };
+        let report = plan
+            .lock(&witness, privilege.run_as)
+            .map_err(|e| anyhow::anyhow!("privilege drop failed: {e}"))?;
+        info!(log, "privilege drop: on"; "sets" => report.summary());
+    }
 
     // Phase 9: Spawn vCPU threads. The fleet, not the fixed set,
     // because a CPU added later joins the same event channel and the
@@ -513,7 +800,9 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         )?,
     };
 
-    // Phase 12: Control socket
+    // Phase 12: Control socket. The import status thread binds the same
+    // path again when the path changes, so it must be gone first.
+    drop(import_status);
     let control_socket = spawn_control_socket(
         &machine,
         &cli,
@@ -528,6 +817,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
             has_ahci_cd,
             hyperv: hyperv.clone(),
             host_local_state,
+            uuid: cli.uuid.clone(),
         },
         log,
     )?;
@@ -564,6 +854,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     outcome.map(|outcome| RunResult {
         outcome,
         hotplug_specs,
+        locked: privilege.drop,
     })
 }
 
@@ -572,11 +863,21 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
 const CONSOLE_FLUSH_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
-/// Version string including git commit hash (set by build.rs).
-fn version_string() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let commit = env!("VMM_GIT_COMMIT");
-    format!("{version} ({commit})")
+fn build_info() -> vmm_machine::build_info::BuildInfo {
+    vmm_machine::build_info::BuildInfo {
+        name: "rshyve",
+        version: env!("CARGO_PKG_VERSION"),
+        stamp: vmm_machine::build_stamp!(),
+        migrate_protocols: &vmm_migrate::protocol::SOURCE_OFFER,
+    }
+}
+
+/// Whether the argv is `rshyve --migrate-protocols` and nothing else.
+/// The control plane runs it to find a common migration stream version
+/// between two hosts. It must be the only argument, so that it never
+/// ends a VM run by accident.
+fn migrate_protocols_requested(args: &[OsString]) -> bool {
+    matches!(args, [_, flag] if flag == "--migrate-protocols")
 }
 
 fn main() -> ExitCode {
@@ -586,13 +887,22 @@ fn main() -> ExitCode {
     });
 
     if vmm_machine::entry::version_requested(&args) {
-        println!("rshyve {}", version_string());
+        return build_info().print(vmm_machine::entry::json_requested(&args));
+    }
+    if migrate_protocols_requested(&args) {
+        for protocol in vmm_migrate::protocol::SOURCE_OFFER {
+            println!("{protocol}");
+        }
         return ExitCode::SUCCESS;
     }
     vmm_machine::entry::register_probes("rshyve");
 
-    let cli = Cli::parse_named("rshyve");
+    let mut cli = Cli::parse_named("rshyve");
     let log = vmm_machine::entry::setup_logger("rshyve");
+    if let Err(e) = ringcfg::apply(&mut cli) {
+        slog::error!(log, "fatal error"; "error" => format!("{:#}", e));
+        return ExitCode::FAILURE;
+    }
 
     let result = run(cli, &log);
     // The console writer thread holds the guest's last bytes. Both the
@@ -601,9 +911,25 @@ fn main() -> ExitCode {
         warn!(log, "console output was still draining at exit");
     }
     match result {
+        // A locked process cannot re-exec: the floor has no proc_exec,
+        // so the call would fail and the guest's reset would read as a
+        // crash. Report the reset instead and let whatever started this
+        // process start it again.
+        Ok(RunResult {
+            outcome: RunOutcome::Reboot,
+            locked: true,
+            ..
+        }) => {
+            info!(
+                log,
+                "guest reset under the privilege lock; exiting for a restart"
+            );
+            vmm_machine::entry::exit_code(RunOutcome::Reboot, &log)
+        }
         Ok(RunResult {
             outcome: RunOutcome::Reboot,
             hotplug_specs,
+            ..
         }) => reexec_for_reboot(
             &exe,
             &args,
@@ -626,11 +952,175 @@ mod tests {
     use super::*;
     use clap::FromArgMatches;
 
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn migrate_protocols_is_answered_only_alone() {
+        assert!(migrate_protocols_requested(&argv(&[
+            "rshyve",
+            "--migrate-protocols"
+        ])));
+        assert!(!migrate_protocols_requested(&argv(&["rshyve"])));
+        assert!(!migrate_protocols_requested(&argv(&[
+            "rshyve",
+            "--migrate-protocols",
+            "guest"
+        ])));
+        assert!(!migrate_protocols_requested(&argv(&[
+            "rshyve",
+            "-s",
+            "--migrate-protocols"
+        ])));
+    }
+
     fn cli_from(args: &[&str]) -> Cli {
         let matches = Cli::command_named("rshyve")
             .try_get_matches_from(args)
             .expect("argv parses");
         Cli::from_arg_matches(&matches).expect("from_arg_matches")
+    }
+
+    #[test]
+    fn the_firehyve_display_flag_is_refused() {
+        let cli = cli_from(&["rshyve", "--display", "1280x800", "guest"]);
+        let err = refuse_firehyve_flags(&cli).expect_err("firehyve only");
+        assert!(err.to_string().contains("--display"), "{err}");
+        refuse_firehyve_flags(&cli_from(&["rshyve", "guest"]))
+            .expect("no firehyve flag");
+    }
+
+    #[test]
+    fn the_drop_is_off_by_default_for_rshyve() {
+        let cli = cli_from(&["rshyve", "guest"]);
+        assert_eq!(
+            priv_request(&cli).unwrap(),
+            PrivRequest {
+                drop: false,
+                run_as: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_drop_can_be_asked_for_with_or_without_an_identity() {
+        let cli = cli_from(&["rshyve", "--priv-drop", "guest"]);
+        assert_eq!(
+            priv_request(&cli).unwrap(),
+            PrivRequest {
+                drop: true,
+                run_as: None
+            }
+        );
+        let cli = cli_from(&[
+            "rshyve",
+            "--priv-drop",
+            "--run-as-uid",
+            "5000",
+            "--run-as-gid",
+            "5000",
+            "guest",
+        ]);
+        assert_eq!(
+            priv_request(&cli).unwrap().run_as,
+            Some(RunAs {
+                uid: 5000,
+                gid: 5000
+            })
+        );
+    }
+
+    /// Each of these opens a host file after start, which the lock
+    /// forbids. Refused up front and named, not left to fail later.
+    #[test]
+    fn the_drop_is_refused_beside_a_feature_it_would_break() {
+        for (flag, extra) in [
+            ("--control-socket", vec!["--control-socket", "/tmp/c.sock"]),
+            ("--migrate-listen", vec!["--migrate-listen", "0.0.0.0:1"]),
+            ("--vtpm", vec!["--vtpm"]),
+        ] {
+            let mut argv = vec!["rshyve", "--priv-drop"];
+            argv.extend(extra);
+            argv.push("guest");
+            let err = priv_request(&cli_from(&argv)).expect_err(flag);
+            assert!(err.to_string().contains(flag), "{flag}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_witness_skips_the_chipset_names() {
+        let specs: Vec<String> =
+            ["0,hostbridge", "4,virtio-blk,/d.img", "31,lpc"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        assert_eq!(witness_ids(&specs), vec!["virtio-blk@4"]);
+    }
+
+    /// The attachment parser trims the driver, so the witness must too:
+    /// a chipset named with a space would otherwise be expected in the
+    /// registry it never enters, and the lock would refuse a legal argv.
+    #[test]
+    fn a_spaced_chipset_stays_out_of_the_witness() {
+        let specs = vec![
+            "0, hostbridge".to_string(),
+            "31, lpc".to_string(),
+            "4, virtio-blk,/dev/zvol/rdsk/z/disk0".to_string(),
+        ];
+        assert_eq!(witness_ids(&specs), vec!["virtio-blk@4"]);
+    }
+
+    #[test]
+    fn a_mantablock_disk_is_refused_under_the_lock() {
+        let cli = Cli::try_parse_named(
+            "rshyve",
+            [
+                "rshyve",
+                "--priv-drop",
+                "-s",
+                "4,nvme,mantablock=/mb/e.sock,volume=6f1c2a4e-3b5d-4e7f-8a9b-0c1d2e3f4a5b",
+                "guest",
+            ],
+        )
+        .expect("argv parses");
+        let error = priv_request(&cli).expect_err("MantaBlock must be refused");
+        assert!(error.to_string().contains("MantaBlock"), "{error}");
+        // The boot index can come first; the attach strips it anywhere.
+        let cli = Cli::try_parse_named(
+            "rshyve",
+            [
+                "rshyve",
+                "--priv-drop",
+                "-s",
+                "4,nvme,bootindex=1,mantablock=/mb/e.sock,volume=6f1c2a4e-3b5d-4e7f-8a9b-0c1d2e3f4a5b",
+                "guest",
+            ],
+        )
+        .expect("argv parses");
+        priv_request(&cli).expect_err("MantaBlock after a boot index");
+    }
+
+    /// virtio-fs opens host files for the life of the VM, which the
+    /// floor has no file_write for. firehyve refuses the same pair.
+    #[test]
+    fn virtio_fs_is_refused_under_the_lock() {
+        let cli = Cli::try_parse_named(
+            "rshyve",
+            [
+                "rshyve",
+                "--priv-drop",
+                "-s",
+                "5,virtio-fs,/export",
+                "guest",
+            ],
+        )
+        .expect("argv parses");
+        let error = priv_request(&cli).expect_err("virtio-fs must be refused");
+        assert!(
+            error.to_string().contains("virtio-fs"),
+            "the refusal names the device: {error}"
+        );
     }
 
     /// The bhyve zone brand splits its only pass-through attr on
@@ -700,6 +1190,70 @@ mod tests {
             &vmm_boot::BootImage,
             &vmm_core::vcpu::Vcpu,
         ) -> anyhow::Result<()> = vmm_boot::BootImage::setup_bsp;
+    }
+
+    #[test]
+    fn only_a_fault_flag_adds_the_fault_device() {
+        let log = Logger::root(slog::Discard, o!());
+        assert!(test_fault_device(&cli_from(&["rshyve", "vm"]), &log)
+            .expect("no flag")
+            .is_none());
+        for flag in
+            ["--migrate-test-fail-exports", "--migrate-test-fail-imports"]
+        {
+            let cli = cli_from(&["rshyve", flag, "0", "vm"]);
+            let dev = test_fault_device(&cli, &log).expect(flag).expect(flag);
+            assert_eq!(dev.type_name(), vmm_devices::testdev::KIND);
+            assert!(dev.migrates_by_id());
+        }
+        let cli =
+            cli_from(&["rshyve", "--migrate-test-fail-exports", "1", "vm"]);
+        let dev = test_fault_device(&cli, &log)
+            .expect("device")
+            .expect("device");
+        assert!(dev.export_migrate_state().is_err());
+        assert!(dev.export_migrate_state().is_ok());
+    }
+
+    #[test]
+    fn the_fault_flags_stay_out_of_the_help() {
+        let help = Cli::command_named("rshyve").render_long_help().to_string();
+        assert!(!help.contains("migrate-test-fail"), "{help}");
+    }
+
+    struct Blocks(Option<&'static str>);
+
+    impl vmm_devices::Lifecycle for Blocks {
+        fn type_name(&self) -> &'static str {
+            "nvme"
+        }
+
+        fn migration_blocker(&self) -> Option<String> {
+            self.0.map(str::to_string)
+        }
+    }
+
+    fn registry_of(blocker: Option<&'static str>) -> DeviceRegistry {
+        let registry = DeviceRegistry::new();
+        registry
+            .insert(RegisteredDevice::new(
+                "nvme@5",
+                vmm_machine::parse_bdf("5"),
+                None,
+                Some(Arc::new(Blocks(blocker))
+                    as Arc<dyn vmm_devices::Lifecycle>),
+                None,
+            ))
+            .expect("insert");
+        registry
+    }
+
+    #[test]
+    fn a_destination_refuses_a_device_that_cannot_migrate() {
+        let error = refuse_unmigratable_devices(&registry_of(Some("a ring")))
+            .expect_err("a blocker");
+        assert!(error.to_string().contains("nvme@5: a ring"), "{error}");
+        refuse_unmigratable_devices(&registry_of(None)).expect("no blocker");
     }
 
     #[test]

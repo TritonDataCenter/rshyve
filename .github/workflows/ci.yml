@@ -82,9 +82,10 @@ jobs:
       - run: >
           cargo clippy --locked --all-targets
           -p vmm_api_common -p dladm -p vmm_core -p vmm_devices -p vmm_devices_testsupport
-          -p vmm_config -p vmm_migrate -p vmm_hyperv -p vmm_machine -p vmm_boot
-          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid
-          -p fhrun
+          -p bhyve_api_freebsd
+          -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
+          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
+          -p fhrun -p vmm_rdp
           -- -D warnings
 
   clippy-illumos:
@@ -107,6 +108,22 @@ jobs:
           -p firehyve
           -- -D warnings
 
+  clippy-freebsd:
+    name: clippy against the FreeBSD target
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup target add x86_64-unknown-freebsd
+      - run: rustup component add clippy
+      # The FreeBSD vmm backend is behind `cfg(target_os = "freebsd")`,
+      # so no other job compiles it. Its unit tests are type-checked
+      # here and run only on a FreeBSD host.
+      - run: >
+          cargo clippy --locked --target x86_64-unknown-freebsd --all-targets
+          -p bhyve_api_freebsd -p vmm_core -p vmm_machine
+          -p firehyve
+          -- -D warnings
+
   cross-check:
     name: illumos bindings type-check
     runs-on: ubuntu-latest
@@ -124,18 +141,21 @@ jobs:
       # cannot cross-compile, so no other job compiles their illumos ioctl
       # code for the target.
       #
-      # vmm_migrate is left out: zstd-sys needs an illumos C cross-compiler,
-      # which this runner does not have. The host jobs and the build host
-      # cover it.
+      # vmm_migrate and vmm_rdp are left out. zstd-sys (both) and
+      # aws-lc-sys (vmm_rdp's TLS) need a C compiler for the target and
+      # this runner has no illumos cross-cc. Both crates are portable,
+      # so the host clippy and test jobs cover them, and their illumos
+      # builds are covered on the build host.
       #
       # check does not link, so no linker is needed.
       - run: >
           cargo check --locked --all-targets
           --target x86_64-unknown-illumos
           -p bhyve_api_sys -p bhyve_api -p viona_api -p dladm -p vmm_api_common
+          -p bhyve_api_freebsd
           -p vmm_config -p vmm_core -p vmm_devices -p vmm_devices_testsupport
-          -p vmm_boot -p vmm_machine -p vmm_hyperv
-          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid
+          -p vmm_boot -p vmm_machine -p vmm_hyperv -p vmm_vmstate
+          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
           -p fhrun
 
   test:
@@ -155,18 +175,22 @@ jobs:
       - run: >
           cargo test --locked
           -p vmm_api_common -p dladm -p vmm_core -p vmm_devices -p vmm_devices_testsupport
-          -p vmm_config -p vmm_migrate -p vmm_hyperv -p vmm_machine -p vmm_boot
-          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid
-          -p fhrun -p bhyve_api_sys -p bhyve_api -p viona_api
-      # Release is the profile that ships. slog drops `debug!` at compile
-      # time there, and the optimiser changes what a test can observe, so a
-      # green debug run proves nothing about it.
+          -p bhyve_api_freebsd
+          -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
+          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
+          -p fhrun -p vmm_rdp -p bhyve_api_sys -p bhyve_api -p viona_api
+      # Release is the profile that ships, and no job ran it. slog drops
+      # `debug!` at compile time there and the optimiser changes what a
+      # test can observe, so a green debug run says nothing about it. A
+      # test asserting a debug record the shipping binary never emits
+      # passed here for the life of the branch.
       - run: >
           cargo test --locked --release
           -p vmm_api_common -p dladm -p vmm_core -p vmm_devices -p vmm_devices_testsupport
-          -p vmm_config -p vmm_migrate -p vmm_hyperv -p vmm_machine -p vmm_boot
-          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid
-          -p fhrun -p bhyve_api_sys -p bhyve_api -p viona_api
+          -p bhyve_api_freebsd
+          -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
+          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
+          -p fhrun -p vmm_rdp -p bhyve_api_sys -p bhyve_api -p viona_api
 
   guest-init:
     name: guest init (musl)
@@ -230,9 +254,10 @@ jobs:
         run: >
           cargo "+$MSRV" check --locked
           -p vmm_api_common -p dladm -p vmm_core -p vmm_devices -p vmm_devices_testsupport
-          -p vmm_config -p vmm_migrate -p vmm_hyperv -p vmm_machine -p vmm_boot
-          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid
-          -p fhrun
+          -p bhyve_api_freebsd
+          -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
+          -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
+          -p fhrun -p vmm_rdp
 
   binaries:
     name: both binaries type-check
@@ -263,10 +288,50 @@ jobs:
       # that runs it. None of these packages has a bench or example target,
       # so `--all-targets` would add nothing.
       - run: cargo test --locked -p rshyve -p firehyve
-      # The vTPM tests drive real libtpms, not a stub, so they need the
-      # submodule and the autotools packages this job installs. vmm_tpm_sys
-      # checks that the library answers TPM2_GetRandom, which a build that
-      # produced no library cannot do.
+      # The desktop's RDP path is a feature, off by default.
+      - run: cargo test --locked -p firehyve --features rdp
+      # rshyve is the VMM on the compute nodes and shares one stamp
+      # rule with firehyve, but only firehyve was ever run. The step
+      # above already links rshyve here, so this costs one relink.
+      - name: rshyve reports the commit it was built from
+        run: |
+          set -euo pipefail
+          rev="$(git rev-parse HEAD)"
+          TRITON_BUILD_REV="$rev" TRITON_BUILD_TIME=20261121T143916Z \
+            cargo build --locked -p rshyve
+          out="$(./target/debug/rshyve --version)"
+          echo "$out"
+          want=" (20261121T143916Z-g${rev:0:8})"
+          case "$(head -n 1 <<<"$out")" in
+            *"$want") ;;
+            *) echo "expected a first line ending $want" >&2; exit 1 ;;
+          esac
+          grep -qx "  commit     $rev" <<<"$out" ||
+            { echo "expected a commit line naming $rev" >&2; exit 1; }
+          json="$(./target/debug/rshyve --version --json)"
+          echo "$json"
+          grep -q "\"commit\": \"$rev\"" <<<"$json"
+          grep -q '"commit_time": "20261121T143916Z"' <<<"$json"
+          grep -q '"vmm-migrate-ron/' <<<"$json"
+          cargo build --locked -p rshyve
+          out="$(./target/debug/rshyve --version)"
+          echo "$out"
+          case "$(head -n 1 <<<"$out")" in
+            *" (unstamped)") ;;
+            *) echo "expected the unstamped marker, got: $out" >&2; exit 1 ;;
+          esac
+          ./target/debug/rshyve --version --json | grep -q '"commit": null'
+          # A value that names no commit must stop the build. Dropping
+          # it would ship an unstamped binary from a build that was told
+          # its commit.
+          if TRITON_BUILD_REV=main cargo build --locked -p rshyve; then
+            echo "a build with an invalid revision passed" >&2; exit 1
+          fi
+      # The vTPM crates ran in no job. They need the submodule and the
+      # autotools deps this job already has, and their tests drive real
+      # libtpms rather than a stub, so they belong here and nowhere
+      # else. vmm_tpm_sys asserts the library answers TPM2_GetRandom,
+      # which a build that silently produced no library cannot do.
       - run: cargo test --locked -p vmm_tpm -p vmm_tpm_sys
       # rshyve and the TPM crates cannot cross-compile, so this is the only
       # job that lints them. It lints the host target, so rshyve's
@@ -277,8 +342,116 @@ jobs:
           -p rshyve -p vmm_tpm -p vmm_tpm_sys
           -- -D warnings
 
-  # cargo-deny: advisories, banned crates, licenses and sources, as
-  # deny.toml sets them.
+  build-stamp:
+    name: a release binary names a commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The firehyve in the platform image reported a commit that
+      # resolves in no clone, because the build script ran git on a
+      # build host that holds no repository. An operator who cannot map
+      # a running VMM to a commit cannot tell which code runs a guest.
+      - run: tools/check-build-stamp.sh
+      # A gate nobody has watched fail is not known to work, and this
+      # one had two blind spots: it read the wrappers and not the file
+      # that holds the rule, and grep exits 2 on a missing file, which
+      # `if grep` reads as "no match". Both run here.
+      - name: the gate notices a build script that reads git, and one that moved
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          saved="$tmp/saved.rs"
+          trap 'rm -rf "$tmp"' EXIT
+          git archive HEAD | tar -x -C "$tmp"
+          cd "$tmp"
+          tools/check-build-stamp.sh
+          rule=crates/vmm-machine/src/build_rev.rs
+          cp "$rule" "$saved"
+          printf 'fn f() { let _ = std::process::Command::new("git"); }\n' >> "$rule"
+          if tools/check-build-stamp.sh; then
+            echo "the gate passed with the shared rule reading git" >&2
+            exit 1
+          fi
+          cp "$saved" "$rule"
+          tools/check-build-stamp.sh
+          rm bin/rshyve/build.rs
+          if tools/check-build-stamp.sh; then
+            echo "the gate passed with a build script gone" >&2
+            exit 1
+          fi
+      # The driver half of the stamp decides what the binary names, and
+      # it has failed twice: a git that answered for the repository
+      # above the tree, and a status that local configuration blinded.
+      - run: tools/build-rev-test.sh
+      - run: shellcheck -S warning tools/*.sh
+      # rshyve shares the rule and is asserted in the `binaries` job: a
+      # release build of it here would drive the libtpms autotools
+      # build a second time.
+      - name: a release build carries the commit it was built from
+        run: |
+          set -euo pipefail
+          rev="$(git rev-parse HEAD)"
+          TRITON_BUILD_REV="$rev" cargo build --locked --release -p firehyve
+          out="$(./target/release/firehyve --version)"
+          echo "$out"
+          case "$(head -n 1 <<<"$out")" in
+            *" (g${rev:0:8})") ;;
+            *) echo "expected a version naming $rev, got: $out" >&2; exit 1 ;;
+          esac
+          grep -qx "  commit     $rev" <<<"$out" ||
+            { echo "expected a commit line naming $rev" >&2; exit 1; }
+          [ "$(git cat-file -t "$rev")" = commit ]
+      # The step above sets the variable by hand. A build by hand and
+      # the image build take both from this script.
+      - name: a build stamped by tools/build-stamp.sh names its commit and time
+        run: |
+          set -euo pipefail
+          rev="$(git rev-parse HEAD)"
+          time="$(TZ=UTC git -c log.showSignature=false log -1 \
+            --format=%cd --date=format-local:%Y%m%dT%H%M%SZ)"
+          eval "$(tools/build-stamp.sh)"
+          cargo build --locked --release -p firehyve
+          out="$(./target/release/firehyve --version)"
+          echo "$out"
+          case "$(head -n 1 <<<"$out")" in
+            *" ($time-g${rev:0:8})" | *" ($time-g${rev:0:8}-dirty)") ;;
+            *) echo "expected a stamp of $time and $rev, got: $out" >&2; exit 1 ;;
+          esac
+          ./target/release/firehyve --version --json |
+            grep -qF "\"commit\": \"$rev\"" ||
+            { echo "expected JSON naming $rev" >&2; exit 1; }
+      # The driver builds from a working tree, not from a commit, so
+      # the marker it appends has to survive to the binary: an operator
+      # reading a bare commit name on a modified tree is told the wrong
+      # thing.
+      - name: a build from a changed tree says so
+        run: |
+          set -euo pipefail
+          rev="$(git rev-parse HEAD)"
+          TRITON_BUILD_REV="$rev-dirty" \
+            cargo build --locked --release -p firehyve
+          out="$(./target/release/firehyve --version)"
+          echo "$out"
+          case "$(head -n 1 <<<"$out")" in
+            *" (g${rev:0:8}-dirty)") ;;
+            *) echo "expected the dirty marker, got: $out" >&2; exit 1 ;;
+          esac
+          grep -qx "  commit     $rev, with uncommitted changes" <<<"$out" ||
+            { echo "expected a commit line with the marker" >&2; exit 1; }
+      # Watch the fallback before trusting the steps above: a build the
+      # driver did not stamp must say so rather than name a commit it
+      # cannot prove.
+      - name: an unstamped build says unstamped
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p firehyve
+          out="$(./target/release/firehyve --version)"
+          echo "$out"
+          case "$(head -n 1 <<<"$out")" in
+            *" (unstamped)") ;;
+            *) echo "expected the unstamped marker, got: $out" >&2; exit 1 ;;
+          esac
+
   supply-chain:
     name: advisories, licenses, sources
     runs-on: ubuntu-latest
@@ -309,8 +482,12 @@ jobs:
           curl -sSfL "$url" -o gitleaks.tar.gz
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar xzf gitleaks.tar.gz gitleaks
-      # Scans the working tree and the full history reachable from it.
-      - run: ./gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
+      # Scans the history reachable from HEAD. Without --log-opts gitleaks
+      # runs `git log --all`, and fetch-depth 0 fetches every branch, so
+      # an unrelated branch could fail this PR.
+      - run: >
+          ./gitleaks detect --source . --config .gitleaks.toml --redact -v
+          --no-banner --log-opts=HEAD
 
   boundary:
     name: firehyve dependency boundary

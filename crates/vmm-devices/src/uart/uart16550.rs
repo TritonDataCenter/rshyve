@@ -37,9 +37,14 @@ use std::collections::VecDeque;
 
 use bitflags::bitflags;
 
+mod migrate;
+
 // ---------------------------------------------------------------------------
 // Public UART core
 // ---------------------------------------------------------------------------
+
+/// Bytes each FIFO holds.
+pub const FIFO_LEN: usize = 256;
 
 /// 16550 UART register state machine.
 pub struct Uart {
@@ -61,6 +66,10 @@ pub struct Uart {
     /// drive the actual `IntrPin`.
     intr_pin: bool,
 
+    /// FCR bit 0. A driver that reads it back in IIR treats the port
+    /// as a 16550A and sends a FIFO's worth of bytes per interrupt.
+    fifo_enabled: bool,
+
     rx_fifo: Fifo,
     tx_fifo: Fifo,
 }
@@ -80,12 +89,14 @@ impl Uart {
             reg_div_high: 0,
             thre_intr: false,
             intr_pin: false,
-            // A real 16550A has 16-byte FIFOs. These hold a full mdata
-            // V2 frame (more than 100 bytes) in each direction, so no
-            // byte drops between the guest serial driver and the mdata
-            // agent poll loop.
-            rx_fifo: Fifo::new(256),
-            tx_fifo: Fifo::new(256),
+            fifo_enabled: false,
+            // Oversized FIFOs for mdata protocol support.
+            // A real 16550A has 16-byte FIFOs, but we need to buffer
+            // entire V2 protocol frames (~100+ bytes) on both sides
+            // to avoid dropping bytes between the guest serial driver
+            // and the mdata agent polling loop.
+            rx_fifo: Fifo::new(FIFO_LEN),
+            tx_fifo: Fifo::new(FIFO_LEN),
         }
     }
 
@@ -117,7 +128,11 @@ impl Uart {
                     self.thre_intr = false;
                     self.update_isr();
                 }
-                val.bits()
+                if self.fifo_enabled {
+                    val.bits() | IIR_FIFO_ENABLED
+                } else {
+                    val.bits()
+                }
             }
             Some(Reg::LineCtrl) => self.reg_line_ctrl.bits(),
             Some(Reg::ModemCtrl) => self.reg_modem_ctrl.bits(),
@@ -180,7 +195,18 @@ impl Uart {
                 self.update_isr();
             }
             Some(Reg::FifoCtrl) => {
-                // FIFO mode is not emulated, so the write has no effect.
+                let fcr = FifoCtrlReg::from_bits_truncate(data);
+                let enable = fcr.contains(FifoCtrlReg::ENABLE);
+                // XMIT reset has nothing to clear: a transmitted byte
+                // is the host's as soon as the guest writes it.
+                if enable != self.fifo_enabled
+                    || (enable && fcr.contains(FifoCtrlReg::RCVR_RESET))
+                {
+                    self.rx_fifo.reset();
+                    self.update_dr();
+                    self.update_isr();
+                }
+                self.fifo_enabled = enable;
             }
             Some(Reg::LineCtrl) => {
                 // Only the DLAB bit has an effect.
@@ -243,6 +269,7 @@ impl Uart {
         self.reg_div_high = 0;
         self.thre_intr = false;
         self.intr_pin = false;
+        self.fifo_enabled = false;
         self.rx_fifo.reset();
         self.tx_fifo.reset();
     }
@@ -438,6 +465,20 @@ bitflags! {
     }
 }
 
+/// IIR bits 7:6, set while FIFO mode is on.
+const IIR_FIFO_ENABLED: u8 = 0b1100_0000;
+
+bitflags! {
+    /// FIFO Control Register (FCR).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FifoCtrlReg: u8 {
+        /// FIFO mode. The other bits mean nothing while it is clear.
+        const ENABLE     = 1 << 0;
+        /// Empty the receive FIFO. Clears itself.
+        const RCVR_RESET = 1 << 1;
+    }
+}
+
 bitflags! {
     /// Line Control Register (LCR).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,6 +592,7 @@ mod tests {
     const REG_THR: u8 = 0;
     const REG_IER: u8 = 1;
     const REG_IIR: u8 = 2;
+    const REG_FCR: u8 = 2;
     const REG_LCR: u8 = 3;
     const REG_MCR: u8 = 4;
     const REG_LSR: u8 = 5;
@@ -582,6 +624,12 @@ mod tests {
 
     // IIR mask.
     const MASK_IIR: u8 = 0b0000_1111;
+
+    // FCR bits.
+    const FCR_ENABLE: u8 = 1 << 0;
+    const FCR_RCVR_RESET: u8 = 1 << 1;
+    const FCR_XMIT_RESET: u8 = 1 << 2;
+    const IIR_FIFO: u8 = 0b1100_0000;
 
     #[test]
     fn reset_state() {
@@ -795,5 +843,112 @@ mod tests {
         assert_eq!(uart.reg_read(REG_IIR), IIR_NONE);
         assert!(!uart.intr_state());
         assert_eq!(uart.reg_read(REG_LSR), LSR_THRE | LSR_TEMT,);
+    }
+
+    /// Linux `autoconfig()` writes FCR and reads IIR bits 7:6. Zero
+    /// makes the port a 16450 with one byte per transmit interrupt.
+    #[test]
+    fn fifo_enable_reads_back_in_iir() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.reg_read(REG_IIR) & IIR_FIFO, 0);
+
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        assert_eq!(uart.reg_read(REG_IIR), IIR_FIFO | IIR_NONE);
+
+        uart.reg_write(REG_FCR, 0);
+        assert_eq!(uart.reg_read(REG_IIR), IIR_NONE);
+    }
+
+    #[test]
+    fn fifo_bits_do_not_hide_the_interrupt_source() {
+        let mut uart = Uart::new();
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        uart.reg_write(REG_IER, IER_ERBFI);
+        uart.data_write(b'a');
+
+        assert_eq!(uart.reg_read(REG_IIR), IIR_FIFO | IIR_DR);
+    }
+
+    #[test]
+    fn receiver_reset_empties_the_rx_fifo() {
+        let mut uart = Uart::new();
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        uart.reg_write(REG_IER, IER_ERBFI);
+        uart.data_write(b'a');
+        uart.data_write(b'b');
+        assert!(uart.intr_state());
+
+        uart.reg_write(REG_FCR, FCR_ENABLE | FCR_RCVR_RESET);
+
+        assert!(!uart.intr_state());
+        assert_eq!(uart.reg_read(REG_LSR) & LSR_DR, 0);
+        assert_eq!(uart.reg_read(REG_RBR), 0);
+    }
+
+    #[test]
+    fn changing_fifo_mode_empties_the_rx_fifo() {
+        let mut uart = Uart::new();
+        uart.data_write(b'a');
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        assert_eq!(uart.reg_read(REG_LSR) & LSR_DR, 0);
+
+        uart.data_write(b'b');
+        uart.reg_write(REG_FCR, 0);
+        assert_eq!(uart.reg_read(REG_LSR) & LSR_DR, 0);
+    }
+
+    #[test]
+    fn reset_bits_are_ignored_outside_fifo_mode() {
+        let mut uart = Uart::new();
+        uart.data_write(b'a');
+
+        uart.reg_write(REG_FCR, FCR_RCVR_RESET);
+
+        assert_eq!(uart.reg_read(REG_RBR), b'a');
+    }
+
+    /// The mdata agent takes guest output from the TX FIFO after the
+    /// guest has written it, so a driver that resets the transmitter
+    /// on close must not take the request back.
+    #[test]
+    fn transmitter_reset_keeps_bytes_the_host_has_not_taken() {
+        let mut uart = Uart::new();
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        uart.reg_write(REG_THR, b'x');
+
+        uart.reg_write(REG_FCR, FCR_ENABLE | FCR_XMIT_RESET);
+
+        assert_eq!(uart.data_read(), Some(b'x'));
+    }
+
+    /// A driver that fills the FIFO writes its bytes without reading
+    /// IIR between them, and the line rises once for all of them. The
+    /// FIFO bit does not change this.
+    #[test]
+    fn a_burst_of_bytes_raises_one_transmit_interrupt() {
+        let mut uart = Uart::new();
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        uart.reg_write(REG_IER, IER_ETBEI);
+        assert_eq!(uart.reg_read(REG_IIR) & MASK_IIR, IIR_THRE);
+        assert!(!uart.intr_state());
+
+        let mut edges = 0;
+        for b in 0..16u8 {
+            let before = uart.intr_state();
+            uart.reg_write(REG_THR, b);
+            assert_eq!(uart.data_read(), Some(b));
+            if !before && uart.intr_state() {
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 1);
+    }
+
+    #[test]
+    fn reset_leaves_fifo_mode() {
+        let mut uart = Uart::new();
+        uart.reg_write(REG_FCR, FCR_ENABLE);
+        uart.reset();
+        assert_eq!(uart.reg_read(REG_IIR), IIR_NONE);
     }
 }

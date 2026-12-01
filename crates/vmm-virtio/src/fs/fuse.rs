@@ -664,6 +664,13 @@ const SHARED_ERRNO_MAX: i32 = 34;
 ///
 /// Takes and returns a positive errno.
 pub fn to_linux_errno(host: i32) -> i32 {
+    // FreeBSD reports a missing extended attribute as ENOATTR and has no
+    // ENODATA; Linux uses ENODATA for that case.
+    #[cfg(target_os = "freebsd")]
+    const HOST_ENODATA: i32 = libc::ENOATTR;
+    #[cfg(not(target_os = "freebsd"))]
+    const HOST_ENODATA: i32 = libc::ENODATA;
+
     if (1..=SHARED_ERRNO_MAX).contains(&host) {
         return host;
     }
@@ -678,7 +685,7 @@ pub fn to_linux_errno(host: i32) -> i32 {
         (libc::ELOOP, linux_errno::ELOOP),
         (libc::ENOMSG, linux_errno::ENOMSG),
         (libc::EIDRM, linux_errno::EIDRM),
-        (libc::ENODATA, linux_errno::ENODATA),
+        (HOST_ENODATA, linux_errno::ENODATA),
         (libc::ENOLINK, linux_errno::ENOLINK),
         (libc::EPROTO, linux_errno::EPROTO),
         (libc::EMULTIHOP, linux_errno::EMULTIHOP),

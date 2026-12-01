@@ -30,7 +30,7 @@ use vmm_devices::pci::msix::{MsiSink, MsixTable};
 use vmm_devices::pci::{BarN, INTxPinID, IntrPin};
 
 use super::device::device_with;
-use super::{cleared, null_log, Park, ParkAt, Steps, TestLink};
+use super::{cleared, null_log, one_pair, Park, ParkAt, Steps, TestLink};
 use crate::bits;
 use crate::pci::intr::IntrSlot;
 use crate::pci::VirtioPciDevice;
@@ -239,14 +239,19 @@ impl Fixture {
         std::thread::Builder::new()
             .name("viona-intr-poll-stub".into())
             .spawn(move || {
-                deliver_pending(link.as_ref(), &intr, &null_log());
+                deliver_pending(link.as_ref(), &intr, &one_pair(), &null_log());
             })
             .expect("the test can spawn a thread")
     }
 
     /// Deliver one wakeup on this thread, after the stop point is used.
     fn deliver_here(&self) {
-        deliver_pending(self.link.as_ref(), &self.intr, &null_log());
+        deliver_pending(
+            self.link.as_ref(),
+            &self.intr,
+            &one_pair(),
+            &null_log(),
+        );
     }
 
     fn wait_parked(&self) {

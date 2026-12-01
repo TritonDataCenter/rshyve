@@ -19,9 +19,9 @@
 //! - **BAR4** (MMIO): MSI-X table + PBA (when MSI-X present)
 //!
 //! PCI capabilities advertise the modern config structures. A modern
-//! guest negotiates `VIRTIO_F_VERSION_1` (bit 32) and uses BAR2. A
-//! legacy guest uses BAR0. Only the modern path advertises `EVENT_IDX`
-//! and `INDIRECT_DESC`.
+//! guest negotiates `VIRTIO_F_VERSION_1` (bit 32) and uses BAR2.
+//! Legacy guests use BAR0 as before. `EVENT_IDX` is only advertised
+//! through the modern path.
 //!
 //! # Where the parts are
 //!
@@ -60,12 +60,15 @@ pub mod intr;
 mod legacy;
 mod migrate;
 mod modern;
+pub mod notify;
 
 use intr::IntrGate;
 use modern::CapOffsets;
 
-/// Maximum number of virtqueues per device.
-const MAX_QUEUES: usize = 4;
+/// Maximum number of virtqueues per device, which is what the network
+/// device has with the most queue pairs: two a pair, and its control
+/// queue.
+const MAX_QUEUES: usize = crate::viona::MAX_QUEUE_PAIRS as usize * 2 + 1;
 
 /// State shared between the PCI device and the VirtIO transport.
 struct VirtioPciState {
@@ -151,10 +154,11 @@ impl VirtioPciState {
 
     /// Tell the queues what the driver negotiated.
     ///
-    /// Apply the ring features once, where negotiation ends, and never
-    /// under a live ring. A `VirtioCompletion` copies EVENT_IDX when it
-    /// is built. A later change makes it judge kicks by a rule that its
-    /// queue does not use.
+    /// The ring features decide what the device reads and writes, so
+    /// they are applied where negotiation ends and at a reset, never
+    /// under a live ring: a `VirtioCompletion` takes EVENT_IDX when it is
+    /// built and would then judge kicks by a rule its own queue no
+    /// longer uses.
     fn apply_features(&mut self) {
         let event_idx =
             self.guest_features & bits::VIRTIO_F_RING_EVENT_IDX != 0;
@@ -170,6 +174,7 @@ impl VirtioPciState {
         self.queue_select = 0;
         self.status = 0;
         self.guest_features = 0;
+        self.apply_features();
         self.config_msix_vector = bits::VIRTIO_MSI_NO_VECTOR;
         self.queue_msix_vectors.fill(bits::VIRTIO_MSI_NO_VECTOR);
         for q in &mut self.queues {
@@ -255,6 +260,9 @@ pub struct VirtioPciDevice<D: VirtioDevice> {
     /// because completion callbacks can fire inside `notify_queue`
     /// while `virtio_state` is held.
     msix_queue_vectors: Vec<std::sync::atomic::AtomicU16>,
+    /// Held across one pass of [`Self::sync_queue_routes`].
+    route_sync: Mutex<()>,
+    /// Lock-free config MSI-X vector cache.
     msix_config_vector: std::sync::atomic::AtomicU16,
     physmap: Arc<PhysMap>,
     bus_pio: Arc<PioBus>,
@@ -265,6 +273,8 @@ pub struct VirtioPciDevice<D: VirtioDevice> {
     registered_bar2: Mutex<Option<u64>>,
     /// BAR4 MMIO base address that is registered now.
     registered_bar4: Mutex<Option<u64>>,
+    /// The notify addresses last given to the backend.
+    notify_sent: Mutex<(u16, u64)>,
     /// Weak self-reference for BAR registration closures.
     self_ref: Mutex<Option<std::sync::Weak<Self>>>,
     log: slog::Logger,
@@ -424,6 +434,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             isr_status: std::sync::atomic::AtomicU8::new(0),
             intr_pin,
             msix,
+            route_sync: Mutex::new(()),
             msix_queue_vectors,
             msix_config_vector: std::sync::atomic::AtomicU16::new(
                 bits::VIRTIO_MSI_NO_VECTOR,
@@ -434,6 +445,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             registered_bar: Mutex::new(None),
             registered_bar2: Mutex::new(None),
             registered_bar4: Mutex::new(None),
+            notify_sent: Mutex::new((0, 0)),
             self_ref: Mutex::new(None),
             log,
             queue_refusal_reported: std::sync::atomic::AtomicBool::new(false),
@@ -710,14 +722,37 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        // Status 0 and the open latch become visible together. The
-        // driver writes ACKNOWLEDGE next, and that write must not find
-        // the latch closed. Interrupt admission opens in the same
-        // critical section, so no register write gets through before
-        // deliveries are admitted again.
+        self.sync_queue_routes();
+        // Status 0 and the open latch reach the guest together. The
+        // driver writes ACKNOWLEDGE next, and that write must not meet
+        // a latch that is still closed. Interrupt admission reopens in
+        // the same critical section, so no register write can get
+        // through before deliveries are being admitted again.
         vs.resetting = false;
         self.intr.reopen();
         drop(vs);
+    }
+
+    /// Tell the driver the device-specific configuration changed.
+    ///
+    /// The generation moves on every change (VirtIO 1.3 sec 4.1.4.3), so
+    /// a driver reading the config across it retries. The configuration
+    /// change interrupt goes only to a driver at DRIVER_OK: one still
+    /// initializing reads the config anyway, and has no handler yet. A
+    /// reset in flight takes the config with it, so nothing is raised.
+    pub fn signal_config_change(&self) {
+        let Some(mut vs) = self.lock_for_write() else {
+            return;
+        };
+        vs.config_generation = vs.config_generation.wrapping_add(1);
+        if vs.status & bits::STATUS_DRIVER_OK == 0 {
+            return;
+        }
+        // Sampled under the guard, as set_needs_reset does, so a reset
+        // that follows is always the later of the two.
+        let session = self.intr.session();
+        drop(vs);
+        self.raise_config_interrupt_in(session);
     }
 
     /// Signal the guest that the device needs a reset.
@@ -757,6 +792,10 @@ impl<D: VirtioDevice + Lifecycle> Lifecycle for VirtioPciDevice<D> {
         Lifecycle::pause(&self.device)
     }
 
+    fn pause_within(&self, budget: std::time::Duration) {
+        Lifecycle::pause_within(&self.device, budget)
+    }
+
     fn is_quiesced(&self) -> bool {
         Lifecycle::is_quiesced(&self.device)
     }
@@ -773,6 +812,10 @@ impl<D: VirtioDevice + Lifecycle> Lifecycle for VirtioPciDevice<D> {
         Lifecycle::halt(&self.device);
     }
 
+    fn migration_blocker(&self) -> Option<String> {
+        Lifecycle::migration_blocker(&self.device)
+    }
+
     fn pause_for_migration(
         &self,
     ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
@@ -784,6 +827,23 @@ impl<D: VirtioDevice + Lifecycle> Lifecycle for VirtioPciDevice<D> {
         intent: vmm_devices::FlushIntent,
     ) -> Result<(), vmm_devices::FlushError> {
         Lifecycle::flush_backing(&self.device, intent)
+    }
+
+    fn backing_attached(&self) -> bool {
+        Lifecycle::backing_attached(&self.device)
+    }
+
+    fn attach_backing(
+        &self,
+        how: &vmm_devices::lifecycle::BackingAttach,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
+        Lifecycle::attach_backing(&self.device, how)
+    }
+
+    fn detach_backing(
+        &self,
+    ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
+        Lifecycle::detach_backing(&self.device)
     }
 
     fn post_restore_kick(&self) {
@@ -813,6 +873,10 @@ impl<D: VirtioDevice + Lifecycle> Lifecycle for VirtioPciDevice<D> {
 
     fn migrate(&'_ self) -> Migrator<'_> {
         Lifecycle::migrate(&self.device)
+    }
+
+    fn always_exports_state(&self) -> bool {
+        true
     }
 
     fn export_migrate_state(

@@ -704,6 +704,31 @@ impl FuseServer {
     }
 }
 
+/// Answer a request the device will not run with `errno`, and return
+/// the byte count for the used-ring `len` field.
+///
+/// Linux ignores that length and reads the reply header, so a request
+/// retired with nothing written looks like a success to it. A FORGET
+/// takes no reply and gets none.
+///
+/// This runs on the notifying vCPU, under the guest access the caller
+/// holds. It copies one header each way.
+pub fn refuse(bufs: &[ChainBuf], physmap: &PhysMap, errno: i32) -> u32 {
+    let mut reader = ChainReader::new(bufs, physmap);
+    let mut hdr_buf = [0u8; fuse::FUSE_IN_HEADER_SIZE];
+    if reader.read_exact(&mut hdr_buf).is_err() {
+        return 0;
+    }
+    let Some(header) = read_at::<fuse::FuseInHeader>(&hdr_buf) else {
+        return 0;
+    };
+    if matches!(header.opcode, fuse::FUSE_FORGET | fuse::FUSE_BATCH_FORGET) {
+        return 0;
+    }
+    let mut writer = ChainWriter::new(bufs, physmap);
+    emit_reply(&mut writer, header.unique, Reply::Error(errno))
+}
+
 // ---------------------------------------------------------------------------
 // Wire helpers
 // ---------------------------------------------------------------------------

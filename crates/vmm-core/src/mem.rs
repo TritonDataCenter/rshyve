@@ -41,10 +41,12 @@
 //! `map_guest` and `map_seg` pair this is adapted from.
 
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::common::PAGE_SIZE;
 use crate::hdl::VmmHdl;
+use crate::rings::RingsStopped;
 
 mod ctx;
 mod devmem;
@@ -56,7 +58,7 @@ pub use ctx::MemCtx;
 pub use devmem::DevMemSeg;
 pub use io::GuestIoVec;
 use mapping::Mapping;
-pub use mapping::{Prot, SubMapping};
+pub use mapping::{Prot, RangeView, SubMapping};
 pub use segid::{SegidAlloc, VM_MAX_MEMSEGS};
 
 /// Type of a guest physical memory region.
@@ -186,6 +188,8 @@ impl AddressSpace {
     }
 }
 
+static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Manages the guest physical address space.
 ///
 /// Tracks all memory regions (RAM, ROM, MMIO) and provides GPA-to-mapping
@@ -198,6 +202,41 @@ pub struct PhysMap {
     /// access waits on an add.
     publish: std::sync::Mutex<()>,
     next_segid: i32,
+    /// Tells this map from every other one in the process.
+    id: u64,
+    /// Moves each time the regions may have changed.
+    generation: AtomicU64,
+}
+
+/// A [`RangeView`] kept until the memory map changes.
+///
+/// The owner names the range on every call, so a ring the guest
+/// programs again is resolved again with no step to forget.
+#[derive(Default)]
+pub struct CachedRange {
+    /// The map, its generation, and the range `view` answers for.
+    key: Option<(u64, u64, u64, usize)>,
+    view: Option<RangeView>,
+}
+
+impl CachedRange {
+    /// The view of `len` bytes at `gpa`, resolved now if it was not
+    /// already resolved for this state of `physmap`.
+    pub fn get(
+        &mut self,
+        physmap: &PhysMap,
+        gpa: u64,
+        len: usize,
+    ) -> Option<&RangeView> {
+        // The generation is read before the lookup. A change that
+        // lands after this read is found by the next call.
+        let key = (physmap.id, physmap.generation(), gpa, len);
+        if self.key != Some(key) {
+            self.view = physmap.view(gpa, len);
+            self.key = Some(key);
+        }
+        self.view.as_ref()
+    }
 }
 
 impl Default for PhysMap {
@@ -212,6 +251,8 @@ impl PhysMap {
             space: RwLock::new(AddressSpace::default()),
             publish: std::sync::Mutex::new(()),
             next_segid: 0,
+            id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -270,7 +311,7 @@ impl PhysMap {
 
         let segid = self.next_segid;
         let mut created = false;
-        let result = (|| -> Result<()> {
+        let result = hdl.rings().run_io(|rings| {
             // Both ranges are claimed before the segment exists, so a
             // bad layout cannot spend a segment the kernel never gives
             // back.
@@ -288,11 +329,11 @@ impl PhysMap {
                 guest_prot_for(RegionKind::Ram),
                 Placement::Firmware,
             )?;
-            hdl.create_memseg(segid, seg_len, &seg_name(segid))?;
+            hdl.create_memseg(rings, segid, seg_len, &seg_name(segid))?;
             created = true;
-            rom.commit(hdl, segid, 0)?;
-            ram.commit(hdl, segid, ram_off)
-        })();
+            rom.commit(hdl, rings, segid, 0)?;
+            ram.commit(hdl, rings, segid, ram_off)
+        });
 
         if created {
             self.next_segid += 1;
@@ -310,13 +351,13 @@ impl PhysMap {
     ) -> Result<()> {
         let segid = self.next_segid;
         let mut created = false;
-        let result = (|| -> Result<()> {
+        let result = hdl.rings().run_io(|rings| {
             let claim =
                 self.claim(gpa, len, kind, guest_prot, Placement::Firmware)?;
-            hdl.create_memseg(segid, len, &seg_name(segid))?;
+            hdl.create_memseg(rings, segid, len, &seg_name(segid))?;
             created = true;
-            claim.commit(hdl, segid, 0)
-        })();
+            claim.commit(hdl, rings, segid, 0)
+        });
 
         // There is no ioctl that frees a segment, so one that was
         // created is spent whether or not its mapping worked.
@@ -564,7 +605,34 @@ impl PhysMap {
     }
 
     fn write_space(&self) -> std::sync::RwLockWriteGuard<'_, AddressSpace> {
-        self.space.write().expect("physmap regions lock poisoned")
+        let space = self.space.write().expect("physmap regions lock poisoned");
+        // Moved with the write lock held: a reader that sees the new
+        // value waits for this writer before it resolves anything.
+        self.generation.fetch_add(1, Ordering::Release);
+        space
+    }
+
+    /// A value that changes whenever the regions may have. A lookup
+    /// made after reading it stays good for as long as it reads the
+    /// same.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// [`Self::lookup`], for a range the caller keeps resolved in a
+    /// [`CachedRange`].
+    pub fn view(&self, gpa: u64, len: usize) -> Option<RangeView> {
+        let end = gpa.checked_add(len as u64)?;
+
+        let space = self.read_space();
+        let region = Self::region_at(&space.regions, gpa)?;
+        let run = &region.tracked;
+
+        if end > run.end() {
+            return None;
+        }
+
+        RangeView::new(&run.mapping, (gpa - run.gpa) as usize, len, run.prot)
     }
 
     /// Look up the region containing a guest physical address and return
@@ -596,8 +664,7 @@ impl PhysMap {
         }
 
         let offset = (gpa - run.gpa) as usize;
-        SubMapping::new(&run.mapping)
-            .subregion(offset, len)
+        SubMapping::slice(&run.mapping, offset, len)
             .map(|view| view.restrict(run.prot))
     }
 
@@ -650,6 +717,25 @@ impl PhysMap {
             .collect()
     }
 
+    /// The RAM a live migration moves, as `(gpa, len)`.
+    ///
+    /// The firmware scratch RAM in the 32-bit hole is left out. Only the
+    /// boot firmware uses it, and a migration destination does not load
+    /// the boot ROM, so it has no mapping there. Guest RAM is never in
+    /// the hole: the boot split stops below it and a run-time claim
+    /// refuses it.
+    pub fn guest_ram(&self) -> Vec<(u64, usize)> {
+        self.read_space()
+            .regions
+            .iter()
+            .filter(|r| {
+                r.kind == RegionKind::Ram
+                    && !(r.gpa < MMIO_HOLE_END && r.end() > MMIO_HOLE_BASE)
+            })
+            .map(|r| (r.gpa, r.len))
+            .collect()
+    }
+
     /// Total mapped memory in bytes (excluding MMIO reservations).
     pub fn total_memory(&self) -> usize {
         self.read_space()
@@ -699,7 +785,13 @@ impl RamClaim<'_> {
     ///
     /// `segoff` is the offset into the segment, which lets one segment
     /// back several regions.
-    pub fn commit(self, hdl: &VmmHdl, segid: i32, segoff: i64) -> Result<()> {
+    pub fn commit(
+        self,
+        hdl: &VmmHdl,
+        rings: &RingsStopped<'_>,
+        segid: i32,
+        segoff: i64,
+    ) -> Result<()> {
         if segoff < 0 || !(segoff as u64).is_multiple_of(PAGE_SIZE as u64) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -717,16 +809,30 @@ impl RamClaim<'_> {
         // kernel faults its pages in one at a time on first use, so a
         // mapping of guest addresses that are not backed yet is legal,
         // and one that cannot be made costs nothing to abandon.
+        #[cfg(not(target_os = "freebsd"))]
         let tracked =
             tracked_view(hdl, run_gpa, run_len, self.kind, self.guest_prot)?;
 
-        hdl.map_memseg(segid, gpa, len, segoff, self.guest_prot)?;
+        hdl.map_memseg(rings, segid, gpa, len, segoff, self.guest_prot)?;
+
+        // FreeBSD's /dev/vmm maps only guest addresses a segment is
+        // mapped at, and only within one such mapping, so both views
+        // come after the kernel mapping there.
+        #[cfg(target_os = "freebsd")]
+        let views =
+            tracked_view(hdl, run_gpa, run_len, self.kind, self.guest_prot)
+                .and_then(|tracked| {
+                    Ok((tracked, devmem_view(hdl, segid, segoff, len)?))
+                });
+        #[cfg(not(target_os = "freebsd"))]
+        let views = devmem_view(hdl, segid, segoff, len)
+            .map(|direct| (tracked, direct));
 
         // The guest can reach the memory from here on, so a failure has
         // to take the mapping back out. A guest mapping the physical map
         // does not know about would be handed out a second time.
-        match devmem_view(hdl, segid, segoff, len) {
-            Ok(direct) => {
+        match views {
+            Ok((tracked, direct)) => {
                 // A region the guest cannot write has nothing to track.
                 // It keeps one view, with the guest's protection on it
                 // so that device DMA cannot write what the guest cannot.
@@ -743,7 +849,7 @@ impl RamClaim<'_> {
                 );
                 Ok(())
             }
-            Err(e) => match hdl.munmap_memseg(gpa, len) {
+            Err(e) => match hdl.munmap_memseg(rings, gpa, len) {
                 Ok(()) => Err(e),
                 Err(unmap) => {
                     // The guest still reaches memory with no region
@@ -770,10 +876,7 @@ fn devmem_view(
     segoff: i64,
     len: usize,
 ) -> Result<Arc<Mapping>> {
-    let base = hdl.devmem_offset(segid)?;
-    let offset = base.checked_add(segoff).ok_or_else(|| {
-        Error::new(ErrorKind::InvalidInput, "device memory offset overflows")
-    })?;
+    let offset = hdl.segment_host_offset(segid, segoff)?;
     Ok(Arc::new(Mapping::new(len, Prot::RW, hdl, offset)?))
 }
 

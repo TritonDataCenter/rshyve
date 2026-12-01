@@ -13,13 +13,17 @@
 //! [`device_config_offset`](VirtioPciDevice::device_config_offset)
 //! gives the offset to both sides.
 //!
-//! The offered feature set is the other part. Legacy strips EVENT_IDX
-//! and INDIRECT_DESC, because a Linux 6.14 legacy guest deadlocks on
-//! them. A modern driver gets both through BAR2. The read reports the
-//! stripped set, and the write masks the guest value with the same
-//! set. The write mask is the one that matters: `val` comes from the
-//! guest, and without the mask a driver could enable a feature that
-//! was never offered.
+//! The offered feature set is the other. Legacy strips EVENT_IDX,
+//! because a Linux 6.14 legacy guest deadlocks on it. A modern driver
+//! gets it through BAR2 instead. The read reports the stripped set,
+//! and the write masks the guest value with the same set. The mask on
+//! the write is the one that has to hold: `val` comes from the guest,
+//! so a device that only stripped on the read would let a driver turn
+//! on a feature it was never offered.
+//!
+//! INDIRECT_DESC stays in the set. Without it a request takes a ring
+//! entry per segment, and the illumos vioblk of OmniOS r151054 fails a
+//! request that finds the ring full (#90).
 
 use super::bits;
 use super::{VirtioDevice, VirtioPciDevice};
@@ -48,6 +52,13 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         }
     }
 
+    /// The features BAR0 offers: the device's low 32 bits, less
+    /// EVENT_IDX.
+    fn legacy_features(&self) -> u32 {
+        (self.device.device_features() as u32)
+            & !bits::VIRTIO_F_RING_EVENT_IDX_U32
+    }
+
     /// Handle a read from the legacy virtio config BAR.
     pub(super) fn bar_read(&self, offset: u16, len: usize) -> u32 {
         let vs = self.virtio_state.lock().expect("virtio lock poisoned");
@@ -59,13 +70,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         }
 
         match offset {
-            bits::LEGACY_REG_DEVICE_FEATURES => {
-                // Legacy is 32-bit and strips EVENT_IDX and
-                // INDIRECT_DESC. See the module doc.
-                (self.device.device_features() as u32)
-                    & !bits::VIRTIO_F_RING_EVENT_IDX_U32
-                    & !bits::VIRTIO_F_RING_INDIRECT_DESC_U32
-            }
+            bits::LEGACY_REG_DEVICE_FEATURES => self.legacy_features(),
             bits::LEGACY_REG_GUEST_FEATURES => vs.guest_features_u32(),
             bits::LEGACY_REG_QUEUE_PFN => {
                 vs.selected_queue().map(|q| q.pfn()).unwrap_or(0)
@@ -127,11 +132,8 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 if vs.status & bits::STATUS_DRIVER_OK != 0 {
                     return;
                 }
-                // Accept only the features the legacy read offered.
-                let offered = (self.device.device_features() as u32)
-                    & !bits::VIRTIO_F_RING_EVENT_IDX_U32
-                    & !bits::VIRTIO_F_RING_INDIRECT_DESC_U32;
-                let accepted = val & offered;
+                // Only what BAR0 offered can be accepted.
+                let accepted = val & self.legacy_features();
                 vs.guest_features = u64::from(accepted);
                 vs.apply_features();
                 self.device.set_features(u64::from(accepted));
@@ -182,27 +184,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 vs.queue_select = val as u16;
             }
             bits::LEGACY_REG_QUEUE_NOTIFY => {
-                let queue_idx = val as u16;
-                if !Self::can_notify(&vs, queue_idx) {
-                    return;
-                }
-                let did_work = self.device.notify_queue(
-                    queue_idx,
-                    &mut vs.queues,
-                    &self.physmap,
-                );
-                if Self::queue_needs_reset(&vs, queue_idx) {
-                    // The queue logged its own reason when it refused.
-                    self.refuse_queue(vs, queue_idx as usize, None);
-                    return;
-                }
-                if did_work {
-                    // Sample under the guard, so a reset that ends this
-                    // session comes after this sample.
-                    let session = self.intr.session();
-                    drop(vs);
-                    self.raise_queue_interrupt_in(session, queue_idx);
-                }
+                self.notify(vs, val as u16);
             }
             bits::LEGACY_REG_DEVICE_STATUS => {
                 let new_status = val as u8;
@@ -230,6 +212,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                             std::sync::atomic::Ordering::Release,
                         );
                     }
+                    self.sync_queue_routes();
                 }
             }
             _ => {}

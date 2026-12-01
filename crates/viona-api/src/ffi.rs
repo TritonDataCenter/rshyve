@@ -107,7 +107,7 @@ pub struct vioc_intr_poll {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct vioc_intr_poll_mq {
     pub vipm_nrings: u16,
     pub _pad: u16,
@@ -141,7 +141,7 @@ pub struct vioc_ring_state {
 pub const VIONA_PROMISC_NONE: i32 = 0;
 pub const VIONA_PROMISC_MULTI: i32 = 1;
 pub const VIONA_PROMISC_ALL: i32 = 2;
-// VIONA_PROMISC_ALL_VLAN (3) is specific to Oxide Falcon and not defined.
+// VIONA_PROMISC_ALL_VLAN = 3 (specific to one vendor's platform, omitted)
 
 /// Which traffic the link passes to the guest.
 ///

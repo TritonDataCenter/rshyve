@@ -77,6 +77,13 @@ fn reject_dot_names() {
 }
 
 #[test]
+fn reject_the_zfs_control_directory() {
+    assert!(validate_name(b".zfs").is_err());
+    assert!(validate_name(b".zfsx").is_ok());
+    assert!(validate_name(b"a.zfs").is_ok());
+}
+
+#[test]
 fn reject_slash() {
     assert!(validate_name(b"a/b").is_err());
     assert!(validate_name(b"/").is_err());
@@ -103,6 +110,27 @@ fn passthrough_root_opens() {
     let pt = Passthrough::new(dir.path(), true).expect("open temp");
     let attr = pt.getattr(fuse::FUSE_ROOT_ID).expect("getattr root");
     assert_eq!(attr.mode & ifmt::MASK, ifmt::DIR);
+}
+
+// With snapdir=visible a dataset root lists `.zfs`. A name that cannot
+// be looked up makes ls, find and tar report an error for it.
+#[cfg(unix)]
+#[test]
+fn readdir_does_not_list_the_zfs_control_directory() {
+    let dir = private_dir();
+    std::fs::create_dir(dir.path().join(".zfs")).expect("mkdir .zfs");
+    std::fs::write(dir.path().join("kept"), b"").expect("write kept");
+    let pt = Passthrough::new(dir.path(), true).expect("open temp");
+
+    let fh = pt.opendir(fuse::FUSE_ROOT_ID).expect("opendir root");
+    let mut names = Vec::new();
+    pt.readdir_each(fh, 0, |_, name, _, _| {
+        names.push(name.to_bytes().to_vec());
+        true
+    })
+    .expect("readdir");
+    assert_eq!(names, [b"kept".to_vec()]);
+    pt.releasedir(fh).expect("releasedir");
 }
 
 // `clear` runs on guest reset and on VM teardown. It must close every

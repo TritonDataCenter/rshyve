@@ -73,5 +73,9 @@ pub(super) struct VsockShared {
     pub(super) readers: Mutex<ReaderTable>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) gate: Arc<QuiesceGate>,
+    /// Set once the refusal of guest connects under the lock is logged.
+    pub(super) warned_no_connects: AtomicBool,
+    /// A transport reset is owed to the guest driver.
+    pub(super) transport_reset: AtomicBool,
     pub(super) log: slog::Logger,
 }

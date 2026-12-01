@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use vmm_core::mem::PhysMap;
+use vmm_core::rings::RingGate;
 use vmm_devices::Lifecycle;
 
 use super::{null_log, steps_of, Hold, Op, Step, Steps, TestLink};
@@ -30,7 +31,9 @@ use viona_api::LinkOps;
 /// reach it.
 const STUCK: Duration = Duration::from_secs(15);
 
-const TEST_MAC: [u8; ETHERADDRL] = [0x02, 0x08, 0x20, 0xaa, 0xbb, 0xcc];
+/// The MAC the test VNIC answers for.
+pub(super) const TEST_MAC: [u8; ETHERADDRL] =
+    [0x02, 0x08, 0x20, 0xaa, 0xbb, 0xcc];
 
 impl TestLink {
     /// Record the calls `device` makes with its lock held.
@@ -49,7 +52,16 @@ impl TestLink {
 ///
 /// Uses the constructor that illumos uses after it opens a link.
 pub(super) fn device_with(link: Arc<dyn LinkOps>) -> VirtioViona {
-    VirtioViona::with_link(link, TEST_MAC, VIRTIO_NET_F_MAC)
+    device_in(link, RingGate::new())
+}
+
+/// A device in a gate the test shares between devices.
+pub(super) fn device_in(
+    link: Arc<dyn LinkOps>,
+    rings: Arc<RingGate>,
+) -> VirtioViona {
+    VirtioViona::with_link(link, TEST_MAC, VIRTIO_NET_F_MAC, 1, rings)
+        .expect("a fresh device joins the gate")
 }
 
 /// A device with negotiated features and every ring ready.
@@ -58,7 +70,7 @@ pub(super) fn running_device(link: Arc<dyn LinkOps>) -> VirtioViona {
     {
         let mut inner = device.inner.lock().expect("viona lock");
         inner.negotiated_features = u64::from(VIRTIO_NET_F_MAC);
-        inner.ring_state = [RingState::Ready; NET_NUM_QUEUES];
+        inner.ring_state.fill(RingState::Ready);
     }
     device
 }
@@ -340,6 +352,86 @@ fn a_halt_leaves_no_ring_a_kick_can_reach() {
         [],
         "a kick reached the link after the delete",
     );
+}
+
+/// With a route the kernel injects the ring's interrupt itself. With
+/// none, every interrupt wakes the poll thread.
+#[test]
+fn a_route_for_a_running_ring_goes_to_the_kernel_once() {
+    let steps = Steps::default();
+    let device = running_device(Arc::new(TestLink::new(&steps)));
+
+    VirtioDevice::queue_intr_route(&device, 0, Some((0xFEE0_1000, 0x41)));
+    VirtioDevice::queue_intr_route(&device, 0, Some((0xFEE0_1000, 0x41)));
+
+    assert_eq!(
+        steps_of(&steps),
+        [Step::RingSetMsi {
+            ring: 0,
+            addr: 0xFEE0_1000,
+            msg: 0x41,
+        }],
+    );
+}
+
+/// The kernel has no mask of its own. A zero address is what sends
+/// the ring's interrupts back through userspace, where the mask is.
+#[test]
+fn a_route_taken_away_clears_the_kernel_route() {
+    let steps = Steps::default();
+    let device = running_device(Arc::new(TestLink::new(&steps)));
+    VirtioDevice::queue_intr_route(&device, 1, Some((0xFEE0_1000, 0x41)));
+    steps.lock().expect("steps lock").clear();
+
+    VirtioDevice::queue_intr_route(&device, 1, None);
+
+    assert_eq!(
+        steps_of(&steps),
+        [Step::RingSetMsi {
+            ring: 1,
+            addr: 0,
+            msg: 0,
+        }],
+    );
+}
+
+/// Linux assigns the vector before it enables the queue, and the
+/// kernel forgets a route whenever a ring is programmed. So the route
+/// is written after the program, not before it.
+#[test]
+fn a_route_given_before_the_ring_is_programmed_follows_the_program() {
+    let steps = Steps::default();
+    let device = device_with(Arc::new(TestLink::new(&steps)));
+
+    VirtioDevice::queue_intr_route(&device, 1, Some((0xFEE0_1000, 0x41)));
+    assert_eq!(steps_of(&steps), [], "the ring is not programmed yet");
+
+    VirtioDevice::queue_addr_set(&device, 1, &addressed_queue());
+
+    let steps = steps_of(&steps);
+    assert!(matches!(steps[0], Step::RingInit { ring: 1, .. }));
+    assert_eq!(
+        steps[1..],
+        [Step::RingSetMsi {
+            ring: 1,
+            addr: 0xFEE0_1000,
+            msg: 0x41,
+        }],
+    );
+}
+
+#[test]
+fn a_route_for_a_queue_the_device_does_not_have_is_dropped() {
+    let steps = Steps::default();
+    let device = running_device(Arc::new(TestLink::new(&steps)));
+
+    VirtioDevice::queue_intr_route(
+        &device,
+        NET_NUM_QUEUES as u16,
+        Some((0xFEE0_1000, 0x41)),
+    );
+
+    assert_eq!(steps_of(&steps), []);
 }
 
 #[test]
@@ -867,82 +959,6 @@ fn a_halted_device_restores_no_ring() {
 }
 
 #[test]
-fn an_export_pauses_every_ring_before_it_reads_them() {
-    // A running ring moves both cursors during the read. A rollback
-    // from an earlier read programs cursors the kernel already passed
-    // and replays the descriptors between them.
-    let steps = Steps::default();
-    let device = device_with(Arc::new(TestLink::new(&steps)));
-
-    VirtioDevice::pause_rings_for_export(&device).expect("pauses");
-
-    assert_eq!(
-        steps_of(&steps),
-        [
-            Step::RingPause(0),
-            Step::RingGetState(0),
-            Step::RingPause(1),
-            Step::RingGetState(1),
-        ],
-    );
-}
-
-#[test]
-fn an_export_that_cannot_read_a_paused_ring_fails_the_migration() {
-    // A paused ring needs a reset and a state write to restart, and no
-    // state was saved. Neither the export nor the rollback may succeed.
-    let steps = Steps::default();
-    let device = running_device(Arc::new(
-        TestLink::new(&steps).failing(&[Op::RingGetState]),
-    ));
-
-    VirtioDevice::pause_rings_for_export(&device)
-        .expect_err("a ring with no saved state must fail the migration");
-    VirtioDevice::resume_rings_after_migration(&device)
-        .expect_err("a ring that cannot be restarted must be reported");
-}
-
-#[test]
-fn a_rollback_puts_every_paused_ring_back_to_work() {
-    // A paused ring is VRS_STOP, and viona returns EBUSY for a guest
-    // kick to it. Only a reset and a state write restart it. Otherwise
-    // the source guest resumes with a dead NIC.
-    let steps = Steps::default();
-    let device = running_device(Arc::new(TestLink::new(&steps)));
-
-    VirtioDevice::pause_rings_for_export(&device).expect("pauses");
-    steps.lock().expect("steps").clear();
-
-    VirtioDevice::resume_rings_after_migration(&device).expect("resumes");
-
-    let seen = steps_of(&steps);
-    assert!(
-        seen.contains(&Step::RingReset(0))
-            && seen.contains(&Step::RingReset(1)),
-        "{seen:?}",
-    );
-    assert_eq!(
-        seen.iter()
-            .filter(|s| matches!(s, Step::RingSetState { .. }))
-            .count(),
-        2,
-        "both rings get their saved state back: {seen:?}",
-    );
-}
-
-#[test]
-fn a_ring_that_will_not_pause_fails_the_migration() {
-    // Otherwise the export reads indices that still move.
-    let steps = Steps::default();
-    let device = running_device(Arc::new(
-        TestLink::new(&steps).failing(&[Op::RingPause]),
-    ));
-
-    VirtioDevice::pause_rings_for_export(&device)
-        .expect_err("a ring that stays running must fail the migration");
-}
-
-#[test]
 fn a_restore_stops_every_ring_before_it_programs_them() {
     // A running worker would read the ring while the restore changes its
     // addresses.
@@ -1039,41 +1055,6 @@ fn a_halted_device_refuses_a_promiscuous_mode_change() {
         [],
         "a halted device sent a promiscuous mode to the link",
     );
-}
-
-#[test]
-fn a_notification_address_reaches_the_kernel() {
-    // With these the kernel receives the guest kick with no vCPU exit to
-    // userspace. A wrong port or address loses the kick and stalls the
-    // ring.
-    let steps = Steps::default();
-    let device = device_with(Arc::new(TestLink::new(&steps)));
-
-    VirtioDevice::set_notify_addrs(&device, 0x2000, 0xC000_0000);
-
-    assert_eq!(
-        steps_of(&steps),
-        [
-            Step::SetNotifyIop(0x2000),
-            Step::SetNotifyMmio {
-                addr: 0xC000_0000,
-                size: 0x1000,
-            },
-        ],
-    );
-}
-
-#[test]
-fn an_unprogrammed_notification_address_is_not_sent() {
-    // A transport with no legacy BAR passes port 0, and one with no
-    // modern BAR passes address 0. The kernel would treat either as a
-    // real address.
-    let steps = Steps::default();
-    let device = device_with(Arc::new(TestLink::new(&steps)));
-
-    VirtioDevice::set_notify_addrs(&device, 0, 0);
-
-    assert_eq!(steps_of(&steps), []);
 }
 
 #[test]

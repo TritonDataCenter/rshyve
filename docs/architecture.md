@@ -21,6 +21,7 @@ crates/bhyve-api/           Kernel VMM ioctl wrappers            from Propolis
 crates/bhyve-api/sys/       Raw ioctl structs and constants       from Propolis
 crates/viona-api/           viona NIC driver ioctls               from Propolis
 crates/dladm/               libdladm VNIC lookup                 FFI from Propolis
+crates/bhyve-api/freebsd/   FreeBSD 15.1 vmm structs and ioctls
 crates/vmm-api-common/      Types shared by the control planes
 crates/vmm-core/            VmmHdl, PhysMap, MemCtx, Machine, Vcpu, CPUID, MSRs
 crates/vmm-machine/         Machine construction phases; names no PCI driver
@@ -32,6 +33,7 @@ crates/vmm-boot/            Direct bzImage and PVH kernel loading
 crates/vmm-config/          CLI parsing, bhyve flag-compatible
 
 crates/vmm-storage/         AHCI and NVMe                        rshyve only
+crates/vmm-mantablock/      NVMe backend on the MantaBlock ring  rshyve only
 crates/vmm-hid/             xHCI, PS/2, framebuffer and VNC      rshyve only
 crates/vmm-passthru/        PCI passthrough                      rshyve only
 crates/vmm-migrate/         Migration protocol and state         rshyve only
@@ -43,6 +45,10 @@ crates/vmm-tpm-sys/         libtpms build and FFI                rshyve only
 `tools/fhrun-init` and `tools/virtiofs-test` are excluded from the root
 workspace: they cross-compile to `x86_64-unknown-linux-musl` and carry
 their own lockfiles. CI covers them in jobs of their own.
+
+`vmm-core` has two kernel backends behind one `VmmHdl`: illumos in
+`src/hdl` and FreeBSD vmm(4) in `src/hdl_freebsd`. `freebsd/architecture.md`
+covers the FreeBSD side.
 
 ## Key types
 
@@ -138,11 +144,15 @@ guest writes the queue notify register -> PIO or MMIO exit
 ### Network I/O (viona)
 
 ```
-guest writes the queue notify register -> PIO or MMIO exit
-  -> VNA_IOC_RING_KICK (the kernel moves the packet)
+guest writes the queue notify register
+  -> the kernel's notify hook wakes the ring worker
+  -> the kernel moves the packet
+  -> the kernel injects the ring's MSI-X message
+
+a ring on INTx, or one whose vector the guest holds masked:
   -> the kernel signals POLLRDBAND
   -> the interrupt poll thread calls VNA_IOC_INTR_POLL
-  -> MSI-X, or a legacy PCI interrupt
+  -> a legacy PCI interrupt, or the MSI-X pending bit
 ```
 
 ### Serial and metadata (COM2)

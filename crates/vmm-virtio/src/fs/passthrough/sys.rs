@@ -32,12 +32,18 @@ pub(super) fn path_cstring(p: &Path) -> PtResult<CString> {
 
 /// Validate a single path component.
 ///
-/// Refuses with EINVAL a name that is empty, `.` or `..`, or holds a
-/// `/` or a NUL. A `CStr` cannot hold a NUL, but a byte slice can.
+/// * Empty → EINVAL.
+/// * Contains `/` → EINVAL (caller shouldn't compose paths).
+/// * Exactly `.` or `..` → EINVAL.
+/// * Contains NUL → impossible via CStr, but we double-check as bytes.
+/// * Exactly `.zfs` → EINVAL. ZFS resolves that name at a dataset root
+///   even with `snapdir=hidden`, and a mkdir, rmdir or rename below it
+///   creates, destroys or renames a host snapshot.
 pub fn validate_name(name: &[u8]) -> PtResult<()> {
     if name.is_empty()
         || name == b"."
         || name == b".."
+        || name == b".zfs"
         || name.contains(&b'/')
         || name.contains(&0)
     {
@@ -283,7 +289,7 @@ fn errno_ptr() -> *mut libc::c_int {
     // SAFETY: as above, the address of this thread's own errno.
     unsafe { libc::__errno_location() }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 fn errno_ptr() -> *mut libc::c_int {
     // SAFETY: as above, the address of this thread's own errno.
     unsafe { libc::__error() }

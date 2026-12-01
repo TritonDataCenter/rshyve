@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use super::super::queue::VirtqDesc;
 use super::access::BackendBarrier;
 use super::worker::{
-    blk_io_worker, run_request, BlkIoRequest, Bounce, WorkerCtx, WorkerParks,
+    blk_io_worker, run_request, BlkIoRequest, Bounce, WorkerCtx, WorkerMsg,
+    WorkerParks,
 };
 use super::*;
 use crate::access::{GuestAccess, RingTag};
@@ -18,6 +19,7 @@ use crate::pci::intr::{IntrGate, IntrSession};
 mod barrier;
 mod bounce;
 mod get_id;
+mod inflight;
 mod multiqueue;
 mod reset;
 
@@ -37,6 +39,23 @@ fn detached_completion(
     )
 }
 
+fn disk(file: File) -> Arc<DiskSync> {
+    Arc::new(
+        DiskSync::new(
+            Arc::new(file),
+            false,
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )
+        .expect("classify backing file"),
+    )
+}
+
+/// The store a worker serves, open from the start.
+fn worker_disk(disk: Arc<DiskSync>) -> Arc<BackingDisk> {
+    let log = slog::Logger::root(slog::Discard, slog::o!());
+    Arc::new(BackingDisk::from_disk(disk, false, &log).expect("an open disk"))
+}
+
 /// A worker context wired to `physmap`, with a fresh session.
 fn worker_ctx(physmap: &Arc<PhysMap>) -> WorkerCtx {
     worker_ctx_queues(physmap, 1)
@@ -49,6 +68,9 @@ fn worker_ctx_queues(physmap: &Arc<PhysMap>, num_queues: usize) -> WorkerCtx {
         gate: Arc::new(QuiesceGate::new(1)),
         access: Arc::new(GuestAccess::new(num_queues)),
         backend: Arc::new(BackendBarrier::new()),
+        budget: Budget::new(budget::INFLIGHT_BYTES),
+        kick: Arc::new(KickSlot::new()),
+        slot: 0,
         parks: Arc::new(WorkerParks::default()),
     }
 }
@@ -63,23 +85,25 @@ fn current_tag(access: &GuestAccess, queue: u16) -> RingTag {
 
 #[test]
 fn quiesce_query_is_non_blocking_with_active_worker() {
-    let file = Arc::new(tempfile::tempfile().expect("create tempfile"));
+    let disk = disk(tempfile::tempfile().expect("create tempfile"));
     let device: Arc<dyn Lifecycle> = Arc::new(VirtioBlock {
         capacity: 0,
         sector_size: 512,
         read_only: true,
         nodelete: false,
         num_queues: 0,
+        id: Mutex::new(BlockId::bhyve(None, std::path::Path::new(""))),
+        features: AtomicU64::new(0),
         workers_per_queue: 0,
-        io_txs: Vec::new(),
+        io_txs: Vec::new().into(),
         next_worker: Vec::new(),
         physmap: Arc::new(PhysMap::new()),
         interrupt: Arc::new(IntrSlot::new()),
         completions: Mutex::new(Vec::new()),
-        _cache: DiskCache::new(Arc::clone(&file), true),
-        file,
+        disk: worker_disk(disk),
         indicator: Indicator::new(),
         gate: Arc::new(QuiesceGate::new(1)),
+        pause_grace: PauseGrace::DEFAULT,
         ctx: worker_ctx(&Arc::new(PhysMap::new())),
     });
 
@@ -155,6 +179,15 @@ fn make_get_id_queue(
     queue_size: u16,
     avail_idx: u16,
 ) -> (Arc<PhysMap>, VirtQueue, VirtioBlock) {
+    make_get_id_queue_with(queue_size, avail_idx, &VirtioBlockOpts::default())
+}
+
+/// [`make_get_id_queue`] for a device built from `opts`.
+fn make_get_id_queue_with(
+    queue_size: u16,
+    avail_idx: u16,
+    opts: &VirtioBlockOpts,
+) -> (Arc<PhysMap>, VirtQueue, VirtioBlock) {
     const DESC_GPA: u64 = 0x1000;
     const AVAIL_GPA: u64 = 0x1100;
     const USED_GPA: u64 = 0x1200;
@@ -214,8 +247,7 @@ fn make_get_id_queue(
 
     let file = tempfile::tempfile().expect("create tempfile");
     file.set_len(512).expect("set file length");
-    let opts = VirtioBlockOpts::default();
-    let block = VirtioBlock::new(file, &opts, Arc::clone(&physmap), 1)
+    let block = VirtioBlock::new(file, opts, Arc::clone(&physmap), 1)
         .expect("create VirtioBlock");
     (physmap, queue, block)
 }
@@ -342,17 +374,12 @@ fn a_reprogrammed_ring_ends_the_generation_that_named_it() {
     );
 }
 
+/// A device over a bare file has no path, and C bhyve would hash an
+/// empty one: MD5("") begins d41d8cd98f00.
 #[test]
-fn device_id_returns_valid_20_bytes() {
+fn a_device_over_a_bare_file_hashes_an_empty_path() {
     let blk = make_test_block(512 * 1024);
-    let id = blk.device_id();
-    assert_eq!(id.len(), VIRTIO_BLK_ID_BYTES);
-    assert_eq!(id.len(), 20);
-    let s = std::str::from_utf8(&id[..14]).unwrap();
-    assert_eq!(s, "vmm-virtio-blk");
-    for &b in &id[14..] {
-        assert_eq!(b, 0);
-    }
+    assert_eq!(&blk.device_id(), b"BHYVE-D41D-8CD9-8F00");
 }
 
 #[test]
@@ -387,8 +414,8 @@ fn device_features_includes_discard_write_zeroes() {
 fn device_features_includes_event_idx_and_indirect() {
     let blk = make_test_block(512 * 1024);
     let f = blk.device_features();
-    // The PCI transport strips these for a legacy driver and offers them
-    // to a modern one.
+    // EVENT_IDX and INDIRECT_DESC are included in device features.
+    // The legacy transport strips EVENT_IDX; modern advertises both.
     assert_ne!(
         f & bits::VIRTIO_F_RING_EVENT_IDX,
         0,
@@ -1074,4 +1101,37 @@ fn a_refused_chain_returns_its_descriptor() {
             .expect("used length"),
         0,
     );
+}
+
+#[test]
+fn a_destination_disk_opens_at_the_attach_and_a_failed_open_retries() {
+    use vmm_devices::lifecycle::BackingAttach;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("seed.img");
+    std::fs::write(&path, vec![0u8; 8192]).expect("write the image");
+    let log = slog::Logger::root(slog::Discard, slog::o!());
+    let opts = VirtioBlockOpts {
+        read_only: true,
+        ..VirtioBlockOpts::default()
+    };
+    let disk = BackingDisk::deferred(&path, true, &log).expect("probe");
+    let id = BlockId::bhyve(None, &path);
+    let block =
+        VirtioBlock::with_disk(disk, &opts, id, Arc::new(PhysMap::new()), 1)
+            .expect("device");
+    assert!(!block.backing_attached());
+    assert_eq!(block.capacity, 16, "the size comes from the probe");
+
+    let now = || BackingAttach {
+        until: Instant::now(),
+        allow_unproven: false,
+    };
+    std::fs::remove_file(&path).expect("remove");
+    block.attach_backing(&now()).expect_err("no image");
+    assert!(!block.backing_attached());
+
+    std::fs::write(&path, vec![0u8; 8192]).expect("write the image");
+    block.attach_backing(&now()).expect("the retry");
+    assert!(block.backing_attached());
 }

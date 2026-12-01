@@ -184,8 +184,8 @@ fixed time ([features.md](features.md#known-caveats)).
 | virtio-net (viona) | Yes | Yes |
 | AHCI CD-ROM (`ahci-cd`) | Yes | Yes |
 | AHCI disk (`ahci-hd`) | Yes | No, refused at startup |
-| Framebuffer and VNC | Yes | Unix socket only: no TCP, no `wait`, no VGA, Raw encoding, one client |
-| xHCI tablet | Yes | One slot, absolute pointer, no scroll wheel |
+| Framebuffer and VNC | Yes | Unix socket only: no TCP, no `wait`, no VGA, Raw and ZRLE encodings, one client (the newest) |
+| xHCI tablet | Yes | One slot, absolute pointer with a scroll wheel |
 | PCI passthrough | Yes | Intel VT-d only, MSI-X devices refused, not run with an assigned device (OSF-11) |
 | Live migration | No | Yes, experimental |
 | CPUID masking | No | Yes (`--cpu-baseline`) |

@@ -5,6 +5,7 @@
 use super::*;
 
 use std::sync::atomic::AtomicBool;
+use std::thread;
 
 #[test]
 fn valid_transitions() {
@@ -424,4 +425,69 @@ fn unplug_refuses_to_halt_a_device_resumed_under_it() {
         0,
         "the unplug halted a device it went on to report as refused",
     );
+}
+
+/// Records what a migration restore handed it.
+struct PayloadTestDevice {
+    always: bool,
+    restored: AtomicUsize,
+    paused: AtomicUsize,
+}
+
+impl PayloadTestDevice {
+    fn new(always: bool) -> Self {
+        Self {
+            always,
+            restored: AtomicUsize::new(0),
+            paused: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Lifecycle for PayloadTestDevice {
+    fn type_name(&self) -> &'static str {
+        "payload-test"
+    }
+
+    fn always_exports_state(&self) -> bool {
+        self.always
+    }
+
+    fn pause(&self) {
+        self.paused.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn restore_migrate_state(
+        &self,
+        _state: &DeviceMigrateState,
+    ) -> Result<(), DeviceStateError> {
+        self.restored.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[test]
+fn no_payload_is_refused_for_a_device_that_always_has_state() {
+    let dev = PayloadTestDevice::new(true);
+    let err = restore_migrate_payload(&dev, None).expect_err("no state");
+    assert!(err.to_string().contains("no payload-test state"), "{err}");
+    assert_eq!(dev.restored.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn no_payload_leaves_a_device_with_no_state_at_reset() {
+    let dev = PayloadTestDevice::new(false);
+    restore_migrate_payload(&dev, None).expect("nothing to restore");
+    assert_eq!(dev.restored.load(Ordering::Acquire), 0);
+    assert_eq!(dev.paused.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn a_payload_is_always_restored() {
+    for always in [true, false] {
+        let dev = PayloadTestDevice::new(always);
+        let state = DeviceMigrateState::Uart(UartMigrateState::default());
+        restore_migrate_payload(&dev, Some(&state)).expect("restore");
+        assert_eq!(dev.restored.load(Ordering::Acquire), 1);
+    }
 }

@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Thread joins that a wedged thread cannot hold open.
+//! Thread joins that a wedged thread cannot hold open, and the sleep
+//! the VMM uses after its privilege drop.
 
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -41,6 +42,40 @@ pub fn join_bounded(handles: Vec<JoinHandle<()>>, budget: Duration) -> bool {
     matches!(rx.recv_timeout(budget), Ok(()))
 }
 
+/// Sleep for `dur`.
+///
+/// On FreeBSD `std::thread::sleep` calls `clock_nanosleep(2)`, which
+/// capability mode refuses, and std panics on the refusal. `nanosleep(2)`
+/// is allowed there.
+#[cfg(target_os = "freebsd")]
+pub fn sleep(dur: Duration) {
+    let mut req = libc::timespec {
+        tv_sec: libc::time_t::try_from(dur.as_secs())
+            .unwrap_or(libc::time_t::MAX),
+        tv_nsec: libc::c_long::from(dur.subsec_nanos()),
+    };
+    loop {
+        let mut rem = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: both pointers name live timespecs.
+        if unsafe { libc::nanosleep(&req, &mut rem) } == 0
+            || std::io::Error::last_os_error().raw_os_error()
+                != Some(libc::EINTR)
+        {
+            return;
+        }
+        req = rem;
+    }
+}
+
+/// Sleep for `dur`.
+#[cfg(not(target_os = "freebsd"))]
+pub fn sleep(dur: Duration) {
+    thread::sleep(dur);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +94,13 @@ mod tests {
     }
 
     #[test]
+    fn sleep_waits_at_least_the_duration() {
+        let start = std::time::Instant::now();
+        sleep(Duration::from_millis(20));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
     fn an_empty_set_needs_no_helper_thread() {
         assert!(join_bounded(Vec::new(), Duration::from_millis(0)));
     }
@@ -72,7 +114,7 @@ mod tests {
         let wedged = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             while !wedged.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(5));
+                sleep(Duration::from_millis(5));
             }
         });
 

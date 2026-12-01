@@ -1,6 +1,6 @@
 # Testing
 
-This guide tells how to build rust-bhyve, run its unit tests, and boot
+This guide tells how to build rshyve and firehyve, run its unit tests, and boot
 a test guest on an illumos host. Every host name, path and address below
 is a placeholder. Replace it with a value from your own environment.
 
@@ -12,7 +12,7 @@ ioctls and link `libdladm`. Build release binaries on an illumos host
 
 ```bash
 git clone --recurse-submodules https://github.com/TritonDataCenter/rshyve
-cd rust-bhyve
+cd rshyve
 cargo build --workspace --locked --release
 ```
 
@@ -216,7 +216,7 @@ space. Size it first, for example `/usr/lib/rsrvrctl -c 512 -a 2048`.
 ### Live migration
 
 Start the destination and send `migrate-source` as
-[migration.md](migration.md#control-commands) shows. Run a workload in
+[migration.md](migration.md#usage) shows. Run a workload in
 the guest during the migration. After it, check that the guest answers
 on the network from the destination and that the workload continues.
 

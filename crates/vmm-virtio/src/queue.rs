@@ -15,12 +15,13 @@
 //! validates the GPA. The queue size bounds every descriptor chain, so a
 //! hostile guest cannot make the device loop forever.
 
+use std::cell::RefCell;
 use std::sync::atomic::{fence, Ordering};
 
 use slog::debug;
 
 use vmm_core::common::PAGE_SIZE;
-use vmm_core::mem::PhysMap;
+use vmm_core::mem::{CachedRange, PhysMap};
 
 use super::bits;
 
@@ -172,8 +173,17 @@ pub struct VirtQueue {
     indirect_supported: bool,
     /// The address check, cached from the first use of the rings.
     addrs_ok: Option<bool>,
+    /// The three rings, resolved once per state of the memory map.
+    views: RefCell<RingViews>,
     /// Where a refusal is reported. Silent until a transport sets one.
     log: Option<slog::Logger>,
+}
+
+#[derive(Default)]
+struct RingViews {
+    desc: CachedRange,
+    avail: CachedRange,
+    used: CachedRange,
 }
 
 impl VirtQueue {
@@ -197,7 +207,41 @@ impl VirtQueue {
             event_idx: false,
             indirect_supported: false,
             addrs_ok: None,
+            views: RefCell::default(),
             log: None,
+        }
+    }
+
+    /// Read a `T` that starts `offset` bytes into the available ring.
+    fn avail_read<T: Copy>(
+        &self,
+        physmap: &PhysMap,
+        offset: usize,
+    ) -> Option<T> {
+        let mut views = self.views.borrow_mut();
+        match views
+            .avail
+            .get(physmap, self.avail_addr, self.avail_ring_bytes())
+        {
+            Some(ring) => ring.read_at(offset).ok(),
+            None => read_one(physmap, self.avail_addr, offset),
+        }
+    }
+
+    /// Write a `T` that starts `offset` bytes into the used ring.
+    fn used_write<T: Copy>(
+        &self,
+        physmap: &PhysMap,
+        offset: usize,
+        val: &T,
+    ) -> Option<()> {
+        let mut views = self.views.borrow_mut();
+        match views
+            .used
+            .get(physmap, self.used_addr, self.used_ring_bytes())
+        {
+            Some(ring) => ring.write_at(offset, val).ok(),
+            None => write_one(physmap, self.used_addr, offset, val),
         }
     }
 
@@ -336,16 +380,20 @@ impl VirtQueue {
 
     /// Read the used ring `idx` from guest memory.
     ///
-    /// A device that completes through `VirtioCompletion` (virtio-blk)
-    /// never updates `shadow_used_idx`. Only guest memory holds its
-    /// used index.
+    /// For devices using VirtioCompletion (like virtio-blk), the
+    /// VirtQueue's shadow_used_idx is never updated. This reads the
+    /// actual used_ring->idx that VirtioCompletion wrote to guest memory.
+    ///
+    /// Takes the untracked view. The migration export calls this after
+    /// the final dirty pass, and a read fault on the tracked view marks
+    /// the page dirty, which fails the commit.
     pub fn read_used_ring_idx(&self, physmap: &PhysMap) -> u16 {
         if self.used_addr == 0 {
             return 0;
         }
         let gpa = self.used_addr + 2;
         physmap
-            .lookup(gpa, 2)
+            .lookup_untracked(gpa, 2)
             .and_then(|sub| sub.read::<u16>().ok())
             .unwrap_or(0)
     }
@@ -481,15 +529,33 @@ impl VirtQueue {
         if idx >= self.size {
             return None;
         }
-        let offset = u64::from(idx) * 16;
-        let gpa = self.desc_addr + offset;
-        let sub = physmap.lookup(gpa, 16)?;
-        sub.read::<VirtqDesc>().ok()
+        let offset = usize::from(idx) * 16;
+        let mut views = self.views.borrow_mut();
+        match views
+            .desc
+            .get(physmap, self.desc_addr, self.desc_table_bytes())
+        {
+            Some(table) => table.read_at(offset).ok(),
+            None => read_one(physmap, self.desc_addr, offset),
+        }
     }
 
     /// Take the next head from the available ring, or `None` if the
     /// ring is empty.
     pub fn pop_avail(&mut self, physmap: &PhysMap) -> Option<u16> {
+        match self.pop_entry(physmap) {
+            Entry::Head(head) => Some(head),
+            Entry::Empty | Entry::Refused => None,
+        }
+    }
+
+    /// Take the next entry of the available ring, saying whether there
+    /// was none or it named a descriptor outside the queue.
+    fn pop_entry(&mut self, physmap: &PhysMap) -> Entry {
+        self.read_entry(physmap).unwrap_or(Entry::Empty)
+    }
+
+    fn read_entry(&mut self, physmap: &PhysMap) -> Option<Entry> {
         if !self.is_configured() {
             return None;
         }
@@ -499,9 +565,8 @@ impl VirtQueue {
             return None;
         }
 
-        let avail_idx_gpa = self.avail_addr + 2;
-        let sub = physmap.lookup(avail_idx_gpa, 2)?;
-        let avail_idx: u16 = sub.read::<u16>().ok()?;
+        // Read the available ring index (at avail_addr + 2)
+        let avail_idx: u16 = self.avail_read(physmap, 2)?;
 
         // Descriptor reads must see the writes the guest made before it
         // stored avail_idx (VirtIO 1.3 sec 2.7.13).
@@ -511,18 +576,17 @@ impl VirtQueue {
             return None;
         }
 
-        let ring_offset = u64::from(self.last_avail_idx % self.size) * 2;
-        let ring_entry_gpa = self.avail_addr + 4 + ring_offset;
-        let sub = physmap.lookup(ring_entry_gpa, 2)?;
-        let desc_idx: u16 = sub.read::<u16>().ok()?;
+        // Read the descriptor index from the ring
+        let ring_offset = usize::from(self.last_avail_idx % self.size) * 2;
+        let desc_idx: u16 = self.avail_read(physmap, 4 + ring_offset)?;
 
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
 
         if desc_idx >= self.size {
-            return None;
+            return Some(Entry::Refused);
         }
 
-        Some(desc_idx)
+        Some(Entry::Head(desc_idx))
     }
 
     /// Take heads and give each to `each`, until the ring is empty or
@@ -544,18 +608,84 @@ impl VirtQueue {
         max: usize,
         mut each: impl FnMut(&mut VirtQueue, u16),
     ) -> usize {
+        self.drain_avail_until(physmap, max, |queue, head| {
+            each(queue, head);
+            Take::Keep
+        })
+    }
+
+    /// [`Self::drain_avail_until`] with `avail_event` left alone, and
+    /// returning how many ring entries it used up, refused ones
+    /// included.
+    ///
+    /// The guest keeps the threshold of the last armed drain, which it
+    /// has passed, so it does not kick for what it adds next. Nothing
+    /// else asks for this ring again: the caller owns its next drain.
+    pub fn drain_avail_quiet(
+        &mut self,
+        physmap: &PhysMap,
+        max: usize,
+        mut each: impl FnMut(&mut VirtQueue, u16) -> Take,
+    ) -> usize {
+        let mut seen = 0usize;
+        while seen < max {
+            match self.pop_entry(physmap) {
+                Entry::Empty => break,
+                Entry::Refused => {}
+                Entry::Head(head) => {
+                    if each(self, head) == Take::GiveBack {
+                        self.last_avail_idx =
+                            self.last_avail_idx.wrapping_sub(1);
+                        break;
+                    }
+                }
+            }
+            seen += 1;
+        }
+        seen
+    }
+
+    /// [`Self::drain_avail`], but `each` may give a head back.
+    ///
+    /// A head given back stays in the available ring and the drain
+    /// stops there. The guest kicked for it already and will not kick
+    /// again, so the caller owns the next drain of this ring.
+    pub fn drain_avail_until(
+        &mut self,
+        physmap: &PhysMap,
+        max: usize,
+        mut each: impl FnMut(&mut VirtQueue, u16) -> Take,
+    ) -> usize {
         let mut popped = 0usize;
+        // Entries used up, refused ones included. The cap is on these:
+        // a guest that keeps adding entries the device refuses would
+        // otherwise hold its vCPU in this loop for as long as it liked.
+        let mut seen = 0usize;
         loop {
             let before = self.last_avail_idx;
-            while popped < max {
-                let Some(head) = self.pop_avail(physmap) else {
-                    break;
-                };
-                popped += 1;
-                each(self, head);
+            let mut gave_back = false;
+            while seen < max {
+                match self.pop_entry(physmap) {
+                    Entry::Empty => break,
+                    Entry::Refused => {}
+                    Entry::Head(head) => {
+                        if each(self, head) == Take::GiveBack {
+                            // The cursor moved by one for a valid head,
+                            // so one step back returns exactly that one.
+                            self.last_avail_idx =
+                                self.last_avail_idx.wrapping_sub(1);
+                            gave_back = true;
+                            break;
+                        }
+                        popped += 1;
+                    }
+                }
+                seen += 1;
             }
             self.update_used_event(physmap);
-            if queue_drain_should_stop(self, before, popped >= max, physmap) {
+            if gave_back
+                || queue_drain_should_stop(self, before, seen >= max, physmap)
+            {
                 return popped;
             }
         }
@@ -577,10 +707,9 @@ impl VirtQueue {
         if !self.event_idx {
             return;
         }
-        let avail_event_gpa = self.used_addr + 4 + u64::from(self.size) * 8;
-        if let Some(sub) = physmap.lookup(avail_event_gpa, 2) {
-            let _ = sub.write::<u16>(&self.last_avail_idx);
-        }
+        // avail_event is at end of used ring: used_addr + 4 + size*8
+        let avail_event = 4 + usize::from(self.size) * 8;
+        let _ = self.used_write(physmap, avail_event, &self.last_avail_idx);
         fence(Ordering::SeqCst);
     }
 
@@ -594,11 +723,7 @@ impl VirtQueue {
         if !self.event_idx || !self.is_configured() {
             return false;
         }
-        let avail_idx_gpa = self.avail_addr + 2;
-        match physmap
-            .lookup(avail_idx_gpa, 2)
-            .and_then(|sub| sub.read::<u16>().ok())
-        {
+        match self.avail_read::<u16>(physmap, 2) {
             Some(avail_idx) => avail_idx != self.last_avail_idx,
             None => false,
         }
@@ -628,10 +753,8 @@ impl VirtQueue {
     ) -> bool {
         if !self.event_idx {
             if self.avail_addr != 0 {
-                if let Some(sub) = physmap.lookup(self.avail_addr, 2) {
-                    if let Ok(flags) = sub.read::<u16>() {
-                        return flags & bits::VIRTQ_AVAIL_F_NO_INTERRUPT == 0;
-                    }
+                if let Some(flags) = self.avail_read::<u16>(physmap, 0) {
+                    return flags & bits::VIRTQ_AVAIL_F_NO_INTERRUPT == 0;
                 }
             }
             return true;
@@ -645,11 +768,8 @@ impl VirtQueue {
         let new_used_idx = self.read_used_idx(physmap);
 
         // Layout: flags(2) + idx(2) + ring(2*N) + used_event(2)
-        let used_event_gpa = self.avail_addr + 4 + u64::from(self.size) * 2;
-        let used_event = match physmap
-            .lookup(used_event_gpa, 2)
-            .and_then(|sub| sub.read::<u16>().ok())
-        {
+        let used_event_at = 4 + usize::from(self.size) * 2;
+        let used_event = match self.avail_read::<u16>(physmap, used_event_at) {
             Some(v) => v,
             None => return true, // Unreadable: interrupt.
         };
@@ -665,25 +785,17 @@ impl VirtQueue {
     pub fn push_used(&mut self, physmap: &PhysMap, desc_idx: u16, len: u32) {
         let used_idx = self.shadow_used_idx;
 
-        // Entry: id (u32) + len (u32)
-        let ring_offset = u64::from(used_idx % self.size) * 8;
-        let entry_gpa = self.used_addr + 4 + ring_offset;
-        if let Some(sub) = physmap.lookup(entry_gpa, 8) {
-            let _ = sub.write::<u32>(&(u32::from(desc_idx)));
-            if let Some(len_sub) = sub.subregion(4, 4) {
-                let _ = len_sub.write::<u32>(&len);
-            }
-        }
+        // Write the used ring entry: id (u32) + len (u32)
+        let entry = 4 + usize::from(used_idx % self.size) * 8;
+        let _ = self.used_write(physmap, entry, &u32::from(desc_idx));
+        let _ = self.used_write(physmap, entry + 4, &len);
 
         // The guest must see the entry before the new used_idx
         // (VirtIO 1.3 sec 2.7.8).
         fence(Ordering::Release);
 
         self.shadow_used_idx = used_idx.wrapping_add(1);
-        let used_idx_gpa = self.used_addr + 2;
-        if let Some(sub) = physmap.lookup(used_idx_gpa, 2) {
-            let _ = sub.write::<u16>(&self.shadow_used_idx);
-        }
+        let _ = self.used_write(physmap, 2, &self.shadow_used_idx);
     }
 
     /// The used ring address and queue size, for a completion path that
@@ -821,6 +933,25 @@ impl VirtQueue {
     }
 }
 
+/// What a drain does with the head it just took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    /// The device owns the head and must put it on the used ring.
+    Keep,
+    /// The head goes back to the available ring, untouched.
+    GiveBack,
+}
+
+/// One step along the available ring.
+enum Entry {
+    /// The guest has added nothing new.
+    Empty,
+    /// The entry named a descriptor outside the queue. The cursor has
+    /// moved past it.
+    Refused,
+    Head(u16),
+}
+
 /// Whether a drain that just armed `avail_event` is finished.
 ///
 /// It stops when the last pass made no progress (an unreadable entry
@@ -846,13 +977,39 @@ fn vring_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
         < new_idx.wrapping_sub(old_idx)
 }
 
+/// Read one `T` from a ring that is not mapped whole.
+///
+/// A ring that passed `validate_addrs` never comes here. One that did
+/// not still answers for the parts that are mapped, as it did when
+/// every access was its own lookup.
+pub(crate) fn read_one<T: Copy>(
+    physmap: &PhysMap,
+    base: u64,
+    offset: usize,
+) -> Option<T> {
+    let gpa = base.checked_add(offset as u64)?;
+    physmap.lookup(gpa, size_of::<T>())?.read::<T>().ok()
+}
+
+/// The write-side counterpart to [`read_one`].
+pub(crate) fn write_one<T: Copy>(
+    physmap: &PhysMap,
+    base: u64,
+    offset: usize,
+    val: &T,
+) -> Option<()> {
+    let gpa = base.checked_add(offset as u64)?;
+    physmap.lookup(gpa, size_of::<T>())?.write::<T>(val).ok()
+}
+
+/// Align `val` up to the next multiple of `align`.
 /// `align` must be a power of 2.
 fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
 mod completion;
-pub use completion::VirtioCompletion;
+pub use completion::{Flow, VirtioCompletion, FLOW_WORKERS};
 
 #[cfg(test)]
 mod tests;

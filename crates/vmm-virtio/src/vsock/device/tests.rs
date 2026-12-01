@@ -148,14 +148,14 @@ fn test_logger() -> slog::Logger {
     slog::Logger::root(slog::Discard, slog::o!())
 }
 
-/// A device whose socket directory `bind_restricted` creates. Creating
-/// it here would race the umask that `bind_restricted` sets for its
-/// bind.
-fn test_vsock(physmap: Arc<PhysMap>) -> (PathBuf, VirtioVsock) {
+/// A device whose socket sits in a directory `bind_restricted`
+/// makes itself. Making it here instead would race the umask that
+/// `bind_restricted` sets around its own bind.
+pub(super) fn test_vsock(physmap: Arc<PhysMap>) -> (PathBuf, VirtioVsock) {
     static SEQ: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "rust-bhyve-vsock-{}-{}",
+        "rshyve-vsock-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -808,9 +808,47 @@ fn a_reset_waits_out_a_delivery_already_inside() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A driver may reprogram the receive ring without a reset and free the
-/// old ring at once. A delivery inside `pair_rx` holds a chain and a
-/// writer for the old ring, so the reprogram must wait for it.
+/// A snapshot copies RAM once pause returns, so pause has to wait out
+/// a delivery that passed its pause check before the gate shut.
+#[test]
+fn a_pause_waits_out_a_delivery_already_inside() {
+    let (physmap, _queues) = rx_ring();
+    let (dir, vsock) = test_vsock(Arc::clone(&physmap));
+    let vsock = Arc::new(vsock);
+
+    let delivery = vsock.shared.delivery.lock().expect("delivery lock");
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&finished);
+    let device = Arc::clone(&vsock);
+    let pauser = std::thread::spawn(move || {
+        device.pause();
+        done.store(true, Ordering::Release);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !vsock.shared.gate.is_paused() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(vsock.shared.gate.is_paused(), "the pause never started");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !finished.load(Ordering::Acquire),
+        "the pause returned while a delivery still held the ring",
+    );
+
+    drop(delivery);
+    pauser.join().expect("pause thread");
+    assert!(finished.load(Ordering::Acquire));
+
+    vsock.halt();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A driver may program the receive ring again without resetting the
+/// device, and it frees the old ring as soon as it has. A delivery
+/// already inside `pair_rx` holds the chain it took off the stash and
+/// the writer that names the old ring, so dropping the cached ones
+/// does not reach it: the reprogram has to wait it out.
 #[test]
 fn a_reprogrammed_rx_ring_waits_out_a_delivery_already_inside() {
     const SENTINEL: u8 = 0x5a;
@@ -848,7 +886,8 @@ fn a_reprogrammed_rx_ring_waits_out_a_delivery_already_inside() {
         .expect("a delivery is admitted");
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let (vsock, finished) = (&vsock, &finished);
+        scope.spawn(move || {
             vsock.queue_addr_set(VSOCK_RX_QUEUE, &reprogrammed);
             finished.store(true, Ordering::Release);
         });
@@ -1372,4 +1411,63 @@ fn a_transmit_ring_taken_whole_still_arms_the_next_kick() {
 
     vsock.halt();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Event buffers the driver posted at probe, at the event queue's own
+/// index.
+fn event_ring() -> (Arc<PhysMap>, Vec<VirtQueue>) {
+    let (physmap, mut queues) = rx_ring_full();
+    let event = queues.remove(0);
+    (
+        physmap,
+        vec![VirtQueue::new(RING_SIZE), VirtQueue::new(RING_SIZE), event],
+    )
+}
+
+/// A guest that was never restored gets no event, so its posted
+/// buffers stay with the device.
+#[test]
+fn an_event_kick_without_a_pending_reset_uses_no_buffer() {
+    let (physmap, mut queues) = event_ring();
+    let (_dir, vsock) = test_vsock(Arc::clone(&physmap));
+
+    assert!(!vsock.notify_queue(VSOCK_EVENT_QUEUE, &mut queues, &physmap));
+    assert_eq!(used_idx(&physmap), 0);
+}
+
+/// After a restore, one posted buffer carries the transport reset and
+/// the rest stay posted.
+#[test]
+fn a_pending_reset_fills_exactly_one_event_buffer() {
+    let (physmap, mut queues) = event_ring();
+    let (_dir, vsock) = test_vsock(Arc::clone(&physmap));
+    vsock.shared.transport_reset.store(true, Ordering::Release);
+
+    assert!(vsock.notify_queue(VSOCK_EVENT_QUEUE, &mut queues, &physmap));
+    assert_eq!(used_idx(&physmap), 1);
+    assert_eq!(used_entry(&physmap), (0, 4));
+    let mut event = [0xffu8; 4];
+    physmap
+        .lookup(BUF_GPA, 4)
+        .expect("mapped event")
+        .read_bytes(&mut event)
+        .expect("read event");
+    assert_eq!(u32::from_le_bytes(event), 0, "TRANSPORT_RESET is id 0");
+
+    // Sent once: a second kick finds nothing owed.
+    assert!(!vsock.notify_queue(VSOCK_EVENT_QUEUE, &mut queues, &physmap));
+    assert_eq!(used_idx(&physmap), 1);
+}
+
+/// A driver that resets the device starts with no connections, so a
+/// reset still owed from the restore is dropped with them.
+#[test]
+fn a_device_reset_drops_an_owed_transport_reset() {
+    let (physmap, mut queues) = event_ring();
+    let (_dir, vsock) = test_vsock(Arc::clone(&physmap));
+    vsock.shared.transport_reset.store(true, Ordering::Release);
+
+    VirtioDevice::reset(&vsock);
+
+    assert!(!vsock.notify_queue(VSOCK_EVENT_QUEUE, &mut queues, &physmap));
 }

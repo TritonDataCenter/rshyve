@@ -666,3 +666,35 @@ fn a_refused_queue_raises_one_msix_message_however_often_it_repeats() {
         "the needs-reset signal must reach an MSI-X driver exactly once",
     );
 }
+
+// Two vCPUs may write the command register of one device at once.
+// The BAR refresh must not wait for the PCI lock while it holds the
+// self reference, or each writer ends up holding what the other needs.
+#[test]
+fn concurrent_command_writes_do_not_deadlock() {
+    use std::time::{Duration, Instant};
+
+    let dev = make_test_device();
+    let writers: Vec<_> = (0..2u32)
+        .map(|n| {
+            let dev = Arc::clone(&dev);
+            std::thread::spawn(move || {
+                for i in 0..20_000u32 {
+                    dev.cfg_write(0x04, 2, (i ^ n) & 0x7);
+                }
+            })
+        })
+        .collect();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while writers.iter().any(|w| !w.is_finished()) {
+        assert!(
+            Instant::now() < deadline,
+            "config writers are stuck on each other"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for w in writers {
+        w.join().expect("config writer");
+    }
+}

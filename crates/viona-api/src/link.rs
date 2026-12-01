@@ -20,27 +20,57 @@ use std::io::{PipeReader, Result};
 use std::os::fd::AsRawFd;
 
 use crate::{
-    vioc_intr_poll, vioc_notify_mmio, vioc_ring_init_modern, vioc_ring_msi,
-    vioc_ring_state, PromiscMode, VionaFd, VIONA_VQ_MAX, VNA_IOC_DELETE,
-    VNA_IOC_INTR_POLL, VNA_IOC_RING_GET_STATE, VNA_IOC_RING_INIT_MODERN,
-    VNA_IOC_RING_INTR_CLR, VNA_IOC_RING_KICK, VNA_IOC_RING_PAUSE,
-    VNA_IOC_RING_RESET, VNA_IOC_RING_SET_MSI, VNA_IOC_RING_SET_STATE,
-    VNA_IOC_SET_FEATURES, VNA_IOC_SET_NOTIFY_IOP, VNA_IOC_SET_NOTIFY_MMIO,
-    VNA_IOC_SET_PROMISC,
+    vioc_intr_poll, vioc_intr_poll_mq, vioc_notify_mmio, vioc_ring_init_modern,
+    vioc_ring_msi, vioc_ring_state, PromiscMode, VionaFd, VIONA_INTR_WORDS,
+    VIONA_VQ_MAX, VNA_IOC_DELETE, VNA_IOC_INTR_POLL, VNA_IOC_INTR_POLL_MQ,
+    VNA_IOC_RING_GET_STATE, VNA_IOC_RING_INIT_MODERN, VNA_IOC_RING_INTR_CLR,
+    VNA_IOC_RING_KICK, VNA_IOC_RING_PAUSE, VNA_IOC_RING_RESET,
+    VNA_IOC_RING_SET_MSI, VNA_IOC_RING_SET_STATE, VNA_IOC_SET_FEATURES,
+    VNA_IOC_SET_NOTIFY_IOP, VNA_IOC_SET_NOTIFY_MMIO, VNA_IOC_SET_PAIRS,
+    VNA_IOC_SET_PROMISC, VNA_IOC_SET_USEPAIRS,
 };
 
+mod quiesce;
 #[cfg(test)]
 mod test;
 
-/// The poll band in which viona signals a pending interrupt.
+pub use quiesce::{quiesce, QuiesceFailed, Quiesced, Resumed};
+
+/// The band viona signals a pending interrupt in.
 ///
 /// The wait requests and tests the same constant, so the two cannot
 /// differ. Ordinary readability (`POLLIN`) means nothing here.
 const INTR_BAND: libc::c_short = libc::POLLRDBAND;
 
-/// The `VNA_IOC_INTR_POLL` output: the pending state of every ring, in
-/// ring order.
-pub type IntrStatus = [u32; VIONA_VQ_MAX as usize];
+/// The rings one interrupt poll found pending, a bit per ring in the
+/// layout `VNA_IOC_INTR_POLL_MQ` copies out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IntrStatus {
+    words: [u32; VIONA_INTR_WORDS],
+}
+
+impl IntrStatus {
+    /// A status with `rings` pending. A ring the bitmap has no bit for
+    /// is left out.
+    pub fn of(rings: &[u16]) -> Self {
+        let mut status = Self::default();
+        for &ring in rings {
+            if let Some(word) = status.words.get_mut(usize::from(ring) / 32) {
+                *word |= 1 << (ring % 32);
+            }
+        }
+        status
+    }
+
+    /// The pending rings, lowest first.
+    pub fn pending(&self) -> impl Iterator<Item = u16> + '_ {
+        (0u16..).zip(self.words.iter()).flat_map(|(word, bits)| {
+            (0..32u16)
+                .filter(move |bit| bits & (1 << bit) != 0)
+                .map(move |bit| word * 32 + bit)
+        })
+    }
+}
 
 /// The result of one wait for the kernel interrupt signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,10 +141,23 @@ pub trait LinkOps: Send + Sync {
     /// `VIRTIO_F_VERSION_1` selects the modern ring layout.
     fn set_features(&self, features: u64) -> Result<()>;
 
-    /// Read which rings have an interrupt pending.
+    /// Read which of the first `rings` rings have an interrupt
+    /// pending.
     ///
-    /// One entry per ring, non-zero for a ring with pending work.
-    fn intr_status(&self) -> Result<IntrStatus>;
+    /// The kernel refuses a count above the rings in use, so the
+    /// caller keeps `rings` in step with [`Self::set_use_pairs`].
+    fn intr_status(&self, rings: u16) -> Result<IntrStatus>;
+
+    /// Give the link `pairs` receive and transmit ring pairs. Ring
+    /// `2k` receives for pair `k` and ring `2k + 1` transmits.
+    ///
+    /// The kernel builds every ring again, so it refuses the call
+    /// unless all of them are reset, and it needs interface version 6.
+    fn set_pairs(&self, pairs: u16) -> Result<()>;
+
+    /// Spread received frames over the first `pairs` pairs, which is
+    /// the driver's `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+    fn set_use_pairs(&self, pairs: u16) -> Result<()>;
 
     /// Clear one ring's pending interrupt.
     ///
@@ -130,16 +173,24 @@ pub trait LinkOps: Send + Sync {
     /// demand.
     fn wait_intr(&self, stop: &PipeReader) -> Result<IntrWait>;
 
-    /// Name the I/O port the guest writes to kick a ring.
+    /// Name the I/O port the guest writes to kick a ring, or 0 for
+    /// none.
     ///
-    /// The kernel then receives the kick directly, with no vCPU exit to
-    /// userspace.
-    fn set_notify_iop(&self, port: u16) -> Result<()>;
+    /// The kernel then takes the kick itself, and the vCPU does not
+    /// leave to userspace for it. The call takes the VM write lock, so
+    /// it needs `rings` to prove no ring worker is alive.
+    fn set_notify_iop(&self, rings: &Quiesced, port: u16) -> Result<()>;
 
-    /// Name the memory address the guest writes to kick a ring.
+    /// Name the memory window the guest writes to kick a ring. An
+    /// address of 0 removes the window.
     ///
     /// The modern transport counterpart of [`Self::set_notify_iop`].
-    fn set_notify_mmio(&self, addr: u64, size: u32) -> Result<()>;
+    fn set_notify_mmio(
+        &self,
+        rings: &Quiesced,
+        addr: u64,
+        size: u32,
+    ) -> Result<()>;
 
     /// Set which traffic the link passes to the guest.
     fn set_promisc(&self, mode: PromiscMode) -> Result<()>;
@@ -179,7 +230,7 @@ impl LinkOps for VionaFd {
             rim_qaddr_used: used,
             ..Default::default()
         };
-        // Safety: the command copies in one vioc_ring_init_modern, and
+        // SAFETY: the command copies in one vioc_ring_init_modern, and
         // that is what `rim` is.
         unsafe { self.ioctl(VNA_IOC_RING_INIT_MODERN, &mut rim) }?;
         Ok(())
@@ -202,7 +253,7 @@ impl LinkOps for VionaFd {
 
     fn ring_set_state(&self, state: &vioc_ring_state) -> Result<()> {
         let mut state = *state;
-        // Safety: the command copies in one vioc_ring_state, and that
+        // SAFETY: the command copies in one vioc_ring_state, and that
         // is what `state` is.
         unsafe { self.ioctl(VNA_IOC_RING_SET_STATE, &mut state) }?;
         Ok(())
@@ -213,7 +264,7 @@ impl LinkOps for VionaFd {
             vrs_index: ring,
             ..Default::default()
         };
-        // Safety: the command copies out one vioc_ring_state, and that
+        // SAFETY: the command copies out one vioc_ring_state, and that
         // is what `state` is.
         unsafe { self.ioctl(VNA_IOC_RING_GET_STATE, &mut state) }?;
         Ok(state)
@@ -226,7 +277,7 @@ impl LinkOps for VionaFd {
             rm_msg: msg,
             ..Default::default()
         };
-        // Safety: the command copies in one vioc_ring_msi, and that is
+        // SAFETY: the command copies in one vioc_ring_msi, and that is
         // what `msi` is.
         unsafe { self.ioctl(VNA_IOC_RING_SET_MSI, &mut msi) }?;
         Ok(())
@@ -234,18 +285,47 @@ impl LinkOps for VionaFd {
 
     fn set_features(&self, features: u64) -> Result<()> {
         let mut feat = features;
-        // Safety: the command copies in one u64, and that is what
+        // SAFETY: the command copies in one u64, and that is what
         // `feat` is.
         unsafe { self.ioctl(VNA_IOC_SET_FEATURES, &mut feat) }?;
         Ok(())
     }
 
-    fn intr_status(&self) -> Result<IntrStatus> {
-        let mut poll_data = vioc_intr_poll::default();
-        // Safety: the command copies out one vioc_intr_poll, and that
-        // is what `poll_data` is.
-        unsafe { self.ioctl(VNA_IOC_INTR_POLL, &mut poll_data) }?;
-        Ok(poll_data.vip_status)
+    /// One pair is read with the command every interface version
+    /// has, so a link that never asked for more pairs runs on a kernel
+    /// that has no `VNA_IOC_INTR_POLL_MQ`.
+    fn intr_status(&self, rings: u16) -> Result<IntrStatus> {
+        if rings <= VIONA_VQ_MAX {
+            let mut poll_data = vioc_intr_poll::default();
+            // SAFETY: the command copies out one vioc_intr_poll, and
+            // that is what `poll_data` is.
+            unsafe { self.ioctl(VNA_IOC_INTR_POLL, &mut poll_data) }?;
+            let pending: Vec<u16> = (0u16..)
+                .zip(poll_data.vip_status)
+                .filter_map(|(ring, set)| (set != 0).then_some(ring))
+                .collect();
+            return Ok(IntrStatus::of(&pending));
+        }
+        let mut poll_data = vioc_intr_poll_mq {
+            vipm_nrings: rings,
+            ..Default::default()
+        };
+        // SAFETY: the command copies in the ring count and copies out
+        // one vioc_intr_poll_mq, and that is what `poll_data` is.
+        unsafe { self.ioctl(VNA_IOC_INTR_POLL_MQ, &mut poll_data) }?;
+        Ok(IntrStatus {
+            words: poll_data.vipm_status,
+        })
+    }
+
+    fn set_pairs(&self, pairs: u16) -> Result<()> {
+        self.ioctl_usize(VNA_IOC_SET_PAIRS, usize::from(pairs))?;
+        Ok(())
+    }
+
+    fn set_use_pairs(&self, pairs: u16) -> Result<()> {
+        self.ioctl_usize(VNA_IOC_SET_USEPAIRS, usize::from(pairs))?;
+        Ok(())
     }
 
     fn ring_intr_clr(&self, ring: u16) -> Result<()> {
@@ -269,7 +349,7 @@ impl LinkOps for VionaFd {
                     revents: 0,
                 },
             ];
-            // Safety: both descriptors are open for this call, and the
+            // SAFETY: both descriptors are open for this call, and the
             // count matches the array.
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if ret < 0 {
@@ -294,20 +374,33 @@ impl LinkOps for VionaFd {
         }
     }
 
-    fn set_notify_iop(&self, port: u16) -> Result<()> {
-        self.ioctl_usize(VNA_IOC_SET_NOTIFY_IOP, port as usize)?;
+    fn set_notify_iop(&self, rings: &Quiesced, port: u16) -> Result<()> {
+        quiesced_here(rings, self)?;
+        self.hook_ioctl_usize(VNA_IOC_SET_NOTIFY_IOP, port as usize)?;
         Ok(())
     }
 
-    fn set_notify_mmio(&self, addr: u64, size: u32) -> Result<()> {
+    fn set_notify_mmio(
+        &self,
+        rings: &Quiesced,
+        addr: u64,
+        size: u32,
+    ) -> Result<()> {
+        quiesced_here(rings, self)?;
+        // A null payload is how the kernel is told to remove the
+        // window (`viona_main.c`, `viona_ioc_set_notify_mmio`).
+        if addr == 0 {
+            self.hook_ioctl_usize(VNA_IOC_SET_NOTIFY_MMIO, 0)?;
+            return Ok(());
+        }
         let mut vim = vioc_notify_mmio {
             vim_address: addr,
             vim_size: size,
             ..Default::default()
         };
-        // Safety: the command copies in one vioc_notify_mmio, and that
+        // SAFETY: the command copies in one vioc_notify_mmio, and that
         // is what `vim` is.
-        unsafe { self.ioctl(VNA_IOC_SET_NOTIFY_MMIO, &mut vim) }?;
+        unsafe { self.hook_ioctl(VNA_IOC_SET_NOTIFY_MMIO, &mut vim) }?;
         Ok(())
     }
 
@@ -325,8 +418,18 @@ impl LinkOps for VionaFd {
     }
 }
 
-/// The meaning of one `poll(2)` wakeup, or `None` for a wakeup with no
-/// known event.
+/// Refuse a proof made for another link.
+fn quiesced_here(rings: &Quiesced, link: &VionaFd) -> Result<()> {
+    if rings.covers(link) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "the rings of another link were stopped",
+    ))
+}
+
+/// What one `poll(2)` wakeup means, or `None` to wait again.
 ///
 /// `link` and `stop` are the events each descriptor reported. The stop
 /// descriptor is checked first: the halt closes the write end, so it

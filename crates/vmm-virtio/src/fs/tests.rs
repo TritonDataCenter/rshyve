@@ -431,6 +431,59 @@ fn notify_queue_caps_collection_at_queue_size() {
     assert_eq!(queues[req].read_used_idx(&physmap), 0);
 }
 
+// A guest that re-posts heads and kicks without waiting for replies
+// must not grow the work queue past what its descriptors could hold.
+// The heads over the cap are answered, not left on the ring: an
+// EVENT_IDX driver would never kick for them again. The answer is an
+// error header, because Linux takes a reply with nothing written for a
+// success.
+#[test]
+fn notify_queue_answers_the_heads_over_the_backlog_cap() {
+    let (physmap, mut queues, fs) = ring(2, 0);
+    let req = usize::from(FS_REQUEST_QUEUE);
+    let cap = 4 * usize::from(queues[req].size()) + 1;
+    seed_fuse_init(&physmap);
+    seed_reply_window(&physmap);
+    park_the_worker(&fs);
+
+    let mut avail = 0u16;
+    for _ in 0..16 {
+        avail = avail.wrapping_add(queues[req].size());
+        physmap
+            .lookup(AVAIL_GPA + 2, 2)
+            .expect("mapped avail index")
+            .write::<u16>(&avail)
+            .expect("write avail index");
+        fs.notify_queue(FS_REQUEST_QUEUE, &mut queues, &physmap);
+    }
+
+    assert_eq!(fs.inflight.load(Ordering::Acquire), cap);
+    assert_eq!(queues[req].last_avail_idx(), avail);
+    assert!(!queues[req].has_new_avail(&physmap));
+    let used: u16 = physmap
+        .lookup(USED_GPA + 2, 2)
+        .expect("mapped used index")
+        .read()
+        .expect("read used index");
+    assert_eq!(usize::from(used), usize::from(avail) - cap);
+
+    let last = u64::from(used.wrapping_sub(1) % queues[req].size());
+    let used_len: u32 = physmap
+        .lookup(USED_GPA + 4 + last * 8 + 4, 4)
+        .expect("mapped used element")
+        .read()
+        .expect("read used length");
+    assert_eq!(used_len as usize, fuse::FUSE_OUT_HEADER_SIZE);
+    let reply = reply_window(&physmap);
+    let hdr: fuse::FuseOutHeader = fuse::read_at(&reply).expect("reply header");
+    // Linux EIO, and the unique of the request seeded above.
+    assert_eq!((hdr.len, hdr.error, hdr.unique), (16, -5, 1));
+    assert!(reply[fuse::FUSE_OUT_HEADER_SIZE..]
+        .iter()
+        .all(|b| *b == REPLY_SENTINEL));
+    fs.resume();
+}
+
 #[test]
 fn reset_clears_the_negotiated_features_and_completions() {
     let (physmap, mut queues, fs) = ring(8, 1);
@@ -977,4 +1030,14 @@ fn a_notification_refused_by_a_reset_touches_nothing() {
 fn the_declared_halt_budget_is_the_deadline_the_halt_polls() {
     let fs = test_fs(Arc::new(PhysMap::new()));
     assert_eq!(Lifecycle::halt_budget(&fs), FS_HALT_BUDGET);
+}
+
+/// A save would restore empty FUSE tables under a guest that still
+/// holds the old node ids, so the device refuses to be saved.
+#[test]
+fn virtio_fs_blocks_a_snapshot_or_migration() {
+    let fs = test_fs(Arc::new(PhysMap::new()));
+    let why = fs.migration_blocker().expect("a blocker");
+    assert!(why.contains("virtio-fs"), "{why}");
+    fs.halt();
 }

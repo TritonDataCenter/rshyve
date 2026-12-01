@@ -17,7 +17,9 @@ mod ffi;
 mod link;
 
 pub use ffi::*;
-pub use link::{IntrStatus, IntrWait, LinkOps};
+pub use link::{
+    quiesce, IntrStatus, IntrWait, LinkOps, QuiesceFailed, Quiesced, Resumed,
+};
 
 pub const VIONA_DEV_PATH: &str = "/dev/viona";
 
@@ -114,8 +116,8 @@ impl Call {
             "cmd {cmd:#x} sent {} bytes",
             data.len(),
         );
-        // Safety: the bytes came from one T. A Vec buffer has no
-        // alignment guarantee, so the read is unaligned.
+        // SAFETY: the bytes came from one T, and a Vec's buffer has
+        // no alignment to promise, so the read is unaligned.
         unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<T>()) }
     }
 }
@@ -139,7 +141,7 @@ impl VionaFd {
             c_linkid: link_id,
             c_vmfd: vm.as_raw_fd(),
         };
-        // Safety: the kernel reads one vioc_create for this command.
+        // SAFETY: the kernel reads one vioc_create for this command.
         let _ = unsafe { self.ioctl(VNA_IOC_CREATE, &mut vna_create) }?;
         Ok(())
     }
@@ -168,6 +170,30 @@ impl VionaFd {
     ///
     /// `data` must be valid for every copyin and copyout the ioctl does.
     pub unsafe fn ioctl<T>(&self, cmd: i32, data: *mut T) -> Result<i32> {
+        refuse_hook_cmd(cmd)?;
+        // SAFETY: the caller's contract is this function's.
+        unsafe { self.ioctl_any(cmd, data) }
+    }
+
+    /// Change the notify hook. Only [`LinkOps`] calls this, behind a
+    /// [`Quiesced`] proof.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::ioctl`].
+    pub(crate) unsafe fn hook_ioctl<T>(
+        &self,
+        cmd: i32,
+        data: *mut T,
+    ) -> Result<i32> {
+        // SAFETY: the caller's contract is this function's.
+        unsafe { self.ioctl_any(cmd, data) }
+    }
+
+    /// # Safety
+    ///
+    /// As for [`Self::ioctl`].
+    unsafe fn ioctl_any<T>(&self, cmd: i32, data: *mut T) -> Result<i32> {
         match &self.0 {
             Chan::Dev(fp) => {
                 ioctl(fp.as_raw_fd(), cmd, data as *mut libc::c_void)
@@ -176,10 +202,11 @@ impl VionaFd {
             // field order. It then writes back the reply the test set for
             // this command, so a copy-out differs from the input.
             //
-            // Safety: by the caller contract, `data` points at one
-            // initialized T, writable for the same length. Every ioctl
-            // payload names its padding, so no byte read here is
-            // uninitialized, and the reply has the size of T.
+            // SAFETY: the caller's contract above says `data` points
+            // at one initialized T, writable for the same length.
+            // Every ioctl payload names its padding, so no byte read
+            // here is uninitialized, and the bytes written back came
+            // from a value of that size.
             #[cfg(test)]
             Chan::Record(_, rec) => {
                 let sent = std::slice::from_raw_parts(
@@ -208,16 +235,41 @@ impl VionaFd {
     }
 
     pub fn ioctl_usize(&self, cmd: i32, data: usize) -> Result<i32> {
+        refuse_hook_cmd(cmd)?;
+        self.ioctl_usize_any(cmd, data)
+    }
+
+    /// Change the notify hook by value. Only [`LinkOps`] calls this,
+    /// behind a [`Quiesced`] proof.
+    pub(crate) fn hook_ioctl_usize(
+        &self,
+        cmd: i32,
+        data: usize,
+    ) -> Result<i32> {
+        // A null pointer is the one value the window command takes:
+        // it removes the window and copies nothing in.
+        if cmd == VNA_IOC_SET_NOTIFY_MMIO && data == 0 {
+            return self.ioctl_raw(cmd, 0);
+        }
+        self.ioctl_usize_any(cmd, data)
+    }
+
+    fn ioctl_usize_any(&self, cmd: i32, data: usize) -> Result<i32> {
         if !Self::ioctl_usize_safe(cmd) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "unsafe cmd provided",
             ));
         }
+        self.ioctl_raw(cmd, data)
+    }
+
+    fn ioctl_raw(&self, cmd: i32, data: usize) -> Result<i32> {
         match &self.0 {
-            // Safety: `ioctl_usize_safe` admits only commands that do
-            // not treat the data argument as a copyin/copyout pointer.
-            // The caller owns any other side effects.
+            // SAFETY: every caller passes either a command that does
+            // not read the data argument as a pointer, or the window
+            // command with a null pointer, which the kernel checks
+            // before any copyin.
             Chan::Dev(fp) => unsafe {
                 ioctl(fp.as_raw_fd(), cmd, data as *mut libc::c_void)
             },
@@ -237,7 +289,8 @@ impl VionaFd {
     /// Read the features the kernel driver offers.
     pub fn get_features(&self) -> Result<u64> {
         let mut feat: u64 = 0;
-        // Safety: the command copies out one u64, which `feat` is.
+        // SAFETY: the command copies out one u64, and that is what
+        // `feat` is.
         unsafe { self.ioctl(VNA_IOC_GET_FEATURES, &mut feat) }?;
         Ok(feat)
     }
@@ -279,6 +332,20 @@ impl VionaFd {
         )
     }
 }
+/// The commands that change the notify hook.
+///
+/// They take the VM write lock, so they go only through [`LinkOps`],
+/// which asks for proof that no ring worker is alive.
+fn refuse_hook_cmd(cmd: i32) -> Result<()> {
+    if matches!(cmd, VNA_IOC_SET_NOTIFY_IOP | VNA_IOC_SET_NOTIFY_MMIO) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the notify hook changes only with the rings stopped",
+        ));
+    }
+    Ok(())
+}
+
 impl AsRawFd for VionaFd {
     fn as_raw_fd(&self) -> RawFd {
         self.file().as_raw_fd()

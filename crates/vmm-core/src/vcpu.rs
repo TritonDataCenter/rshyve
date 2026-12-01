@@ -16,7 +16,10 @@
 
 use std::sync::Arc;
 
-use bhyve_api::{seg_desc, vm_exit, vm_reg_name, VRS_RUN};
+#[cfg(not(target_os = "freebsd"))]
+use bhyve_api::vm_exit;
+pub use bhyve_api::VRS_RUN;
+use bhyve_api::{seg_desc, vm_reg_name};
 
 use crate::exits::{VmEntry, VmExit};
 use crate::hdl::VmmHdl;
@@ -136,6 +139,18 @@ impl Vcpu {
         self.hdl.vcpu_set_run_state(self.id, state, sipi_vector)
     }
 
+    /// Read the XSAVE area, `len` bytes: the host's area size.
+    pub fn get_fpu(&self, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        self.hdl.vcpu_get_fpu(self.id, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Load an XSAVE area in the host's standard format.
+    pub fn set_fpu(&self, area: &[u8]) -> std::io::Result<()> {
+        self.hdl.vcpu_set_fpu(self.id, area)
+    }
+
     /// Reset all vCPU state to x86 power-on defaults.
     ///
     /// Issues `VM_RESET_CPU`, which sets all registers, segment
@@ -186,10 +201,12 @@ impl Vcpu {
     /// Enter the guest with a specific entry command and return the
     /// parsed VM exit.
     ///
-    /// The caller builds a [`VmEntry`] (usually `VmEntry::Run` for the
-    /// first entry, then `VmEntry::InoutFulfill` or
-    /// `VmEntry::MmioFulfill` after it handles an exit). This method
-    /// returns at the next exit.
+    /// This is the primary execution method. The caller constructs a
+    /// [`VmEntry`] (usually `VmEntry::Run` for the first entry, then
+    /// `VmEntry::InoutFulfill` or `VmEntry::MmioFulfill` after
+    /// handling an exit) and this method enters the guest and returns
+    /// when the next exit occurs.
+    #[cfg(not(target_os = "freebsd"))]
     pub fn enter(
         &self,
         entry: &VmEntry,
@@ -210,5 +227,25 @@ impl Vcpu {
         })?;
 
         Ok(VmExit::parse(&raw_exit, api_version))
+    }
+
+    /// Enter the guest and return the next exit.
+    ///
+    /// FreeBSD has no fulfil-on-entry protocol, so the handle completes
+    /// `entry` with register writes before it runs the vCPU.
+    #[cfg(target_os = "freebsd")]
+    pub fn enter(
+        &self,
+        entry: &VmEntry,
+        _api_version: u32,
+    ) -> Result<VmExit, EnterError> {
+        self.hdl.vcpu_enter(self.id, entry)
+    }
+
+    /// Tell the handle this vCPU's thread is ending. FreeBSD's pause
+    /// waits for every thread that has entered.
+    pub fn leave(&self) {
+        #[cfg(target_os = "freebsd")]
+        self.hdl.vcpu_leave(self.id);
     }
 }

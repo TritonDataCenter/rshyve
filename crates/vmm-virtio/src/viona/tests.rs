@@ -15,14 +15,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use viona_api::{vioc_ring_state, IntrStatus, IntrWait, LinkOps, PromiscMode};
+use viona_api::{
+    vioc_ring_state, IntrStatus, IntrWait, LinkOps, PromiscMode, Quiesced,
+};
 
 use super::halt::{halt_link, stop_poller, Poller};
 use super::VirtioViona;
 
 mod device;
 mod errors;
+mod gate;
+mod hook;
 mod intr;
+mod pairs;
 
 /// One kind of kernel call the device makes.
 ///
@@ -38,6 +43,8 @@ enum Op {
     RingGetState,
     RingSetMsi,
     SetFeatures,
+    SetPairs,
+    SetUsePairs,
     IntrStatus,
     RingIntrClr,
     SetNotifyIop,
@@ -69,6 +76,8 @@ enum Step {
     },
     RingIntrClr(u16),
     SetFeatures(u64),
+    SetPairs(u16),
+    SetUsePairs(u16),
     SetNotifyIop(u16),
     SetNotifyMmio {
         addr: u64,
@@ -112,7 +121,15 @@ struct Hold {
     release: mpsc::Receiver<()>,
 }
 
-/// A wait this long means a thread is stuck, not slow.
+/// The rings of a device with the most pairs it can have.
+const MAX_RINGS: usize = super::MAX_QUEUE_PAIRS as usize * 2;
+
+/// The pairs in use on a device that never asked for more.
+fn one_pair() -> Mutex<u16> {
+    Mutex::new(1)
+}
+
+/// A wait this long means a thread is wedged, not slow.
 const WEDGED: Duration = Duration::from_secs(15);
 
 /// A link that records the calls the device makes.
@@ -130,14 +147,26 @@ struct TestLink {
     device: OnceLock<Weak<VirtioViona>>,
     /// The calls that ran with the device lock held.
     locked: Mutex<Vec<Step>>,
-    /// What `intr_status` reports pending, one entry per ring.
-    status: IntrStatus,
-    /// Where the poll thread stops, once.
+    /// The rings `intr_status` reports pending.
+    pending: Vec<u16>,
+    /// The pairs in use, which bound the rings a poll may ask about
+    /// the way the kernel's count does.
+    use_pairs: Mutex<u16>,
+    /// The ring count each poll asked about.
+    polled: Mutex<Vec<u16>>,
+    /// Where the poll thread is held, once.
     park: Mutex<Option<Park>>,
     /// A call that a signal interrupts, and how many times remain.
     interrupted: Mutex<Option<(Op, usize)>>,
     /// `ring_get_state` reports a used cursor that wrapped to zero.
     wrapped_used: bool,
+    /// The ring size `ring_get_state` reports. 0 is a ring the kernel
+    /// was never given.
+    ring_size: u16,
+    /// Keep what `ring_set_state` wrote and report it back, the way a
+    /// kernel does, until a reset clears it.
+    remember: bool,
+    remembered: Mutex<[Option<vioc_ring_state>; MAX_RINGS]>,
 }
 
 impl TestLink {
@@ -148,14 +177,47 @@ impl TestLink {
             delete_hold: Mutex::new(None),
             device: OnceLock::new(),
             locked: Mutex::new(Vec::new()),
-            status: IntrStatus::default(),
+            pending: Vec::new(),
+            use_pairs: Mutex::new(1),
+            polled: Mutex::new(Vec::new()),
             park: Mutex::new(None),
             interrupted: Mutex::new(None),
             wrapped_used: false,
+            ring_size: 0,
+            remember: false,
+            remembered: Mutex::new([None; MAX_RINGS]),
         }
     }
 
-    /// A link whose kernel refuses `ops` and accepts the rest.
+    /// A link whose rings hold the state written to them.
+    fn remembering(mut self) -> Self {
+        self.remember = true;
+        self
+    }
+
+    fn remembered(&self, ring: u16) -> Option<vioc_ring_state> {
+        if !self.remember {
+            return None;
+        }
+        let slots = self.remembered.lock().expect("remembered lock");
+        slots.get(usize::from(ring)).copied().flatten()
+    }
+
+    fn set_remembered(&self, ring: u16, state: Option<vioc_ring_state>) {
+        let mut slots = self.remembered.lock().expect("remembered lock");
+        if let Some(slot) = slots.get_mut(usize::from(ring)) {
+            *slot = state;
+        }
+    }
+
+    /// A link whose kernel holds a programmed ring of `size` in every
+    /// slot.
+    fn live_rings(mut self, size: u16) -> Self {
+        self.ring_size = size;
+        self
+    }
+
+    /// A link whose kernel refuses `ops` and answers the rest.
     fn failing(mut self, ops: &[Op]) -> Self {
         self.failing = ops.to_vec();
         self
@@ -212,7 +274,7 @@ impl TestLink {
 
     /// A link that reports `ring` pending on every poll.
     fn pending(mut self, ring: usize) -> Self {
-        self.status[ring] = 1;
+        self.pending.push(ring as u16);
         self
     }
 
@@ -280,7 +342,9 @@ impl LinkOps for TestLink {
     }
 
     fn ring_reset(&self, ring: u16) -> std::io::Result<()> {
-        self.answer(Op::RingReset, Step::RingReset(ring))
+        self.answer(Op::RingReset, Step::RingReset(ring))?;
+        self.set_remembered(ring, None);
+        Ok(())
     }
 
     fn ring_pause(&self, ring: u16) -> std::io::Result<()> {
@@ -288,18 +352,25 @@ impl LinkOps for TestLink {
     }
 
     fn ring_set_state(&self, state: &vioc_ring_state) -> std::io::Result<()> {
-        self.answer(Op::RingSetState, Step::RingSetState(*state))
+        self.answer(Op::RingSetState, Step::RingSetState(*state))?;
+        self.set_remembered(state.vrs_index, Some(*state));
+        Ok(())
     }
 
     fn ring_get_state(&self, ring: u16) -> std::io::Result<vioc_ring_state> {
         self.push(Step::RingGetState(ring));
         self.result(Op::RingGetState)?;
-        // Distinct values, neither equal to the ring, so a caller that
-        // returns the wrong field or swaps the pair fails.
+        if let Some(state) = self.remembered(ring) {
+            return Ok(state);
+        }
+        // The indices a migration source reads out. Distinct, and
+        // neither is the ring, so a caller that returns the wrong
+        // field or swaps the pair is visible.
         Ok(vioc_ring_state {
             vrs_index: ring,
             vrs_avail_idx: 0x1111 + ring,
             vrs_used_idx: if self.wrapped_used { 0 } else { 0x2222 + ring },
+            vrs_qsize: self.ring_size,
             ..Default::default()
         })
     }
@@ -317,10 +388,33 @@ impl LinkOps for TestLink {
         self.answer(Op::SetFeatures, Step::SetFeatures(features))
     }
 
-    fn intr_status(&self) -> std::io::Result<IntrStatus> {
+    fn set_pairs(&self, pairs: u16) -> std::io::Result<()> {
+        self.answer(Op::SetPairs, Step::SetPairs(pairs))
+    }
+
+    fn set_use_pairs(&self, pairs: u16) -> std::io::Result<()> {
+        self.answer(Op::SetUsePairs, Step::SetUsePairs(pairs))?;
+        *self.use_pairs.lock().expect("pairs lock") = pairs;
+        Ok(())
+    }
+
+    /// Answers the way `viona_ioc_intr_poll_mq` does: a count above
+    /// the rings in use is refused, and a ring past the count is not
+    /// reported.
+    fn intr_status(&self, rings: u16) -> std::io::Result<IntrStatus> {
         self.maybe_park(ParkAt::Poll);
         self.result(Op::IntrStatus)?;
-        Ok(self.status)
+        self.polled.lock().expect("polled lock").push(rings);
+        if rings > *self.use_pairs.lock().expect("pairs lock") * 2 {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        let pending: Vec<u16> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|ring| *ring < rings)
+            .collect();
+        Ok(IntrStatus::of(&pending))
     }
 
     fn ring_intr_clr(&self, ring: u16) -> std::io::Result<()> {
@@ -341,11 +435,20 @@ impl LinkOps for TestLink {
         }
     }
 
-    fn set_notify_iop(&self, port: u16) -> std::io::Result<()> {
+    fn set_notify_iop(
+        &self,
+        _rings: &Quiesced,
+        port: u16,
+    ) -> std::io::Result<()> {
         self.answer(Op::SetNotifyIop, Step::SetNotifyIop(port))
     }
 
-    fn set_notify_mmio(&self, addr: u64, size: u32) -> std::io::Result<()> {
+    fn set_notify_mmio(
+        &self,
+        _rings: &Quiesced,
+        addr: u64,
+        size: u32,
+    ) -> std::io::Result<()> {
         self.answer(Op::SetNotifyMmio, Step::SetNotifyMmio { addr, size })
     }
 
@@ -393,7 +496,7 @@ fn a_halt_resets_every_ring_before_it_deletes_the_link() {
     let steps = Steps::default();
     let link = TestLink::new(&steps);
 
-    halt_link(&link, &null_log()).expect("the delete succeeds");
+    halt_link(&link, 2, &null_log()).expect("the delete succeeds");
 
     assert_eq!(
         steps_of(&steps),
@@ -409,7 +512,8 @@ fn a_failed_delete_reaches_the_caller() {
     let steps = Steps::default();
     let link = TestLink::new(&steps).failing(&[Op::Delete]);
 
-    halt_link(&link, &null_log()).expect_err("the kernel refused the delete");
+    halt_link(&link, 2, &null_log())
+        .expect_err("the kernel refused the delete");
 
     assert_eq!(steps_of(&steps).last(), Some(&Step::Delete));
 }

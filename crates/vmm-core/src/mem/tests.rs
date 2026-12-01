@@ -174,9 +174,13 @@ fn anonymous_devmem_segment_is_guestless() {
     let segment = DevMemSeg::new_anon(0x1000).unwrap();
     assert_eq!(segment.len(), 0x1000);
     assert_eq!(segment.mapped_gpa(), None);
-    segment.map_at(0x8000_0000).unwrap();
-    assert_eq!(segment.mapped_gpa(), None);
-    segment.unmap().unwrap();
+    let gate = crate::rings::RingGate::new();
+    gate.run(|rings| {
+        segment.map_at(rings, 0x8000_0000).unwrap();
+        assert_eq!(segment.mapped_gpa(), None);
+        segment.unmap(rings).unwrap();
+    })
+    .unwrap();
     assert_eq!(segment.mapped_gpa(), None);
 
     let data = [0x12, 0x34, 0x56, 0x78];
@@ -481,6 +485,22 @@ fn region_accounting_skips_mmio() {
     );
     assert!(map.lookup(0x8000, 0x1000).is_some());
     assert!(map.lookup(0x2000, 1).is_none());
+}
+
+#[test]
+fn guest_ram_leaves_out_the_hole_and_non_ram() {
+    // The lab source sent the firmware scratch RAM at 0xfcc00000, which
+    // a destination never maps.
+    let map = PhysMap::new();
+    insert_ram(&map, 0, 0x2000).unwrap();
+    insert_ram(&map, 0xFCC0_0000, 0x4000).unwrap();
+    map.add_region_anon(0xFF00_0000, 0x1000, RegionKind::Rom)
+        .unwrap();
+    map.add_region_anon(0xFE00_0000, 0x1000, RegionKind::Mmio)
+        .unwrap();
+    insert_ram(&map, MMIO_HOLE_END, 0x2000).unwrap();
+
+    assert_eq!(map.guest_ram(), vec![(0, 0x2000), (MMIO_HOLE_END, 0x2000)]);
 }
 
 #[test]
@@ -952,4 +972,127 @@ fn two_adds_of_abutting_ram_still_end_in_one_run() {
     }
 
     assert!(map.lookup(0x1_0000_1800, 0x1000).is_some());
+}
+
+#[test]
+fn range_view_reads_and_writes_at_an_offset() {
+    let map = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    let view = map.view(0x1100, 0x40).unwrap();
+
+    view.write_at::<u32>(8, &0xDEAD_BEEF).unwrap();
+    assert_eq!(view.read_at::<u32>(8).unwrap(), 0xDEAD_BEEF);
+    // The same bytes through the per-access path.
+    let sub = map.lookup(0x1108, 4).unwrap();
+    assert_eq!(sub.read::<u32>().unwrap(), 0xDEAD_BEEF);
+}
+
+#[test]
+fn range_view_refuses_what_leaves_it_or_is_misaligned() {
+    let map = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    let view = map.view(0x1100, 0x40).unwrap();
+
+    let past = view.read_at::<u32>(0x3D).unwrap_err();
+    assert_eq!(past.kind(), ErrorKind::InvalidInput);
+    let wrapped = view.read_at::<u32>(usize::MAX).unwrap_err();
+    assert_eq!(wrapped.kind(), ErrorKind::InvalidInput);
+    let odd = view.write_at::<u32>(1, &0).unwrap_err();
+    assert_eq!(odd.kind(), ErrorKind::InvalidInput);
+    // The last whole value still fits.
+    view.write_at::<u32>(0x3C, &1).unwrap();
+}
+
+#[test]
+fn a_view_stops_where_the_mapped_run_does() {
+    let map = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+
+    assert!(map.view(0x1FF0, 0x10).is_some());
+    assert!(map.view(0x1FF0, 0x11).is_none());
+    assert!(map.view(0x3000, 0x10).is_none());
+    assert!(map.view(u64::MAX, 2).is_none());
+}
+
+#[test]
+fn a_view_of_rom_cannot_be_written() {
+    let map = PhysMap::new();
+    map.add_region_anon(0x1000, 0x1000, RegionKind::Rom)
+        .unwrap();
+    let view = map.view(0x1000, 0x10).unwrap();
+
+    assert_eq!(view.read_at::<u16>(0).unwrap(), 0);
+    let err = view.write_at::<u16>(0, &1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn every_change_to_the_regions_moves_the_generation() {
+    let map = PhysMap::new();
+    let empty = map.generation();
+    map.add_region_anon(0x1000, 0x1000, RegionKind::Ram)
+        .unwrap();
+    let one = map.generation();
+    assert_ne!(one, empty);
+    map.add_region_anon(0x4000, 0x1000, RegionKind::Ram)
+        .unwrap();
+    assert_ne!(map.generation(), one);
+    // Lookups leave it alone.
+    let before = map.generation();
+    map.lookup(0x1000, 8).unwrap();
+    map.view(0x1000, 8).unwrap();
+    assert_eq!(map.generation(), before);
+}
+
+/// A ring the guest pointed at memory that is not there yet has to
+/// start working when that memory arrives, as it did when every access
+/// was its own lookup.
+#[test]
+fn a_cached_range_resolves_again_when_memory_arrives() {
+    let map = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    let mut range = CachedRange::default();
+
+    assert!(range.get(&map, 0x4000, 0x10).is_none());
+    map.add_region_anon(0x4000, 0x1000, RegionKind::Ram)
+        .unwrap();
+    let view = range.get(&map, 0x4000, 0x10).expect("resolved again");
+    view.write_at::<u16>(0, &7).unwrap();
+    assert_eq!(map.lookup(0x4000, 2).unwrap().read::<u16>().unwrap(), 7);
+}
+
+#[test]
+fn a_cached_range_follows_the_range_it_is_asked_for() {
+    let map = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    map.lookup(0x1200, 2).unwrap().write::<u16>(&0x22).unwrap();
+    let mut range = CachedRange::default();
+
+    let first = range.get(&map, 0x1100, 0x10).unwrap();
+    assert_eq!(first.read_at::<u16>(0).unwrap(), 0);
+    let moved = range.get(&map, 0x1200, 0x10).unwrap();
+    assert_eq!(moved.read_at::<u16>(0).unwrap(), 0x22);
+    // A length the run cannot hold is refused, not served from the
+    // shorter view.
+    assert!(range.get(&map, 0x1200, 0x2000).is_none());
+}
+
+#[test]
+fn a_cached_range_does_not_answer_for_another_map() {
+    let first = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    let second = PhysMap::new_anon(0x1000, 0x1000).unwrap();
+    second.lookup(0x1000, 2).unwrap().write::<u16>(&9).unwrap();
+    let mut range = CachedRange::default();
+
+    assert_eq!(
+        range
+            .get(&first, 0x1000, 2)
+            .unwrap()
+            .read_at::<u16>(0)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        range
+            .get(&second, 0x1000, 2)
+            .unwrap()
+            .read_at::<u16>(0)
+            .unwrap(),
+        9
+    );
 }

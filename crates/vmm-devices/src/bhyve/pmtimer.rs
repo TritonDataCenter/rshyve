@@ -31,7 +31,9 @@ impl BhyvePmTimer {
     /// before the vCPUs start. The kernel then answers reads of the
     /// port without an exit to userspace.
     pub fn attach(&self) -> std::io::Result<()> {
-        self.hdl.pmtmr_locate(self.port)
+        self.hdl
+            .rings()
+            .run_io(|rings| self.hdl.pmtmr_locate(rings, self.port))
     }
 
     pub fn port(&self) -> u16 {

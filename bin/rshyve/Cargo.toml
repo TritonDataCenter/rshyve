@@ -1,10 +1,19 @@
 [package]
 name = "rshyve"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version.workspace = true
 license = "MPL-2.0"
 build = "build.rs"
+
+[features]
+default = ["rdp"]
+# RDP for virtio-gpu displays (vmm_rdp, on IronRDP). Off, a spec that
+# asks for RDP is refused.
+rdp = ["dep:vmm_rdp"]
+# Lab and CI only: the --migrate-test-fail-* flags and their device.
+# Off by default, so a release build refuses them.
+migrate-test-faults = []
 
 [[bin]]
 name = "rshyve"
@@ -20,10 +29,13 @@ vmm_devices.workspace = true
 vmm_virtio.workspace = true
 vmm_storage.workspace = true
 vmm_hid.workspace = true
+vmm_rdp = { workspace = true, optional = true }
 vmm_passthru.workspace = true
 vmm_boot.workspace = true
 vmm_machine.workspace = true
+vmm_mantablock.workspace = true
 vmm_migrate.workspace = true
+vmm_vmstate.workspace = true
 vmm_hyperv.workspace = true
 vmm_tpm.workspace = true
 anyhow.workspace = true
@@ -37,3 +49,7 @@ serde_json.workspace = true
 slog.workspace = true
 slog-term.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rustix = { version = "1", features = ["net"] }
+tempfile = "3"

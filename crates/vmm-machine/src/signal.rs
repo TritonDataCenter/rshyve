@@ -341,6 +341,17 @@ fn end_process(reason: &'static str, give_up: impl FnOnce(), log: &Logger) {
     give_up();
 }
 
+/// End a VMM that cannot finish a stop, the way the watchdog does.
+pub fn exit_wedged(reason: &'static str, log: &Logger) {
+    end_process(reason, terminal_exit, log);
+}
+
+/// End the process with the watchdog's exit code, for a caller that
+/// already logged why.
+pub fn terminate_wedged() {
+    terminal_exit();
+}
+
 /// End the process without the exit path a wedged VMM can block in.
 ///
 /// `exit` runs the atexit handlers and flushes stdio, either of which
@@ -350,7 +361,7 @@ fn end_process(reason: &'static str, give_up: impl FnOnce(), log: &Logger) {
 fn terminal_exit() {
     // The async log drain hands the last line to another thread, and
     // `_exit` does not wait for it.
-    thread::sleep(LOG_DRAIN_GRACE);
+    vmm_core::thread::sleep(LOG_DRAIN_GRACE);
     // SAFETY: `_exit` takes an int, does not return, and reads no Rust
     // state. It is the async-signal-safe half of `exit`.
     unsafe { libc::_exit(WEDGED_EXIT) }
@@ -391,7 +402,7 @@ pub fn install_sigterm_handler_with(stop: Arc<dyn GuestStop>, log: &Logger) {
         .spawn(move || {
             watchdog(
                 stop.as_ref(),
-                thread::sleep,
+                vmm_core::thread::sleep,
                 Instant::now,
                 sigterm_received,
                 teardown_deadline,

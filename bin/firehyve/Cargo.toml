@@ -1,6 +1,6 @@
 [package]
 name = "firehyve"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version.workspace = true
 license = "MPL-2.0"
@@ -9,6 +9,13 @@ build = "build.rs"
 [[bin]]
 name = "firehyve"
 path = "src/main.rs"
+
+[features]
+# RDP for --display (vmm_rdp, on IronRDP). Off by default: it brings
+# tokio and two C libraries (aws-lc, zlib), which the illumos cross
+# check in CI cannot build. Off, a --display that asks for RDP is
+# refused; the desktop and its CONTROL verbs still work.
+rdp = ["dep:vmm_rdp"]
 
 [lints]
 workspace = true
@@ -20,9 +27,18 @@ vmm_devices.workspace = true
 vmm_virtio.workspace = true
 vmm_machine.workspace = true
 vmm_boot.workspace = true
+vmm_rdp = { workspace = true, optional = true }
+vmm_vmstate.workspace = true
 anyhow.workspace = true
+libc.workspace = true
 clap.workspace = true
+crc32fast.workspace = true
+png.workspace = true
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
 slog.workspace = true
+thiserror.workspace = true
 
 # Deliberately absent, and enforced by deny-firehyve.toml:
 #   vmm_migrate vmm_tpm vmm_tpm_sys vmm_storage vmm_hid vmm_passthru
@@ -33,12 +49,18 @@ slog.workspace = true
 #
 # Deliberately absent, not enforced, because a ban on a third-party crate
 # that only the crates above reach would be brittle:
-#   tokio futures
+#   futures
+# tokio comes in only with the `rdp` feature, through vmm_rdp, which
+# runs it on one thread of its own with no I/O driver.
 #
 # serde, serde_json, erased-serde, thiserror and memmap2 ARE in this
 # graph: vmm_devices serialises device state, vmm_core uses thiserror
-# and vmm_boot maps the kernel image. Check with `cargo tree -p firehyve`
+# and vmm_boot maps the kernel image. The snapshot writes its state as
+# JSON and checks every region with crc32fast. Check with `cargo tree -p firehyve`
 # before adding a name to either list.
 #
 # bhyve_api and viona_api are absent because nothing in bin/firehyve
 # names them. Add either back only if firehyve's own device catalog does.
+
+[dev-dependencies]
+tempfile = "3"

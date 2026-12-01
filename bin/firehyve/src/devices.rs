@@ -10,12 +10,16 @@
 //! is `IGNORED`: names the bhyve zone brand puts on every zone that
 //! firehyve has no device for.
 
+use std::sync::Arc;
+
 use slog::{info, warn};
 
 use vmm_devices::pci::Bdf;
 use vmm_machine::devspec;
 use vmm_virtio::attach;
 use vmm_virtio::vsock::control::ControlSlot;
+
+use crate::snapshot::Resets;
 
 /// Driver names this binary implements, plus the two the chipset
 /// already creates. One list, so the parse gate and the error text
@@ -24,6 +28,7 @@ const SUPPORTED: &[&str] = &[
     "virtio-blk",
     "virtio-blk-pci",
     "virtio-net-viona",
+    "virtio-net-tap",
     "virtio-rnd",
     "virtio-console",
     "virtio-fs",
@@ -36,15 +41,34 @@ const SUPPORTED: &[&str] = &[
 /// for. They are accepted and left unattached.
 ///
 /// `add_fbuf` in `boot.c` puts a frame buffer and an xhci tablet on
-/// every zone unless VNC is off, and VNC is on by default. Both serve a
-/// graphical console. firehyve boots a kernel onto a serial console and
-/// has no frame buffer, so the slots stay empty. A refusal means an
-/// unmodified brand can never start this binary.
-///
-/// This list applies to the startup argv only. `hotplug_factory`
-/// refuses these names, because a hot-add must not report success and
-/// attach nothing.
+/// every zone unless VNC is turned off, and VNC is on by default. Both
+/// serve a graphical console. firehyve boots a kernel directly onto a
+/// serial console and has no frame buffer, so the slots stay empty.
+/// Refusing them would mean an unmodified brand can never start this
+/// binary.
 const IGNORED: &[&str] = &["fbuf", "xhci"];
+
+/// Names that attach nothing: the chipset owns two of them and the
+/// brand's display devices are ignored. Neither reaches the registry.
+fn attaches_nothing(driver: &str) -> bool {
+    IGNORED.contains(&driver) || matches!(driver, "hostbridge" | "lpc")
+}
+
+/// The registry ids the argv must have produced, for the privilege
+/// lock's open-device witness.
+///
+/// Every spec that attaches a device opened its backing file to get
+/// into the registry, so an id missing there is a device not open.
+pub(crate) fn witness_ids(specs: &[String]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|spec| {
+            split_spec(spec)
+                .is_ok_and(|(_, driver, _)| !attaches_nothing(driver))
+        })
+        .map(|spec| devspec::device_id(spec))
+        .collect()
+}
 
 fn unsupported_driver(driver: &str) -> anyhow::Error {
     anyhow::anyhow!(
@@ -65,20 +89,29 @@ pub(crate) fn split_spec(spec: &str) -> anyhow::Result<(Bdf, &str, &str)> {
     Ok((bdf, driver, config))
 }
 
+/// What the attach pass hands back beyond the registry.
+#[derive(Default)]
+pub(crate) struct Attached {
+    /// One slot per vsock device, for the `CONTROL` verb. The caller
+    /// fills them once the device registry is complete.
+    pub control: Vec<ControlSlot>,
+    /// The devices a restored guest is told about on `release`.
+    pub resets: Resets,
+}
+
 /// Build one PCI device from its spec string.
 ///
-/// A vsock device also carries the control slot that answers the
-/// `CONTROL` verb, so `control` collects one slot per vsock device. The
-/// caller fills the slots once the device registry is complete.
+/// `restoring` holds the viona interrupt poll until the ring state is
+/// restored, as on a migration destination.
 ///
-/// Every attach here uses the fallible form. This runs on a control
-/// thread as well as on the startup path, and a panic in
-/// `attach_device` poisons the bus lock and stops the whole VM.
+/// Every attach here is the fallible one. The panicking `attach_device`
+/// would take the whole VM down through a poisoned bus lock.
 pub(crate) fn create_pci_device(
     spec: &str,
     num_vcpus: u32,
     ctx: &vmm_machine::PciDeviceCtx<'_>,
-    control: &mut Vec<ControlSlot>,
+    attached: &mut Attached,
+    restoring: bool,
 ) -> anyhow::Result<vmm_machine::CreatedPciDevice> {
     let (bdf, driver, config) = split_spec(spec)?;
     if IGNORED.contains(&driver) {
@@ -110,7 +143,9 @@ pub(crate) fn create_pci_device(
                 &opts,
                 num_vcpus,
                 lintr,
+                false,
                 &actx,
+                ctx.log,
             )?;
             ctx.chipset.try_attach_device(bdf, dev.clone())?;
             info!(ctx.log, "virtio-blk attached";
@@ -119,18 +154,22 @@ pub(crate) fn create_pci_device(
         }
         "virtio-net-viona" => {
             let lintr = ctx.chipset.route_lintr(&bdf);
-            // firehyve is never a migration destination, so the in-kernel
-            // interrupt poll thread starts immediately.
-            let (vnic, promiscphys) = devspec::parse_viona_config(config);
+            let devspec::VionaSpec {
+                vnic,
+                promiscphys,
+                qpair,
+            } = devspec::parse_viona_config(config)?;
             let dev = attach::virtio_viona(
                 vnic,
                 promiscphys,
+                qpair.unwrap_or(1),
                 lintr,
-                false,
+                restoring,
                 &actx,
                 ctx.log,
             )?;
             ctx.chipset.try_attach_device(bdf, dev.clone())?;
+            attached.resets.viona.push(Arc::clone(&dev));
             info!(ctx.log, "virtio-net-viona attached";
                 "bdf" => %bdf, "vnic" => config);
             Ok(vmm_machine::created(dev))
@@ -155,12 +194,24 @@ pub(crate) fn create_pci_device(
             let (dev, slot) = vmm_virtio::vsock::control::attach_with_control(
                 &path, cid, lintr, &actx, ctx.log,
             )?;
-            control.push(slot);
+            attached.control.push(slot);
             ctx.chipset.try_attach_device(bdf, dev.clone())?;
+            attached.resets.vsock.push(Arc::clone(&dev));
             info!(ctx.log, "virtio-vsock attached";
                 "bdf" => %bdf,
                 "cid" => cid,
                 "socket" => %path.display());
+            Ok(vmm_machine::created(dev))
+        }
+        "virtio-net-tap" => {
+            let (path, mac) = devspec::parse_tap_config(config)?;
+            let lintr = ctx.chipset.route_lintr(&bdf);
+            let dev =
+                attach::virtio_net_tap(&path, mac, lintr, &actx, ctx.log)?;
+            ctx.chipset.try_attach_device(bdf, dev.clone())?;
+            attached.resets.tap.push(Arc::clone(&dev));
+            info!(ctx.log, "virtio-net-tap attached";
+                "bdf" => %bdf, "tap" => %path.display());
             Ok(vmm_machine::created(dev))
         }
         "virtio-rnd" => {
@@ -190,45 +241,6 @@ pub(crate) fn create_pci_device(
         // Reachable only if SUPPORTED grows a name before its arm does.
         other => Err(unsupported_driver(other)),
     }
-}
-
-/// Refuse a spec that only the startup argv may carry.
-///
-/// Split out of the factory so a test needs no live VM. The spec string
-/// alone decides the result.
-fn check_hot_add(spec: &str) -> anyhow::Result<()> {
-    let (_, driver, _) = split_spec(spec)?;
-    // The startup argv accepts these names because the brand forces
-    // them. Hot-add is firehyve's own interface, so a name that
-    // attaches nothing is refused.
-    anyhow::ensure!(
-        !IGNORED.contains(&driver),
-        "firehyve cannot add '{driver}' at run time: it has no frame buffer"
-    );
-    // A vsock control slot is armed once, at startup. A vsock device
-    // added later has a socket that answers nothing.
-    anyhow::ensure!(
-        driver != "virtio-vsock",
-        "virtio-vsock cannot be added at run time: its CONTROL slot is \
-         armed at startup"
-    );
-    Ok(())
-}
-
-/// The catalog closure, bound to this VM and handed to the hotplug
-/// engine.
-///
-/// SECURITY: the boot-time `-s` pass uses the same closure, so a
-/// control request can name no driver and no path that a command line
-/// cannot. See the trust note in `crate::control`.
-pub(crate) fn hotplug_factory(num_cpus: u32) -> vmm_machine::HotplugFactory {
-    Box::new(move |spec, ctx| {
-        check_hot_add(spec)?;
-        let mut slots = Vec::new();
-        let created = create_pci_device(spec, num_cpus, ctx, &mut slots)?;
-        debug_assert!(slots.is_empty(), "only vsock yields a control slot");
-        Ok(created)
-    })
 }
 
 #[cfg(test)]
@@ -290,24 +302,27 @@ mod tests {
         }
     }
 
-    /// The startup exception must not apply to hot-add. A hot-add must
-    /// not report success and attach nothing.
-    ///
-    /// Mutation this kills: removing either guard from `check_hot_add`.
+    /// The lock's witness reads the ids the registry will hold, so a
+    /// name that attaches nothing must not be expected there.
     #[test]
-    fn a_display_device_is_still_refused_at_run_time() {
-        for driver in IGNORED {
-            let spec = format!("6,{driver}");
-            let err = check_hot_add(&spec)
-                .expect_err("an ignored startup name must not be hot-added");
-            assert!(err.to_string().contains(driver), "{driver}: {err}");
-        }
+    fn the_witness_expects_every_device_that_attaches() {
+        let specs: Vec<String> = [
+            "0,hostbridge",
+            "4,virtio-blk,/tmp/d.img",
+            "7,virtio-net-viona,net0",
+            "17,virtio-vsock,/tmp/v.sock,cid=3",
+            "30:0,fbuf,vga=off",
+            "30:1,xhci,tablet",
+            "31,lpc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
-        let err = check_hot_add("6,virtio-vsock,/tmp/v.sock")
-            .expect_err("a vsock CONTROL slot is armed at startup only");
-        assert!(err.to_string().contains("CONTROL"), "{err}");
-
-        check_hot_add("6,virtio-rnd").expect("a real device is addable");
+        assert_eq!(
+            witness_ids(&specs),
+            vec!["virtio-blk@4", "virtio-net-viona@7", "virtio-vsock@17"]
+        );
     }
 
     #[test]

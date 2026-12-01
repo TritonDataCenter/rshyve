@@ -170,6 +170,28 @@ impl SubMapping {
         }
     }
 
+    /// A view of `len` bytes at `offset` in `mapping`, or `None` if
+    /// that leaves the mapping.
+    pub(super) fn slice(
+        mapping: &Arc<Mapping>,
+        offset: usize,
+        len: usize,
+    ) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        if end > mapping.len {
+            return None;
+        }
+        // SAFETY: `offset` is inside the mapping, checked above, and
+        // the clone below keeps the mapping in place.
+        let ptr = unsafe { mapping.ptr.as_ptr().add(offset) };
+        Some(Self {
+            _backing: Arc::clone(mapping),
+            ptr: NonNull::new(ptr)?,
+            len,
+            prot: mapping.prot,
+        })
+    }
+
     /// Take away every permission not in `prot`.
     pub(super) fn restrict(mut self, prot: Prot) -> Self {
         self.prot = self.prot.intersection(prot);
@@ -494,5 +516,90 @@ impl SubMapping {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// A guest range a device resolves once and then reads and writes
+/// many times.
+///
+/// Making a [`SubMapping`] takes a reference on the mapping, and every
+/// thread that touches guest memory shares that count. A virtqueue ring
+/// is touched several times per request, so its owner keeps one of
+/// these and pays for the count once.
+pub struct RangeView {
+    backing: Arc<Mapping>,
+    offset: usize,
+    len: usize,
+    prot: Prot,
+}
+
+impl RangeView {
+    /// `len` bytes at `offset` in `mapping`, with no permission beyond
+    /// `prot`.
+    pub(super) fn new(
+        mapping: &Arc<Mapping>,
+        offset: usize,
+        len: usize,
+        prot: Prot,
+    ) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        if end > mapping.len {
+            return None;
+        }
+        Some(Self {
+            backing: Arc::clone(mapping),
+            offset,
+            len,
+            prot: mapping.prot.intersection(prot),
+        })
+    }
+
+    /// Where a `T` at `offset` lives, if the view allows `need` there
+    /// and the address suits `T`.
+    fn place<T>(&self, offset: usize, need: Prot) -> Result<*mut T> {
+        if !self.prot.contains(need) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "view does not allow this access",
+            ));
+        }
+        let fits = offset
+            .checked_add(size_of::<T>())
+            .is_some_and(|end| end <= self.len);
+        if !fits {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "access exceeds view bounds",
+            ));
+        }
+        let at = self.offset + offset;
+        // SAFETY: `offset + size_of::<T>()` is inside the view, checked
+        // above, `new` put the view inside the mapping, and `backing`
+        // keeps the mapping in place.
+        let ptr = unsafe { self.backing.ptr.as_ptr().add(at) };
+        if !(ptr as usize).is_multiple_of(align_of::<T>()) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "view not aligned for requested type",
+            ));
+        }
+        Ok(ptr.cast())
+    }
+
+    /// Read a `T` that starts `offset` bytes into the view.
+    pub fn read_at<T: Copy>(&self, offset: usize) -> Result<T> {
+        let ptr = self.place::<T>(offset, Prot::READ)?;
+        // SAFETY: `place` checked the bounds and the alignment. The
+        // read is volatile because a vCPU may write the same bytes.
+        Ok(unsafe { std::ptr::read_volatile(ptr) })
+    }
+
+    /// Write a `T` that starts `offset` bytes into the view.
+    pub fn write_at<T: Copy>(&self, offset: usize, val: &T) -> Result<()> {
+        let ptr = self.place::<T>(offset, Prot::WRITE)?;
+        // SAFETY: `place` checked the bounds and the alignment. The
+        // write is volatile because a vCPU may read the same bytes.
+        unsafe { std::ptr::write_volatile(ptr, *val) };
+        Ok(())
     }
 }

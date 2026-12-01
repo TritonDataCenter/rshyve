@@ -19,10 +19,12 @@ Attach a PCI device with `-s <slot>[:<func>],<driver>[,<config>]`.
 | `virtio-console` | yes | yes | Serial | virtio console on a Unix socket |
 | `virtio-fs` | yes | yes | Filesystem | FUSE passthrough of a host directory |
 | `virtio-vsock` | no | yes | Socket | vsock streams to a host Unix socket |
-| `nvme` | yes | refused | Storage | NVMe 1.0 controller |
+| `nvme` | yes | refused | Storage | NVMe 1.4 controller, on a file, a zvol or a MantaBlock volume |
 | `ahci-cd` | yes | refused | Storage | ATAPI CD-ROM, read-only |
 | `ahci-hd` | refused | refused | Storage | Not implemented. A startup error |
 | `fbuf` | yes | ignored | Display | Framebuffer with a VNC server on a Unix socket |
+| `virtio-gpu` | yes | desktop builds | Display | virtio 2D GPU with a VNC server on a Unix socket, and RDP over TLS as an option. See [remote-desktop.md](remote-desktop.md) |
+| `virtio-snd` | yes | refused | Audio | virtio sound, playback only, sent to the `virtio-gpu` RDP server |
 | `xhci` | yes | ignored | USB | xHCI controller with an absolute-pointer tablet |
 | `passthru` | yes | refused | Passthrough | PCI device passthrough through the PPT driver |
 
@@ -87,11 +89,32 @@ their state for live migration.
 ```
 -s 4,nvme,/dev/zvol/rdsk/zones/disk0
 -s 5,nvme,/path/to/install.iso,ro
+-s 6,nvme,mantablock=/path/to/engine.sock,volume=<uuid>
 ```
 
-- NVMe 1.0, one namespace, 512-byte logical blocks.
-- 8 worker threads that read and write guest memory directly.
-- MSI-X interrupts. Maximum transfer 2 MiB.
+- Reports NVMe 1.4, as C bhyve does, and implements the part of it that
+  guests use. One namespace, 512-byte logical blocks and a volatile
+  write cache.
+- I/O goes through an async storage backend. The controller admits a
+  command to the backend, which completes it later from its own thread.
+  The default backend is 8 worker threads that read and write guest
+  memory directly.
+- Pause, reset, flush and export wait for every command in flight.
+  Commands that the guest queues in that time stay in the submission
+  queue until resume.
+- A completion that finds the guest completion queue full is held, not
+  dropped, and it crosses a migration.
+- MSI-X interrupts, one per completion queue per batch. Maximum
+  transfer 2 MiB.
+- On a MantaBlock volume, I/O goes to the MantaBlock engine on the same
+  host over a shared-memory ring (`crates/vmm-mantablock`). The
+  namespace has 4 KiB blocks. It reports no write cache only when the
+  engine says that every write is durable when it completes. If the
+  engine does not say so, rshyve refuses the volume unless
+  `allow-volatile` is given. See
+  [cli.md](cli.md#nvme-on-a-mantablock-volume).
+- The disk names that the guest sees are described in
+  [cli.md](cli.md#nvme-disk-names).
 - Only `ro` has an effect. `sectorsize=`, `num-queues=` and `nodelete`
   parse and are ignored.
 
@@ -108,13 +131,21 @@ One ATAPI port with one ISO, read-only. The device takes no options.
 ### virtio-net-viona
 
 The illumos viona driver moves the packets in the kernel. The VMM opens
-`/dev/viona`, binds it to an existing VNIC, programs the ring addresses,
-forwards queue notifications, and polls for interrupts.
+`/dev/viona`, binds it to an existing VNIC and programs the ring
+addresses. It tells the kernel where the guest kicks each ring and where
+each ring's MSI-X message goes, so neither leaves the kernel. The VMM
+delivers the interrupts that the kernel cannot (INTx and masked
+vectors), and serves the control queue of a device with more than one
+queue pair.
 
 ```
 -s 6,virtio-net-viona,net0               # basic
 -s 6,virtio-net-viona,net0,promiscphys   # promiscuous mode
+-s 6,virtio-net-viona,net0,qpair=2       # two queue pairs
 ```
+
+rshyve offers one queue pair per vCPU, up to 8, unless `qpair` gives a
+count. firehyve offers one.
 
 ## Serial
 
@@ -177,8 +208,9 @@ for the VNC pointer. The config field is not read, so `xhci,tablet` and
 
 Passthrough needs the illumos PPT driver and an Intel VT-d host. illumos
 builds no AMD IOMMU module. rshyve refuses a device that advertises
-MSI-X, because illumos VT-d does not remap interrupts. It filters guest
-writes to config space. Passthrough is not fully audited (OSF-5,
+MSI-X, because illumos VT-d does not remap interrupts. Legacy INTx is
+never enabled on the device, so a device must have an MSI capability.
+rshyve filters guest writes to config space. Passthrough is not fully audited (OSF-5,
 OSF-11). [features.md](features.md#pci-passthrough-rshyve) has the
 details.
 

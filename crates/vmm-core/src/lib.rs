@@ -17,8 +17,13 @@ pub mod aspace;
 pub mod common;
 pub mod cpuid;
 pub mod exits;
+#[cfg(not(target_os = "freebsd"))]
+pub mod hdl;
+#[cfg(target_os = "freebsd")]
+#[path = "hdl_freebsd/mod.rs"]
 pub mod hdl;
 pub mod intr_pins;
+pub mod listen;
 pub mod machine;
 pub mod mem;
 pub mod metrics;
@@ -27,6 +32,7 @@ pub mod msr;
 pub mod pio;
 pub mod poll;
 pub mod ratelimit;
+pub mod rings;
 pub mod thread;
 pub mod unixsock;
 pub mod vcpu;

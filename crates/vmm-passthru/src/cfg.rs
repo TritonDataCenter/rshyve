@@ -115,12 +115,33 @@ const MSIX_REFUSAL: &str = "device advertises MSI-X, which this VMM cannot \
      isolate. The MSI-X table sits in a BAR that is mapped straight into the \
      guest, and illumos VT-d remaps DMA but not interrupts, so the guest \
      could make the device raise any vector on the host APIC. Use a device \
-     that has MSI or INTx only.";
+     that has MSI and no MSI-X.";
 
-/// Refuse a device this VMM cannot isolate.
-pub(super) fn check_passthrough_supported(caps: &CapLayout) -> Result<()> {
+/// Refuse a device this VMM cannot isolate, or cannot give interrupts.
+///
+/// `msi_limit` is the kernel's count of MSI vectors for the device, -1
+/// on a host that has none.
+pub(super) fn check_passthrough_supported(
+    caps: &CapLayout,
+    msi_limit: i32,
+) -> Result<()> {
     if caps.msix_cap_off != 0 {
         return Err(Error::new(ErrorKind::Unsupported, MSIX_REFUSAL));
+    }
+    if caps.msi_cap_off == 0 {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "device has no usable MSI capability, and this VMM never \
+             enables legacy INTx, so the guest would get no interrupts",
+        ));
+    }
+    if msi_limit < 1 {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "this host has no MSI vector for the device, and this VMM \
+             never enables legacy INTx, so the guest would get no \
+             interrupts",
+        ));
     }
     Ok(())
 }
@@ -332,17 +353,43 @@ mod tests {
     #[test]
     fn msix_capable_device_is_refused() {
         let caps = scan_capabilities(&fake_phys_cfg());
-        let err = check_passthrough_supported(&caps)
+        let err = check_passthrough_supported(&caps, 4)
             .expect_err("an MSI-X device must be refused");
         assert_eq!(err.kind(), ErrorKind::Unsupported);
         assert!(err.to_string().contains("MSI-X"), "{err}");
     }
 
     #[test]
+    fn device_without_msi_is_refused() {
+        let mut cfg = fake_phys_cfg();
+        cfg[0x34] = 0;
+        let caps = scan_capabilities(&cfg);
+        assert_eq!(caps.msix_cap_off, 0);
+        let err = check_passthrough_supported(&caps, 4)
+            .expect_err("an INTx-only device must be refused");
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(err.to_string().contains("no usable MSI"), "{err}");
+    }
+
+    #[test]
     fn device_without_msix_is_accepted() {
         let caps = scan_capabilities(&fake_phys_cfg_msi_only());
         assert_eq!(caps.msix_cap_off, 0);
-        assert!(check_passthrough_supported(&caps).is_ok());
+        assert!(check_passthrough_supported(&caps, 1).is_ok());
+    }
+
+    /// The kernel reports -1 when the host has no MSI for the device.
+    /// The vector count would clamp to zero and the guest would enable
+    /// MSI to no effect.
+    #[test]
+    fn device_the_host_has_no_msi_vector_for_is_refused() {
+        let caps = scan_capabilities(&fake_phys_cfg_msi_only());
+        for limit in [-1, 0] {
+            let err = check_passthrough_supported(&caps, limit)
+                .expect_err("no vector, no interrupts");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+            assert!(err.to_string().contains("no MSI vector"), "{err}");
+        }
     }
 
     /// PCIe DEVCTL bit 15 is Initiate Function Level Reset. A forwarded

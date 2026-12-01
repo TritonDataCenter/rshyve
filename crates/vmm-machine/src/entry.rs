@@ -28,6 +28,12 @@ pub fn version_requested(args: &[OsString]) -> bool {
     })
 }
 
+/// Whether a version request asks for the machine-readable form.
+pub fn json_requested(args: &[OsString]) -> bool {
+    args.iter()
+        .any(|arg| arg.as_os_str() == OsStr::new("--json"))
+}
+
 /// Register the USDT probes. Not fatal: `/dev/dtrace/helper` may not
 /// exist inside a zone.
 pub fn register_probes(binary: &str) {

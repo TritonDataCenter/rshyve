@@ -109,7 +109,7 @@ impl VirtioRng {
 
 impl VirtioDevice for VirtioRng {
     fn device_features(&self) -> u64 {
-        // Ring features: legacy transport strips these in pci.rs.
+        // Ring features: the legacy transport strips EVENT_IDX.
         super::bits::VIRTIO_F_RING_EVENT_IDX
             | super::bits::VIRTIO_F_RING_INDIRECT_DESC
     }

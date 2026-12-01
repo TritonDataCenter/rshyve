@@ -1,11 +1,10 @@
-# rust-bhyve
+# rshyve
 
 A userspace virtual machine monitor (VMM) for illumos bhyve, written in
 Rust. It runs on SmartOS and other illumos distributions, on x86_64.
 
 **Experimental.** This is not production-supported software, and no
-release is published. Live migration is not authenticated and does not
-carry FPU/XSAVE state. Read [SECURITY.md](SECURITY.md) before you run an
+release is published. Live migration is not authenticated. Read [SECURITY.md](SECURITY.md) before you run an
 untrusted guest on it.
 
 ## The binaries
@@ -45,7 +44,7 @@ The binaries run only on illumos. Build them on an illumos host:
 
 ```bash
 git clone --recurse-submodules https://github.com/TritonDataCenter/rshyve
-cd rust-bhyve
+cd rshyve
 cargo build --workspace --locked --release
 cargo test --workspace --locked --no-fail-fast
 ```

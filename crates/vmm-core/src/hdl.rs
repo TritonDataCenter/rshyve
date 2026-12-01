@@ -10,6 +10,7 @@
 
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bhyve_api::{
@@ -24,17 +25,17 @@ use bhyve_api::{
 
 use crate::common::PAGE_SIZE;
 use crate::mem::Prot;
+use crate::rings::{RingGate, RingsStopped};
 
+mod fpu;
+mod shared;
+mod types;
 mod vcpu;
 
-/// How a VM is asked to stop. The kernel latches the first request and
-/// answers `EALREADY` to the rest.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SuspendHow {
-    Reset,
-    PowerOff,
-    Halt,
-}
+pub use types::{
+    CreateOpts, FpuArea, FpuComponent, PptdevLimits, RamImage, RamImageRegion,
+    SuspendHow, SuspendOutcome, MAX_FPU_AREA_LEN,
+};
 
 impl SuspendHow {
     fn raw(self) -> u32 {
@@ -47,56 +48,30 @@ impl SuspendHow {
     }
 }
 
-impl std::fmt::Display for SuspendHow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            SuspendHow::Reset => "reset",
-            SuspendHow::PowerOff => "poweroff",
-            SuspendHow::Halt => "halt",
-        })
-    }
-}
-
-/// What a suspend request did. The kernel latches the first request
-/// for a VM and refuses the rest, and a refusal is not a failure: the
-/// VM is stopping either way.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SuspendOutcome {
-    Requested,
-    AlreadyLatched,
-}
-
-/// MSI and MSI-X vector counts a passthrough device may use.
-#[derive(Copy, Clone, Debug)]
-pub struct PptdevLimits {
-    pub msi: i32,
-    pub msix: i32,
-}
-
-/// Options for creating a new VM instance.
-#[derive(Debug, Clone, Default)]
-pub struct CreateOpts {
-    /// Force creation even if a VM with this name already exists.
-    pub force: bool,
-    /// Allocate memory from the VMM reservoir.
-    pub use_reservoir: bool,
-    /// Enable dirty page tracking (required for live migration).
-    pub track_dirty: bool,
-}
-
 /// Handle to a bhyve VMM instance.
 ///
 /// Wraps the kernel `/dev/vmm/{name}` file descriptor and provides safe
 /// typed methods for all VM operations. The raw ioctl interface is
-/// private, so all operations go through the methods on this type.
+/// private — all operations must go through the methods on this type.
+///
+/// Every method whose ioctl takes the VM write lock asks for a
+/// [`RingsStopped`] from this VM's [`RingGate`]. See [`crate::rings`].
 pub struct VmmHdl {
     inner: VmmFd,
     name: String,
+    /// Shared with every other handle on this VM.
+    rings: Arc<shared::VmRings>,
 }
 
 impl VmmHdl {
     /// Create a new VM instance and open a handle to it.
     pub fn create(name: &str, opts: &CreateOpts) -> Result<Self> {
+        if opts.ram_image.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "a copy-on-write RAM image needs FreeBSD vmm",
+            ));
+        }
         let ctl = VmmCtlFd::open()?;
 
         if opts.force {
@@ -144,19 +119,38 @@ impl VmmHdl {
                 return Err(err);
             }
         };
-        Ok(Self {
-            inner: fd,
-            name: name.to_string(),
-        })
+        Ok(Self::with_fd(fd, name))
     }
 
     /// Open an existing VM instance.
     pub fn open(name: &str) -> Result<Self> {
         let fd = VmmFd::open(name)?;
-        Ok(Self {
-            inner: fd,
+        Ok(Self::with_fd(fd, name))
+    }
+
+    fn with_fd(inner: VmmFd, name: &str) -> Self {
+        let rings = shared::for_vm(name, inner.as_fd());
+        Self {
+            inner,
             name: name.to_string(),
-        })
+            rings,
+        }
+    }
+
+    /// The gate every write-lock ioctl on this VM goes through.
+    pub fn rings(&self) -> &Arc<RingGate> {
+        &self.rings.gate
+    }
+
+    /// Refuse a proof made for another VM.
+    fn proven(&self, rings: &RingsStopped<'_>) -> Result<()> {
+        if self.rings.gate.proves(rings) {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the rings of another VM were stopped",
+        ))
     }
 
     pub fn name(&self) -> &str {
@@ -178,10 +172,12 @@ impl VmmHdl {
     /// maximum length.
     pub fn create_memseg(
         &self,
+        rings: &RingsStopped<'_>,
         segid: i32,
         len: usize,
         name: &str,
     ) -> Result<()> {
+        self.proven(rings)?;
         let name_bytes = name.as_bytes();
         if name_bytes.len() >= VM_MAX_SEG_NAMELEN {
             return Err(Error::new(
@@ -209,12 +205,14 @@ impl VmmHdl {
     /// Map a memory segment into the guest physical address space.
     pub fn map_memseg(
         &self,
+        rings: &RingsStopped<'_>,
         segid: i32,
         gpa: u64,
         len: usize,
         segoff: i64,
         prot: Prot,
     ) -> Result<()> {
+        self.proven(rings)?;
         let mut map = vm_memmap {
             gpa,
             segid,
@@ -226,6 +224,19 @@ impl VmmHdl {
         // Safety: vm_memmap is the correct struct for VM_MMAP_MEMSEG.
         unsafe { self.inner.ioctl(ioctls::VM_MMAP_MEMSEG, &mut map) }?;
         Ok(())
+    }
+
+    /// The offset at which this VM's descriptor maps byte `segoff` of
+    /// segment `segid`.
+    pub fn segment_host_offset(&self, segid: i32, segoff: i64) -> Result<i64> {
+        self.devmem_offset(segid)?
+            .checked_add(segoff)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "device memory offset overflows",
+                )
+            })
     }
 
     /// Get the mmap offset for a device memory segment.
@@ -240,7 +251,13 @@ impl VmmHdl {
     ///
     /// The kernel matches an exact `(gpa, len)` pair, so the caller must pass
     /// the same values used for [`Self::map_memseg`].
-    pub fn munmap_memseg(&self, gpa: u64, len: usize) -> Result<()> {
+    pub fn munmap_memseg(
+        &self,
+        rings: &RingsStopped<'_>,
+        gpa: u64,
+        len: usize,
+    ) -> Result<()> {
+        self.proven(rings)?;
         let mut arg = bhyve_api::vm_munmap { gpa, len };
         // Safety: vm_munmap is the correct struct for VM_MUNMAP_MEMSEG.
         unsafe { self.inner.ioctl(ioctls::VM_MUNMAP_MEMSEG, &mut arg) }?;
@@ -392,15 +409,26 @@ impl VmmHdl {
     }
 
     /// Pause the VM (all vCPUs and kernel timers).
+    ///
+    /// The kernel rings stop first and stay stopped until
+    /// [`Self::resume`]: a guest kick would otherwise start one under a
+    /// paused VM, and every write-lock ioctl in the pause would race
+    /// it. A refusal pauses nothing.
     pub fn pause(&self) -> Result<()> {
-        self.inner.ioctl_usize(ioctls::VM_PAUSE, 0)?;
-        Ok(())
+        self.rings.paused.pause(&self.rings.gate, |rings| {
+            self.proven(rings)?;
+            self.inner.ioctl_usize(ioctls::VM_PAUSE, 0).map(drop)
+        })
     }
 
-    /// Resume the VM after pause.
+    /// Resume the VM after pause, then start the kernel rings.
+    ///
+    /// A refused resume keeps the rings stopped with the VM.
     pub fn resume(&self) -> Result<()> {
-        self.inner.ioctl_usize(ioctls::VM_RESUME, 0)?;
-        Ok(())
+        self.rings.paused.resume(&self.rings.gate, |rings| {
+            self.proven(rings)?;
+            self.inner.ioctl_usize(ioctls::VM_RESUME, 0).map(drop)
+        })
     }
 
     /// Request VM destruction.
@@ -444,7 +472,12 @@ impl VmmHdl {
     }
 
     /// Tell the kernel which PIO port serves the ACPI PM timer.
-    pub fn pmtmr_locate(&self, port: u16) -> Result<()> {
+    pub fn pmtmr_locate(
+        &self,
+        rings: &RingsStopped<'_>,
+        port: u16,
+    ) -> Result<()> {
+        self.proven(rings)?;
         self.inner
             .ioctl_usize(ioctls::VM_PMTMR_LOCATE, usize::from(port))?;
         Ok(())
@@ -455,7 +488,12 @@ impl VmmHdl {
     // ---------------------------------------------------------------
 
     /// Bind an open `/dev/pptN` descriptor to this VM.
-    pub fn bind_pptdev(&self, pptfd: BorrowedFd<'_>) -> Result<()> {
+    pub fn bind_pptdev(
+        &self,
+        rings: &RingsStopped<'_>,
+        pptfd: BorrowedFd<'_>,
+    ) -> Result<()> {
+        self.proven(rings)?;
         let mut req = vm_pptdev {
             pptfd: pptfd.as_raw_fd(),
         };
@@ -465,7 +503,12 @@ impl VmmHdl {
     }
 
     /// Give a bound passthrough device back to the host.
-    pub fn unbind_pptdev(&self, pptfd: BorrowedFd<'_>) -> Result<()> {
+    pub fn unbind_pptdev(
+        &self,
+        rings: &RingsStopped<'_>,
+        pptfd: BorrowedFd<'_>,
+    ) -> Result<()> {
+        self.proven(rings)?;
         let mut req = vm_pptdev {
             pptfd: pptfd.as_raw_fd(),
         };
@@ -493,11 +536,13 @@ impl VmmHdl {
     /// guest at `gpa`.
     pub fn map_pptdev_mmio(
         &self,
+        rings: &RingsStopped<'_>,
         pptfd: BorrowedFd<'_>,
         gpa: u64,
         hpa: u64,
         len: usize,
     ) -> Result<()> {
+        self.proven(rings)?;
         let mut req = vm_pptdev_mmio {
             pptfd: pptfd.as_raw_fd(),
             gpa,
@@ -512,10 +557,12 @@ impl VmmHdl {
     /// Undo [`map_pptdev_mmio`](Self::map_pptdev_mmio) for `gpa`.
     pub fn unmap_pptdev_mmio(
         &self,
+        rings: &RingsStopped<'_>,
         pptfd: BorrowedFd<'_>,
         gpa: u64,
         len: usize,
     ) -> Result<()> {
+        self.proven(rings)?;
         let mut req = vm_pptdev_mmio {
             pptfd: pptfd.as_raw_fd(),
             gpa,
@@ -617,13 +664,33 @@ impl VmmHdl {
     // VMM data interface (state export/import for migration)
     // ---------------------------------------------------------------
 
-    /// Build a vmm-data read/write operation.
-    pub fn data_op(
-        &self,
+    /// Build a VM-wide vmm-data read or write.
+    ///
+    /// A VM-wide transfer takes the VM write lock (`vmm_sol_dev.c`,
+    /// `VM_DATA_READ` with a vCPU of -1). The operation cannot outlive
+    /// the proof.
+    pub fn vm_data_op<'a>(
+        &'a self,
+        rings: &'a RingsStopped<'a>,
         class: u16,
         version: u16,
-    ) -> bhyve_api::VmmDataOp<'_> {
-        self.inner.data_op(class, version)
+    ) -> Result<bhyve_api::VmmDataOp<'a>> {
+        self.proven(rings)?;
+        Ok(self.inner.data_op(class, version))
+    }
+
+    /// Build a vmm-data read or write for one vCPU, which takes only
+    /// that vCPU's lock.
+    pub fn vcpu_data_op(
+        &self,
+        vcpuid: i32,
+        class: u16,
+        version: u16,
+    ) -> Result<bhyve_api::VmmDataOp<'_>> {
+        let vcpu = u16::try_from(vcpuid).map_err(|_| {
+            Error::new(ErrorKind::InvalidInput, format!("no vCPU {vcpuid}"))
+        })?;
+        Ok(self.inner.data_op(class, version).for_vcpu(vcpu))
     }
 
     // ---------------------------------------------------------------
@@ -653,6 +720,29 @@ impl VmmHdl {
         };
         unsafe { self.inner.ioctl(ioctls::VM_SET_CPUID, &mut config) }?;
         Ok(())
+    }
+
+    /// The answer the kernel's own CPUID handling gives `vcpuid` for
+    /// one leaf, whether or not that vCPU has a table programmed.
+    ///
+    /// Requires bhyve API version >= 5.
+    pub fn legacy_cpuid(
+        &self,
+        vcpuid: i32,
+        leaf: u32,
+        subleaf: u32,
+    ) -> Result<(u32, u32, u32, u32)> {
+        let mut query = bhyve_api::vm_legacy_cpuid {
+            vlc_vcpuid: vcpuid,
+            vlc_eax: leaf,
+            vlc_ebx: 0,
+            vlc_ecx: subleaf,
+            vlc_edx: 0,
+        };
+        // SAFETY: vm_legacy_cpuid is the struct VM_LEGACY_CPUID copies
+        // in and out, and `query` lives across the call.
+        unsafe { self.inner.ioctl(ioctls::VM_LEGACY_CPUID, &mut query) }?;
+        Ok((query.vlc_eax, query.vlc_ebx, query.vlc_ecx, query.vlc_edx))
     }
 }
 

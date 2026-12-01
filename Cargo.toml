@@ -4,6 +4,7 @@ resolver = "2"
 members = [
     "crates/bhyve-api",
     "crates/bhyve-api/sys",
+    "crates/bhyve-api/freebsd",
     "crates/viona-api",
     "crates/dladm",
     "crates/vmm-api-common",
@@ -12,29 +13,41 @@ members = [
     "crates/vmm-virtio",
     "crates/vmm-storage",
     "crates/vmm-hid",
+    "crates/vmm-rdp",
     "crates/vmm-passthru",
     "crates/vmm-devices-testsupport",
     "crates/vmm-boot",
     "crates/vmm-migrate",
+    "crates/vmm-vmstate",
     "crates/vmm-config",
     "crates/vmm-hyperv",
     "crates/vmm-tpm-sys",
     "crates/vmm-tpm",
     "crates/vmm-machine",
+    "crates/vmm-mantablock",
     "bin/rshyve",
     "bin/firehyve",
     "tools/fhrun",
 ]
 
-# fhrun-init and virtiofs-test cross-compile to
-# x86_64-unknown-linux-musl and carry their own workspace and lockfile.
-# Excluding them keeps a host `cargo build --workspace` off the Linux
-# toolchain.
-exclude = ["tools/fhrun-init", "tools/virtiofs-test"]
+# fhrun-init cross-compiles to x86_64-unknown-linux-musl and carries
+# its own workspace and lockfile. Excluding it keeps a host
+# `cargo build --workspace` off the Linux toolchain.
+exclude = [
+    "fuzz",
+    "third_party/ironrdp-async",
+    "third_party/ironrdp-dvc",
+    "third_party/ironrdp-svc",
+    "tools/fhrun-init",
+    "tools/virtiofs-test",
+]
 
 [workspace.package]
-# The oldest toolchain in use is 1.94.1 on the illumos build host. The
-# msrv job in CI checks it. Raise both together.
+# The release number of the VMM binaries. A release is the commit
+# tagged `v<version>`.
+version = "0.9.0"
+# The oldest toolchain this is built with is the illumos build host's
+# 1.94.1. Verified by the msrv job in CI; raise both together.
 rust-version = "1.94"
 
 [workspace.lints.rust]
@@ -72,11 +85,13 @@ strip = "debuginfo"
 # Internal crates
 bhyve_api = { path = "crates/bhyve-api" }
 bhyve_api_sys = { path = "crates/bhyve-api/sys" }
+bhyve_api_freebsd = { path = "crates/bhyve-api/freebsd" }
 viona_api = { path = "crates/viona-api" }
 dladm = { path = "crates/dladm" }
 vmm_api_common = { path = "crates/vmm-api-common" }
 vmm_core = { path = "crates/vmm-core" }
 vmm_devices = { path = "crates/vmm-devices" }
+vmm_rdp = { path = "crates/vmm-rdp" }
 vmm_virtio = { path = "crates/vmm-virtio" }
 vmm_storage = { path = "crates/vmm-storage" }
 vmm_hid = { path = "crates/vmm-hid" }
@@ -84,17 +99,23 @@ vmm_passthru = { path = "crates/vmm-passthru" }
 vmm_devices_testsupport = { path = "crates/vmm-devices-testsupport" }
 vmm_boot = { path = "crates/vmm-boot" }
 vmm_migrate = { path = "crates/vmm-migrate" }
+vmm_vmstate = { path = "crates/vmm-vmstate" }
 vmm_config = { path = "crates/vmm-config" }
 vmm_hyperv = { path = "crates/vmm-hyperv" }
 vmm_tpm_sys = { path = "crates/vmm-tpm-sys" }
 vmm_tpm = { path = "crates/vmm-tpm" }
 vmm_machine = { path = "crates/vmm-machine" }
+vmm_mantablock = { path = "crates/vmm-mantablock" }
 
 # External dependencies
+# The engine pins the same commit. Move both together: a new commit can
+# change the ring layout.
+manta-block-ring = { git = "https://github.com/TritonDataCenter/manta-block-ring", rev = "674466d7346a631e20d906b1138e2f7427bef8a4" }
 acpi_tables = "0.2.1"
 anyhow = "1.0"
 base64 = "0.21"
 crc32fast = "1.4"
+crossbeam-channel = "0.5"
 ascii = { version = "1.1", default-features = false }
 usdt = { version = "0.5", default-features = false }
 bitflags = "2.4"
@@ -102,6 +123,9 @@ clap = { version = "4.2", features = ["derive"] }
 futures = "0.3"
 getrandom = "0.4"
 libc = "0.2"
+# The version IronRDP already pulls in. virtio-blk hashes a backing path
+# with it, as C bhyve does, to name the disk.
+md-5 = "0.10.6"
 memmap2 = "0.9"
 ron = "0.8"
 serde = { version = "1.0", features = ["derive"] }
@@ -116,8 +140,40 @@ tokio-tungstenite = "0.21"
 toml = "0.8"
 uuid = { version = "1.3", features = ["v4"] }
 des = "0.8"
+# zlib for the VNC server's ZRLE encoding. The default backend is
+# miniz_oxide, pure Rust, so no C library joins the build.
+flate2 = "1"
+# RDP server for remote displays. `helper` loads the TLS certificate and
+# key; async-trait and bytes appear in its handler traits.
+# `nscodec` is the only codec the macOS Windows App client offers.
+ironrdp-server = { version = "0.13", features = ["helper", "nscodec", "egfx"] }
+# The codec capability types the server advertises.
+ironrdp-pdu = "0.9"
+# The RemoteFX Progressive tile encoder and its decoder, for EGFX.
+ironrdp-graphics = "0.9"
+# EGFX: its pipeline server, and the DVC and SVC framing its output needs.
+ironrdp-egfx = "0.3"
+ironrdp-dvc = "0.8"
+ironrdp-svc = "0.8"
+ironrdp-core = "0.2"
+# The audio formats the rdpsnd channel offers.
+ironrdp-rdpsnd = "0.9"
+# The monitor layout type in RdpServerDisplay::request_layout.
+ironrdp-displaycontrol = "0.8"
+async-trait = "0.1"
+# IronRDP logs through tracing; vmm_rdp forwards it to slog.
+tracing = "0.1"
+bytes = "1"
+# PNG for firehyve's screenshot verb. Pure Rust.
+png = "0.18"
 erased-serde = "0.4"
 # Proves at compile time that a type may be read from, or written to, a
 # byte buffer. A `Copy` bound cannot: it admits a type with padding, and
 # a type whose bit patterns are not all valid.
 zerocopy = { version = "0.8", features = ["derive"] }
+
+# Local fixes to IronRDP; see THIRD_PARTY.md for each one and when to drop it.
+[patch.crates-io]
+ironrdp-async = { path = "third_party/ironrdp-async" }
+ironrdp-dvc = { path = "third_party/ironrdp-dvc" }
+ironrdp-svc = { path = "third_party/ironrdp-svc" }

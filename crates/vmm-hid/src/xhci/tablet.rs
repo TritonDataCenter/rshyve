@@ -4,28 +4,33 @@
 
 //! USB HID tablet (absolute pointer) device.
 //!
-//! The device has 3 buttons, a 2-axis absolute pointer (16-bit X/Y, range
-//! 0..0x7FFF) and a scroll wheel. The VNC server calls
-//! [`TabletDevice::pointer_event`] when the remote client moves the pointer
-//! or presses a button. The xHCI controller then sends the report to the
-//! guest through the interrupt IN endpoint.
+//! Presents a USB HID device with 3 buttons, 2-axis absolute pointer
+//! (16-bit X/Y, range 0..0x7FFF), and a scroll wheel.  A remote display
+//! server, VNC or RDP, calls [`TabletDevice::pointer_event`] when its
+//! client moves the mouse or presses buttons; the xHCI controller then
+//! delivers the report to the guest via the interrupt IN endpoint.
 
 use std::sync::Mutex;
+
+use vmm_devices::lifecycle::XhciMigrateTablet;
 
 use super::bits;
 
 // ---- USB descriptors (const byte arrays) ---------------------------------
 
 /// Device descriptor (18 bytes).
+///
+/// A USB 3.0 device, as bhyve's tablet is: the controller connects it on
+/// the USB3 root port at SuperSpeed, and the descriptor has to agree.
 const DEVICE_DESC: [u8; 18] = [
     18,                  // bLength
     bits::USB_DT_DEVICE, // bDescriptorType
     0x00,
-    0x02, // bcdUSB = 2.00
+    0x03, // bcdUSB = 3.00
     0x00, // bDeviceClass (defined at interface level)
     0x00, // bDeviceSubClass
     0x00, // bDeviceProtocol
-    64,   // bMaxPacketSize0
+    9,    // bMaxPacketSize0: 2^9 = 512, the only SuperSpeed value
     0x5D,
     0xFB, // idVendor = 0xFB5D (little-endian)
     0x01,
@@ -38,13 +43,14 @@ const DEVICE_DESC: [u8; 18] = [
     1,    // bNumConfigurations
 ];
 
-/// Configuration descriptor + interface + HID + endpoint (total 34 bytes).
-const CONFIG_DESC: [u8; 34] = [
+/// Configuration descriptor + interface + HID + endpoint + SuperSpeed
+/// endpoint companion (total 40 bytes).
+const CONFIG_DESC: [u8; 40] = [
     // Configuration descriptor (9 bytes)
     9,                   // bLength
     bits::USB_DT_CONFIG, // bDescriptorType
-    34,
-    0,    // wTotalLength = 34
+    40,
+    0,    // wTotalLength = 40
     1,    // bNumInterfaces
     1,    // bConfigurationValue
     0,    // iConfiguration
@@ -78,7 +84,36 @@ const CONFIG_DESC: [u8; 34] = [
     0x03,                  // bmAttributes (interrupt)
     8,
     0,  // wMaxPacketSize = 8
-    10, // bInterval (10 ms)
+    10, // bInterval: 2^(10-1) x 125 us at SuperSpeed, as bhyve's tablet
+    // SuperSpeed Endpoint Companion (6 bytes)
+    6,                             // bLength
+    bits::USB_DT_SS_ENDPOINT_COMP, // bDescriptorType
+    0,                             // bMaxBurst
+    0,                             // bmAttributes
+    8,
+    0, // wBytesPerInterval = 8, one report
+];
+
+/// BOS descriptor with the SuperSpeed USB device capability (15 bytes),
+/// which a USB 3.0 device must have. The values are bhyve's tablet's.
+const BOS_DESC: [u8; 15] = [
+    // BOS header (5 bytes)
+    5,                // bLength
+    bits::USB_DT_BOS, // bDescriptorType
+    15,
+    0, // wTotalLength = 15
+    1, // bNumDeviceCaps
+    // SuperSpeed USB device capability (10 bytes)
+    10,                             // bLength
+    bits::USB_DT_DEVICE_CAPABILITY, // bDescriptorType
+    3,                              // bDevCapabilityType: SuperSpeed USB
+    0,                              // bmAttributes: no LTM
+    0x08,
+    0x00, // wSpeedsSupported: SuperSpeed
+    3,    // bFunctionalitySupport: full function at SuperSpeed
+    0x0A, // bU1DevExitLat
+    0x20,
+    0x00, // wU2DevExitLat
 ];
 
 /// HID Report Descriptor for absolute pointer tablet.
@@ -143,6 +178,10 @@ const HID_REPORT_DESC: [u8; 84] = [
 
 const HID_REPORT_DESC_LEN: usize = HID_REPORT_DESC.len();
 
+/// The wheel's Logical Maximum in the report descriptor, and the
+/// negative of its Logical Minimum.
+const WHEEL_MAX: i8 = 127;
+
 /// Size of the HID report: buttons(1) + X(2) + Y(2) + wheel(1) = 6 bytes.
 pub const REPORT_SIZE: usize = 6;
 
@@ -166,6 +205,11 @@ fn make_string_desc(s: &str) -> Vec<u8> {
 
 // ---- Tablet device state -------------------------------------------------
 
+/// VNC's wheel buttons in a pointer event's button mask.
+const WHEEL_UP: u8 = 1 << 3;
+const WHEEL_DOWN: u8 = 1 << 4;
+
+/// Internal mutable state for the tablet.
 struct TabletState {
     /// Current button state (bits 0-2).
     buttons: u8,
@@ -173,6 +217,11 @@ struct TabletState {
     x: u16,
     /// Current Y position (0..0x7FFF).
     y: u16,
+    /// Wheel steps not yet reported: + up, - down.
+    wheel: i8,
+    /// The wheel buttons (bits 3 and 4) of the last event, so that a
+    /// press is one step however many events it lasts.
+    wheel_buttons: u8,
     /// Pending report ready to send.
     report_pending: bool,
     /// USB address assigned by SET_ADDRESS.
@@ -205,6 +254,8 @@ impl TabletDevice {
         Self {
             inner: Mutex::new(TabletState {
                 buttons: 0,
+                wheel: 0,
+                wheel_buttons: 0,
                 x: 0,
                 y: 0,
                 report_pending: false,
@@ -220,18 +271,58 @@ impl TabletDevice {
         }
     }
 
-    /// Called by the VNC server when the remote client moves the pointer
-    /// or changes button state.
-    ///
+    /// Take a pointer event from a remote display server, with VNC's
+    /// button mask, which RDP's input is turned into: bits 0-2 are the
+    /// buttons, and a press of bit 3 or 4 is a wheel step up or down.
     /// Coordinates are absolute in the range [0, 0x7FFF].
     pub fn pointer_event(&self, buttons: u8, x: u16, y: u16) {
         let mut st = self.inner.lock().expect("tablet lock");
+        let pressed = buttons & !st.wheel_buttons;
+        if pressed & WHEEL_UP != 0 {
+            // i8 stops at 127, the descriptor's maximum.
+            st.wheel = st.wheel.saturating_add(1);
+        }
+        if pressed & WHEEL_DOWN != 0 {
+            st.wheel = st.wheel.saturating_sub(1).max(-WHEEL_MAX);
+        }
+        st.wheel_buttons = buttons & (WHEEL_UP | WHEEL_DOWN);
         st.buttons = buttons & 0x07; // only 3 buttons
         st.x = x.min(0x7FFF);
         st.y = y.min(0x7FFF);
         st.report_pending = true;
     }
 
+    pub fn export_state(&self) -> XhciMigrateTablet {
+        let st = self.inner.lock().expect("tablet lock");
+        XhciMigrateTablet {
+            buttons: st.buttons,
+            x: st.x,
+            y: st.y,
+            wheel: st.wheel,
+            wheel_buttons: st.wheel_buttons,
+            report_pending: st.report_pending,
+            address: st.address,
+            configuration: st.configuration,
+            idle_rate: st.idle_rate,
+        }
+    }
+
+    /// Takes the values through the same clamps as the guest and
+    /// pointer paths.
+    pub fn import_state(&self, state: &XhciMigrateTablet) {
+        let mut st = self.inner.lock().expect("tablet lock");
+        st.buttons = state.buttons & 0x07;
+        st.x = state.x.min(0x7FFF);
+        st.y = state.y.min(0x7FFF);
+        st.wheel = state.wheel.clamp(-WHEEL_MAX, WHEEL_MAX);
+        st.wheel_buttons = state.wheel_buttons & (WHEEL_UP | WHEEL_DOWN);
+        st.report_pending = state.report_pending;
+        st.address = state.address & 0x7F;
+        st.configuration = state.configuration;
+        st.idle_rate = state.idle_rate;
+    }
+
+    /// Check whether a report is pending.
     pub fn has_pending_report(&self) -> bool {
         let st = self.inner.lock().expect("tablet lock");
         st.report_pending
@@ -245,9 +336,15 @@ impl TabletDevice {
         st.report_pending = false;
         let x_bytes = st.x.to_le_bytes();
         let y_bytes = st.y.to_le_bytes();
+        // Relative: the steps since the last report, then none.
+        let wheel = std::mem::take(&mut st.wheel);
         [
-            st.buttons, x_bytes[0], x_bytes[1], y_bytes[0], y_bytes[1],
-            0, // wheel (not implemented, always 0)
+            st.buttons,
+            x_bytes[0],
+            x_bytes[1],
+            y_bytes[0],
+            y_bytes[1],
+            wheel as u8,
         ]
     }
 
@@ -380,6 +477,10 @@ impl TabletDevice {
                 let len = max_len.min(CONFIG_DESC.len());
                 Some(CONFIG_DESC[..len].to_vec())
             }
+            bits::USB_DT_BOS => {
+                let len = max_len.min(BOS_DESC.len());
+                Some(BOS_DESC[..len].to_vec())
+            }
             bits::USB_DT_STRING => {
                 let idx = desc_index as usize;
                 if idx < self.string_descs.len() {
@@ -422,9 +523,69 @@ mod tests {
 
     #[test]
     fn config_desc_total_length() {
-        assert_eq!(CONFIG_DESC.len(), 34);
         let total = u16::from_le_bytes([CONFIG_DESC[2], CONFIG_DESC[3]]);
-        assert_eq!(total, 34);
+        assert_eq!(usize::from(total), CONFIG_DESC.len());
+    }
+
+    /// The tablet sits on the USB3 port at SuperSpeed, so its device
+    /// descriptor has to say USB 3.0, and a SuperSpeed EP0 max packet
+    /// size is the exponent 9 (512 bytes). Linux refused 64 with
+    /// "Invalid ep0 maxpacket: 64" and never enumerated the tablet.
+    #[test]
+    fn device_desc_is_usb3() {
+        assert_eq!(
+            u16::from_le_bytes([DEVICE_DESC[2], DEVICE_DESC[3]]),
+            0x0300
+        );
+        assert_eq!(DEVICE_DESC[7], 9);
+    }
+
+    /// USB 3.2 section 9.6.7: every SuperSpeed endpoint descriptor is
+    /// followed by its SuperSpeed Endpoint Companion descriptor.
+    #[test]
+    fn the_endpoint_has_a_superspeed_companion() {
+        let endpoint = 9 + 9 + 9;
+        assert_eq!(CONFIG_DESC[endpoint + 1], bits::USB_DT_ENDPOINT);
+        let companion = endpoint + 7;
+        assert_eq!(CONFIG_DESC[companion], 6);
+        assert_eq!(CONFIG_DESC[companion + 1], bits::USB_DT_SS_ENDPOINT_COMP);
+        assert_eq!(CONFIG_DESC[companion + 2], 0, "bMaxBurst");
+        // wBytesPerInterval: one 8-byte report per interval.
+        assert_eq!(
+            u16::from_le_bytes([
+                CONFIG_DESC[companion + 4],
+                CONFIG_DESC[companion + 5]
+            ]),
+            8
+        );
+        assert_eq!(companion + 6, CONFIG_DESC.len());
+    }
+
+    /// A USB 3.0 device must answer GET_DESCRIPTOR(BOS) with at least
+    /// the SuperSpeed USB device capability (USB 3.2 section 9.6.2).
+    #[test]
+    fn handle_get_bos_descriptor() {
+        let tablet = TabletDevice::new();
+        let data = tablet
+            .handle_control(0x80, 6, u16::from(bits::USB_DT_BOS) << 8, 0, 255)
+            .expect("a BOS descriptor");
+        assert_eq!(data[0], 5);
+        assert_eq!(data[1], bits::USB_DT_BOS);
+        assert_eq!(
+            usize::from(u16::from_le_bytes([data[2], data[3]])),
+            data.len()
+        );
+        assert_eq!(data[4], 1, "one device capability");
+        let cap = &data[5..];
+        assert_eq!(cap[0], 10);
+        assert_eq!(cap[1], bits::USB_DT_DEVICE_CAPABILITY);
+        assert_eq!(cap[2], 3, "SuperSpeed USB device capability");
+
+        // Linux reads the 5-byte header first.
+        let head = tablet
+            .handle_control(0x80, 6, u16::from(bits::USB_DT_BOS) << 8, 0, 5)
+            .expect("the BOS header");
+        assert_eq!(head, data[..5]);
     }
 
     #[test]
@@ -448,6 +609,88 @@ mod tests {
     #[test]
     fn report_size() {
         assert_eq!(REPORT_SIZE, 6);
+    }
+
+    /// The wheel byte of the report, as the signed step count HID says.
+    fn wheel(report: [u8; REPORT_SIZE]) -> i8 {
+        report[5] as i8
+    }
+
+    /// VNC and RDP send a wheel step as a press of button 4 (up) or 5
+    /// (down), and the report carries it in its wheel byte, not in the
+    /// buttons.
+    #[test]
+    fn a_wheel_button_press_is_one_wheel_step() {
+        let tablet = TabletDevice::new();
+        tablet.pointer_event(1 << 3, 100, 100);
+        tablet.pointer_event(0, 100, 100);
+        let report = tablet.get_report();
+        assert_eq!(wheel(report), 1);
+        assert_eq!(report[0], 0, "no button held");
+        assert_eq!(wheel(tablet.get_report()), 0, "a step is reported once");
+
+        tablet.pointer_event(1 << 4, 100, 100);
+        tablet.pointer_event(0, 100, 100);
+        assert_eq!(wheel(tablet.get_report()), -1);
+    }
+
+    /// Steps the guest has not read yet add up rather than being lost.
+    #[test]
+    fn wheel_steps_accumulate_until_reported() {
+        let tablet = TabletDevice::new();
+        for _ in 0..3 {
+            tablet.pointer_event(1 << 3, 0, 0);
+            tablet.pointer_event(0, 0, 0);
+        }
+        assert_eq!(wheel(tablet.get_report()), 3);
+    }
+
+    /// Steps the guest has not read, and a wheel button still held, go
+    /// with a migration: the destination reports the steps and does not
+    /// take the held button for a new press.
+    #[test]
+    fn wheel_steps_and_a_held_wheel_button_survive_a_migration() {
+        let src = TabletDevice::new();
+        src.pointer_event(1 << 3, 0, 0);
+        src.pointer_event(0, 0, 0);
+        src.pointer_event(1 << 3, 0, 0);
+
+        let dst = TabletDevice::new();
+        dst.import_state(&src.export_state());
+        dst.pointer_event(1 << 3, 5, 5);
+        assert_eq!(wheel(dst.get_report()), 2);
+    }
+
+    /// The report descriptor says the wheel runs -127 to 127, so steps
+    /// the guest has not read stop there, both ways, and a restored count
+    /// is held to it too.
+    #[test]
+    fn wheel_steps_stay_in_the_descriptor_range() {
+        let tablet = TabletDevice::new();
+        for _ in 0..200 {
+            tablet.pointer_event(1 << 4, 0, 0);
+            tablet.pointer_event(0, 0, 0);
+        }
+        assert_eq!(wheel(tablet.get_report()), -127);
+        for _ in 0..200 {
+            tablet.pointer_event(1 << 3, 0, 0);
+            tablet.pointer_event(0, 0, 0);
+        }
+        assert_eq!(wheel(tablet.get_report()), 127);
+
+        let mut state = tablet.export_state();
+        state.wheel = i8::MIN;
+        tablet.import_state(&state);
+        assert_eq!(wheel(tablet.get_report()), -127);
+    }
+
+    /// Holding the wheel bit is one step, not one per event.
+    #[test]
+    fn a_held_wheel_button_steps_once() {
+        let tablet = TabletDevice::new();
+        tablet.pointer_event(1 << 3, 0, 0);
+        tablet.pointer_event(1 << 3, 10, 0);
+        assert_eq!(wheel(tablet.get_report()), 1);
     }
 
     #[test]
@@ -498,7 +741,7 @@ mod tests {
         let result = tablet.handle_control(0x80, 6, 0x0200, 0, 255);
         assert!(result.is_some());
         let data = result.expect("descriptor");
-        assert_eq!(data.len(), 34);
+        assert_eq!(data.len(), CONFIG_DESC.len());
     }
 
     #[test]

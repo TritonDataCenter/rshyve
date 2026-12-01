@@ -1,0 +1,68 @@
+[package]
+name = "rshyve-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MPL-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: libfuzzer-sys needs a nightly toolchain, and the
+# main workspace builds on stable.
+[workspace]
+members = ["."]
+
+[dependencies]
+ironrdp-acceptor = "0.10"
+ironrdp-pdu = "0.9"
+ironrdp-tokio = "0.10"
+libfuzzer-sys = "0.4"
+ron = "0.8"
+slog = "2.7"
+tokio = { version = "1", features = ["io-util", "rt"] }
+tungstenite = "0.21"
+vmm_core = { path = "../crates/vmm-core" }
+vmm_devices = { path = "../crates/vmm-devices" }
+vmm_migrate = { path = "../crates/vmm-migrate" }
+vmm_virtio = { path = "../crates/vmm-virtio" }
+
+[[bin]]
+name = "device_migrate_state"
+path = "fuzz_targets/device_migrate_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "migrate_message"
+path = "fuzz_targets/migrate_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_ctrl"
+path = "fuzz_targets/gpu_ctrl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input_device"
+path = "fuzz_targets/input_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdp_prelogin"
+path = "fuzz_targets/rdp_prelogin.rs"
+test = false
+doc = false
+bench = false
+
+# The same IronRDP fixes the main workspace carries.
+[patch.crates-io]
+ironrdp-async = { path = "../third_party/ironrdp-async" }
+ironrdp-svc = { path = "../third_party/ironrdp-svc" }

@@ -1,4 +1,4 @@
-rust-bhyve - rshyve and firehyve, Rust bhyve userspace VMMs for Triton/SmartOS
+rshyve - rshyve and firehyve, Rust bhyve userspace VMMs for Triton/SmartOS
 Copyright (c) Edgecast Cloud, LLC
 
 This product is licensed under the Mozilla Public License, v. 2.0.
