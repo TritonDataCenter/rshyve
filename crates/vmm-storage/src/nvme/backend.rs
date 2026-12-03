@@ -277,6 +277,14 @@ pub trait AsyncBackend: Send + Sync + 'static {
         MAX_IO_QUEUES as u16
     }
 
+    /// Requests the backend works on at once. With that many in flight
+    /// a new one waits for one of them, and is taken when that one
+    /// completes, so the controller stops asking a driver with shadow
+    /// doorbells to write the register. The default always asks.
+    fn parallelism(&self) -> u32 {
+        u32::MAX
+    }
+
     /// A namespace that reports no volatile write cache needs this.
     fn durable_writes(&self) -> bool {
         false
@@ -329,6 +337,27 @@ pub trait AsyncBackend: Send + Sync + 'static {
     /// before it returns. Nothing of `req` may touch guest memory after
     /// its completion.
     fn submit(&self, req: BlockRequest);
+
+    /// Called after one or more [`Self::submit`] calls, once the
+    /// controller lock is released. A backend that wakes a thread for
+    /// what it was given does it here.
+    fn kick(&self) {}
+
+    /// While `on`, a finished request is reported at once and none is
+    /// kept back for a later report. Each `true` is followed by one
+    /// `false`, and the calls nest.
+    ///
+    /// Called with the controller lock held, so it reports nothing
+    /// itself: what is already kept back stays for
+    /// [`Self::take_finished`].
+    fn report_at_once(&self, _on: bool) {}
+
+    /// The requests that have finished and that the backend kept back
+    /// to report together. The caller completes them; the backend
+    /// reports them no more. Called with the controller lock held.
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        Vec::new()
+    }
 
     /// Called with nothing in flight.
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError>;

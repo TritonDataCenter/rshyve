@@ -517,6 +517,28 @@ pub struct NvmeMigrateState {
     /// counts them against AERL, so a destination that forgot them
     /// would take one more than the guest believes it may send.
     pub aers_held: u8,
+    /// The pages the driver gave with Doorbell Buffer Config. `None`
+    /// when it gave none, and from a v14 or older source, which took
+    /// no such command.
+    #[serde(default)]
+    pub doorbell_buffers: Option<NvmeMigrateDoorbellBuffers>,
+}
+
+/// A driver's shadow doorbell page and EventIdx page. The driver stops
+/// writing most doorbell registers once it has named them, so a
+/// destination that did not read its queue pointers there would wait
+/// for writes that never come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvmeMigrateDoorbellBuffers {
+    pub shadow: u64,
+    pub eventidx: u64,
+    /// The I/O SQs, one bit for each queue ID, whose driver had yet to
+    /// write a shadow entry and told of its tail by doorbell register.
+    #[serde(default)]
+    pub sq_by_register: u16,
+    /// The same for the heads of the I/O CQs.
+    #[serde(default)]
+    pub cq_by_register: u16,
 }
 
 /// The I/O SQs and CQs Set Features granted.

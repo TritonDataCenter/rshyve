@@ -102,6 +102,10 @@ pub const ADMIN_OPC_ABORT: u8 = 0x08;
 pub const ADMIN_OPC_SET_FEATURES: u8 = 0x09;
 pub const ADMIN_OPC_GET_FEATURES: u8 = 0x0A;
 pub const ADMIN_OPC_ASYNC_EVENT_REQUEST: u8 = 0x0C;
+pub const ADMIN_OPC_DBBUF_CONFIG: u8 = 0x7C;
+
+/// OACS bit 8: Doorbell Buffer Config.
+pub const OACS_DBBUF: u16 = 1 << 8;
 
 /// AERL in Identify Controller: the Asynchronous Event Requests the
 /// controller holds at once, 0-based.
@@ -360,8 +364,7 @@ pub fn build_identify_controller(
     data[77] = mdts;
 
     // OACS - Optional Admin Command Support (bytes 256-257)
-    // 0 = no optional admin commands
-    data[256..258].copy_from_slice(&0u16.to_le_bytes());
+    data[256..258].copy_from_slice(&OACS_DBBUF.to_le_bytes());
 
     // AERL - Asynchronous Event Request Limit (byte 259)
     data[259] = AER_LIMIT;

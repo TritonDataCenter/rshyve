@@ -7,7 +7,7 @@
 //! receive the last zfs increment into the zvol.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use vmm_devices::blkdev::BackingDisk;
 use vmm_devices::lifecycle::BackingAttach;
@@ -15,10 +15,11 @@ use vmm_devices::{FlushError, FlushIntent};
 
 use super::backend::{
     AsyncBackend, BackendFactory, BlockRequest, BlockStatus, CompletionSink,
+    RequestId,
 };
 use super::bits::MAX_QUEUE_SIZE;
 use super::io::IoBackend;
-use super::pool::WorkerPool;
+use super::pool::{WorkerPool, NUM_WORKERS};
 
 pub(super) struct LateFile {
     disk: BackingDisk,
@@ -29,6 +30,11 @@ pub(super) struct LateFile {
 }
 
 impl LateFile {
+    /// The pool, once the disk has opened.
+    fn pool(&self) -> RwLockReadGuard<'_, Option<WorkerPool>> {
+        self.pool.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(super) fn factory(
         disk: BackingDisk,
         log: slog::Logger,
@@ -93,7 +99,7 @@ impl AsyncBackend for LateFile {
     }
 
     fn submit(&self, req: BlockRequest) {
-        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        let pool = self.pool();
         match pool.as_ref() {
             Some(pool) => pool.submit(req),
             None => {
@@ -106,8 +112,31 @@ impl AsyncBackend for LateFile {
         }
     }
 
+    fn report_at_once(&self, on: bool) {
+        if let Some(pool) = self.pool().as_ref() {
+            pool.report_at_once(on);
+        }
+    }
+
+    fn take_finished(&self) -> Vec<(RequestId, BlockStatus)> {
+        self.pool()
+            .as_ref()
+            .map(WorkerPool::take_finished)
+            .unwrap_or_default()
+    }
+
+    fn parallelism(&self) -> u32 {
+        NUM_WORKERS as u32
+    }
+
+    fn kick(&self) {
+        if let Some(pool) = self.pool().as_ref() {
+            pool.kick();
+        }
+    }
+
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError> {
-        match self.pool.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        match self.pool().as_ref() {
             Some(pool) => pool.flush(intent),
             // Nothing was written to a disk that never opened.
             None => Ok(()),

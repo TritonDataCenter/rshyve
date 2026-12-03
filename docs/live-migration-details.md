@@ -39,7 +39,7 @@ The VMM is a Rust userspace process that runs inside a bhyve zone on illumos.
 It emulates the following devices:
 
 - **NVMe disk controller** -- an async storage backend; by default 8 worker
-  threads performing `preadv`/`pwritev` against a ZFS zvol block device
+  threads, and up to 24 more while the store is slow, performing `preadv`/`pwritev` against a ZFS zvol block device
 - **Virtio-net via viona** -- kernel-accelerated networking where the illumos
   kernel owns the ring threads and processes packets directly
 - **Virtio-blk** -- userspace virtio block device using a hybrid sync/async
@@ -488,14 +488,16 @@ the kernel sees 227 immediately available rx buffers.
 ## NVMe Controller State Migration
 
 The NVMe controller is fully emulated in userspace. Its I/O goes to an
-async storage backend, by default 8 worker threads per controller. After
+async storage backend, by default 8 worker threads per controller and
+up to 24 more while the store is slow. After
 migration, the controller must resume from the source's exact state.
 
 ### Drain Before Export
 
 Pause closes the controller's admission barrier: the SQ doorbell records
 the tail and takes nothing, leaving the head on the first command not
-admitted. The device reports quiesced once every admitted command has
+admitted. For a driver with shadow doorbells the tail stays in the
+driver's own page and the doorbell write records nothing. The device reports quiesced once every admitted command has
 completed and its MSI is raised. Export closes admission again and waits
 for the same thing, so no command is inside a backend, out of its SQ
 and with no CQE, when the state is read.
@@ -505,6 +507,13 @@ has not yet committed to never running the guest again and the two
 would share the disk. Resume opens admission and runs the submit path
 once for every SQ whose head is not its tail: the guest rang those
 doorbells on the source.
+
+A driver that gave the controller shadow doorbell pages (Doorbell
+Buffer Config) keeps its queue pointers there and rings few doorbells.
+The payload carries the two page addresses, and the pointers arrive
+with the guest's memory. Resume then runs the submit path for every SQ
+and reads each tail from the shadow page, so a command the guest queued
+without a doorbell write before the pause is taken.
 
 ### State Serialized
 

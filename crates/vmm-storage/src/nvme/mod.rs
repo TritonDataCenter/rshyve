@@ -15,9 +15,11 @@ pub mod backend;
 pub mod bits;
 
 mod admin;
+mod admitter;
 mod complete;
 mod config;
 mod cq;
+mod dbbuf;
 mod identity;
 mod inflight;
 mod io;
@@ -56,6 +58,7 @@ pub use bits::NsHints;
 pub use config::{LbaSize, MsiPolicy, NvmeConfig};
 pub use identity::NvmeIdentity;
 
+use admitter::Admitter;
 use backend::{AsyncBackend, BackendFactory};
 use bits::*;
 use complete::Completions;
@@ -64,7 +67,7 @@ use pool::WorkerPool;
 use queues::NvmeState;
 
 #[cfg(test)]
-use pool::NUM_WORKERS;
+use pool::{ALL_WORKERS, NUM_WORKERS};
 
 /// How long a controller transition waits for the commands in flight.
 #[derive(Clone, Copy)]
@@ -114,9 +117,16 @@ struct Counts {
     /// Threads between releasing the state lock and raising the MSIs
     /// it owed.
     raising: AtomicUsize,
+    /// Threads waiting in a drain, so a completion knows to wake one.
+    /// Changed with the state lock held, and read by a thread that has
+    /// let it go.
+    drain_waiters: AtomicUsize,
     paused: AtomicBool,
     /// Lets a test tell a drain from the idle short cut.
     drains: AtomicUsize,
+    /// The most commands one hold of the state lock took from the
+    /// SQs, for a test of the budget.
+    most_taken: AtomicUsize,
 }
 
 impl Counts {
@@ -142,6 +152,7 @@ pub struct NvmeController {
     /// returns.
     deferred: Mutex<Vec<(backend::RequestId, backend::BlockStatus)>>,
     backend: Arc<dyn AsyncBackend>,
+    admitter: Arc<Admitter>,
     pub(super) physmap: Arc<PhysMap>,
     pub(super) bus_mmio: Arc<MmioBus>,
     pub(super) registered_bar0: Mutex<Option<u64>>,
@@ -153,6 +164,8 @@ pub struct NvmeController {
     read_only: bool,
     /// The most commands one I/O SQ may have admitted at once.
     depth: u16,
+    /// [`AsyncBackend::parallelism`].
+    parallelism: u32,
     indicator: Indicator,
     counts: Counts,
     pub(super) fences: FenceBudgets,
@@ -288,6 +301,7 @@ impl NvmeController {
         let msix = Arc::new(MsixTable::new(NVME_MSIX_COUNT, msi));
         let pci_state = pci_header(&msix);
 
+        let admitter = Arc::new(Admitter::default());
         let mut unbuilt = None;
         let ctrl = Arc::new_cyclic(|weak| {
             let backend = match backend(Arc::new(Completions(weak.clone()))) {
@@ -307,6 +321,7 @@ impl NvmeController {
             // completions for, a state this controller made would not
             // restore.
             let depth = backend.queue_depth().clamp(1, MAX_QUEUE_SIZE);
+            let parallelism = backend.parallelism().max(1);
             let state = initial_state(
                 backend.as_ref(),
                 geometry,
@@ -322,6 +337,7 @@ impl NvmeController {
                 drained: Condvar::new(),
                 deferred: Mutex::new(Vec::new()),
                 backend,
+                admitter: Arc::clone(&admitter),
                 physmap,
                 bus_mmio,
                 registered_bar0: Mutex::new(None),
@@ -331,6 +347,7 @@ impl NvmeController {
                 geometry,
                 read_only,
                 depth,
+                parallelism,
                 indicator: Indicator::new(),
                 counts: Counts::default(),
                 fences,
@@ -339,6 +356,9 @@ impl NvmeController {
         });
         if let Some(e) = unbuilt {
             anyhow::bail!("nvme: the backend did not start: {e}");
+        }
+        if let Err(e) = admitter.start(Arc::downgrade(&ctrl)) {
+            anyhow::bail!("nvme: the admission thread did not start: {e}");
         }
         // Dropping the controller here halts the backend it built.
         if !config.volatile_write_cache && !ctrl.backend.durable_writes() {
@@ -457,6 +477,7 @@ impl Drop for NvmeController {
         // Nothing else releases the backing fd or lets `DiskSync` turn
         // off a zvol write cache it turned on.
         self.backend.halt();
+        self.admitter.stop();
     }
 }
 
@@ -608,6 +629,7 @@ impl Lifecycle for NvmeController {
         self.indicator.halt();
         self.lock().admission.halted = true;
         self.backend.halt();
+        self.admitter.stop();
     }
 
     /// Admission stays closed across the drain and the flush, so the

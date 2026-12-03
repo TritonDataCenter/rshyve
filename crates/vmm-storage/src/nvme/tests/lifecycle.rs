@@ -297,7 +297,7 @@ fn halt_joins_the_io_workers() {
     let (h, backend) = Harness::held();
     let with_workers = Arc::strong_count(&backend);
     assert!(
-        with_workers > crate::nvme::NUM_WORKERS,
+        with_workers > crate::nvme::ALL_WORKERS,
         "the workers should hold the backend"
     );
 
@@ -305,7 +305,7 @@ fn halt_joins_the_io_workers() {
 
     assert_eq!(
         Arc::strong_count(&backend),
-        with_workers - crate::nvme::NUM_WORKERS,
+        with_workers - crate::nvme::ALL_WORKERS,
         "halt left workers running"
     );
 }
@@ -319,7 +319,7 @@ fn dropping_the_controller_exits_the_io_workers() {
 
     assert_eq!(
         Arc::strong_count(&backend),
-        with_workers - crate::nvme::NUM_WORKERS,
+        with_workers - crate::nvme::ALL_WORKERS,
         "the worker pool kept the controller alive"
     );
 }

@@ -236,3 +236,25 @@ fn every_worker_can_hold_a_transfer_at_once() {
         assert_eq!(h.wait_cqe(CQ1, i, true).status(), Status::SUCCESS);
     }
 }
+
+#[test]
+fn requests_that_wait_on_the_store_get_more_workers() {
+    let (mut h, backend) = Harness::held();
+    h.enable();
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+    backend.set_delay(Duration::from_millis(5));
+
+    let total = 48;
+    let mut tail = 0;
+    for cid in 0..total {
+        io_submit(&mut h, &mut tail, Sqe::read(0, 1, 0x50000, 0), cid);
+    }
+    for i in 0..total {
+        assert_eq!(h.wait_cqe(CQ1, i, true).status(), Status::SUCCESS);
+    }
+    assert!(
+        backend.peak() > crate::nvme::NUM_WORKERS,
+        "at most {} requests were in the store at once",
+        backend.peak()
+    );
+}

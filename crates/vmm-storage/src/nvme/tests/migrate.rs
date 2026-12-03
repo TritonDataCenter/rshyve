@@ -78,6 +78,7 @@ fn good_payload() -> NvmeMigrateState {
         backend: None,
         identity: None,
         aers_held: 0,
+        doorbell_buffers: None,
     }
 }
 
