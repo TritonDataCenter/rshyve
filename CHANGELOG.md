@@ -10,6 +10,26 @@ feature, or a security fix.
 
 ## Unreleased
 
+### Added
+
+- The NVMe controller takes Doorbell Buffer Config (shadow doorbells). A
+  driver that uses it, as Linux does, rings few doorbells, and its
+  completions cost fewer interrupts under load.
+
+### Changed
+
+- The NVMe controller runs 24 standby workers beside its 8, for a store
+  that makes each request wait, and a worker with a deep backlog reports
+  up to 16 requests together.
+- The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
+  controller's shadow doorbell pages, and a VM with an NVMe disk moves
+  only on v15, in either direction. A VM without one still moves on v14.
+
+### Fixed
+
+- An NVMe completion entry's status and phase are written in one store.
+  A driver could see the phase bit before the status.
+
 ## 0.9.0 - 2026-12-01
 
 ### Added
