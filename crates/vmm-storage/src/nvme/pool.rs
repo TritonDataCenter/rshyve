@@ -428,9 +428,8 @@ impl WorkerPool {
         let durable = io.durable_writes();
 
         let shared = Arc::new(Shared::default());
-        let count = NUM_WORKERS + STANDBY_WORKERS;
-        let mut workers = Vec::with_capacity(count);
-        for i in 0..count {
+        let mut workers = Vec::with_capacity(ALL_WORKERS);
+        for i in 0..ALL_WORKERS {
             let queue = Arc::clone(&shared);
             let io = Arc::clone(&io);
             let sink = Arc::clone(&sink);

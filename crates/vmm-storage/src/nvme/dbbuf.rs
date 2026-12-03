@@ -14,9 +14,8 @@ use std::io;
 use std::sync::atomic::{fence, Ordering};
 use std::sync::Arc;
 
+use vmm_core::common::PAGE_SIZE;
 use vmm_core::mem::{CachedRange, PhysMap};
-
-pub(super) const PAGE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pointer {
@@ -65,7 +64,7 @@ impl DoorbellBuffers {
     /// Whether the page at `gpa` is guest memory that can be written.
     pub(super) fn writable(physmap: &PhysMap, gpa: u64) -> bool {
         physmap
-            .lookup(gpa, PAGE)
+            .lookup(gpa, PAGE_SIZE)
             .is_some_and(|page| page.is_writable())
     }
 
@@ -77,7 +76,9 @@ impl DoorbellBuffers {
     /// The pointer the driver holds for `which`. `None` when the page
     /// is gone or the value is no queue position at all.
     pub(super) fn driver(&mut self, which: Pointer) -> Option<u16> {
-        let view = self.shadow_view.get(&self.physmap, self.shadow, PAGE)?;
+        let view =
+            self.shadow_view
+                .get(&self.physmap, self.shadow, PAGE_SIZE)?;
         let raw: u32 = view.read_at(which.offset()).ok()?;
         u16::try_from(u32::from_le(raw)).ok()
     }
@@ -90,7 +91,7 @@ impl DoorbellBuffers {
         value: u16,
     ) -> io::Result<()> {
         self.shadow_view
-            .get(&self.physmap, self.shadow, PAGE)
+            .get(&self.physmap, self.shadow, PAGE_SIZE)
             .ok_or_else(unmapped)?
             .write_at(which.offset(), &u32::from(value).to_le())
     }
@@ -101,7 +102,7 @@ impl DoorbellBuffers {
         value: u16,
     ) -> io::Result<()> {
         self.eventidx_view
-            .get(&self.physmap, self.eventidx, PAGE)
+            .get(&self.physmap, self.eventidx, PAGE_SIZE)
             .ok_or_else(unmapped)?
             .write_at(which.offset(), &u32::from(value).to_le())
     }
