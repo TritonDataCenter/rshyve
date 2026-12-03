@@ -21,7 +21,9 @@ use vmm_devices::Lifecycle;
 use super::bits::*;
 use super::cq::{Cqe, Held};
 use super::dbbuf::DoorbellBuffers;
-use super::queues::{io_queue_index, CompQueue, NvmeState, SubQueue};
+use super::queues::{
+    io_queue_id, io_queue_index, CompQueue, NvmeState, SubQueue,
+};
 use super::NvmeController;
 
 impl NvmeController {
@@ -414,11 +416,10 @@ fn wire_cqs(
     mig: &NvmeMigrateState,
 ) -> impl Iterator<Item = (u16, &NvmeMigrateCq)> {
     let admin = mig.admin_cq.as_ref().map(|cq| (ADMIN_QUEUE_ID, cq));
-    let io = mig
-        .io_cqs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, cq)| cq.as_ref().map(|cq| (idx as u16 + 1, cq)));
+    let io =
+        mig.io_cqs.iter().enumerate().filter_map(|(idx, cq)| {
+            cq.as_ref().map(|cq| (io_queue_id(idx), cq))
+        });
     admin.into_iter().chain(io)
 }
 

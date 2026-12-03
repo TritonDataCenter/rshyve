@@ -19,7 +19,7 @@ use vmm_devices::pci::msix::MsixTable;
 
 use super::bits::*;
 use super::dbbuf::Pointer;
-use super::queues::{CompQueue, NvmeState};
+use super::queues::{io_queue_id, CompQueue, NvmeState};
 use super::MsiPolicy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,7 @@ impl NvmeState {
         sq_head: u16,
         tag: Option<u16>,
     ) -> Option<io::Result<Posted>> {
-        let qid = idx as u16 + 1;
+        let qid = io_queue_id(idx);
         let shadowed = self.dbbuf.is_some();
         if shadowed && !self.io_cqs.get(idx)?.as_ref()?.has_room() {
             if let Err(error) = self.io_cq_head(mem, idx) {
@@ -205,7 +205,7 @@ impl NvmeState {
         mem: &MemCtx,
         idx: usize,
     ) -> io::Result<()> {
-        let qid = idx as u16 + 1;
+        let qid = io_queue_id(idx);
         let Self { io_cqs, dbbuf, .. } = self;
         let (Some(bufs), Some(cq)) =
             (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
@@ -242,7 +242,7 @@ impl NvmeState {
                 return Ok(());
             }
             let moved = bufs
-                .arm(Pointer::CqHead(idx as u16 + 1), cq.head)
+                .arm(Pointer::CqHead(io_queue_id(idx)), cq.head)
                 .is_some_and(|head| cq.advance_head(head));
             if !moved {
                 return Ok(());
@@ -261,7 +261,7 @@ impl NvmeState {
         for (sqid, head) in heads.iter_mut().enumerate() {
             *head = self.sq_head(sqid as u16);
         }
-        let qid = idx.map_or(ADMIN_QUEUE_ID, |idx| idx as u16 + 1);
+        let qid = idx.map_or(ADMIN_QUEUE_ID, io_queue_id);
         let cq = match idx {
             None => self.admin_cq.as_mut(),
             Some(idx) => self.io_cqs.get_mut(idx).and_then(Option::as_mut),

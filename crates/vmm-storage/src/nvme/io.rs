@@ -16,7 +16,7 @@ use super::bits::*;
 use super::dbbuf::Pointer;
 use super::inflight::Admitted;
 use super::prp;
-use super::queues::{io_queue_index, NvmeState};
+use super::queues::{io_queue_id, io_queue_index, NvmeState};
 use super::NvmeController;
 
 /// A synchronous store, run on the worker pool.
@@ -137,7 +137,7 @@ impl NvmeController {
         else {
             return false;
         };
-        let which = Pointer::SqTail(idx as u16 + 1);
+        let which = Pointer::SqTail(io_queue_id(idx));
         if bufs.driver(which).is_some_and(|tail| sq.advance_tail(tail)) {
             return true;
         }
@@ -233,7 +233,7 @@ impl NvmeController {
             };
             self.counts.admitted();
             let id = RequestId {
-                queue: idx as u16 + 1,
+                queue: io_queue_id(idx),
                 tag,
                 serial,
             };

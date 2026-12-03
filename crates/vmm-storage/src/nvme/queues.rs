@@ -132,6 +132,11 @@ pub(super) fn io_queue_index(qid: u16) -> Option<usize> {
     (idx < MAX_IO_QUEUES).then_some(idx)
 }
 
+/// The ID of the I/O queue at `idx`, which [`io_queue_index`] gave.
+pub(super) fn io_queue_id(idx: usize) -> u16 {
+    idx as u16 + 1
+}
+
 pub(super) struct NvmeState {
     // Controller registers
     pub(super) cap: u64,
@@ -253,7 +258,7 @@ impl NvmeState {
         let Some(old) = old else {
             return;
         };
-        let sqid = idx as u16 + 1;
+        let sqid = io_queue_id(idx);
         let Some(cq) = io_queue_index(old.cq_id)
             .and_then(|cq_idx| self.io_cqs[cq_idx].as_mut())
         else {

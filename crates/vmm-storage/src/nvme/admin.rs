@@ -15,8 +15,8 @@ use super::dbbuf::{DoorbellBuffers, Pointer};
 use super::locked::Locked;
 use super::prp::write_to_prp;
 use super::queues::{
-    io_queue_index, valid_queue_base, CompQueue, NvmeState, QueueInstance,
-    SubQueue,
+    io_queue_id, io_queue_index, valid_queue_base, CompQueue, NvmeState,
+    QueueInstance, SubQueue,
 };
 use super::NvmeController;
 
@@ -352,13 +352,13 @@ impl NvmeController {
             new_shadow = was_shadow != shadow;
             new_eventidx = was_eventidx != eventidx;
             for (idx, sq) in st.io_sqs.iter_mut().enumerate() {
-                let which = Pointer::SqTail(idx as u16 + 1);
+                let which = Pointer::SqTail(io_queue_id(idx));
                 if let (Some(sq), Some(tail)) = (sq, old.driver(which)) {
                     sq.advance_tail(tail);
                 }
             }
             for (idx, cq) in st.io_cqs.iter_mut().enumerate() {
-                let which = Pointer::CqHead(idx as u16 + 1);
+                let which = Pointer::CqHead(io_queue_id(idx));
                 if let (Some(cq), Some(head)) = (cq, old.driver(which)) {
                     cq.advance_head(head);
                 }
@@ -407,11 +407,11 @@ impl NvmeController {
         ];
         let sqs = st.io_sqs.iter().enumerate().map(|(idx, sq)| {
             sq.as_ref()
-                .map(|sq| (Pointer::SqTail(idx as u16 + 1), sq.tail))
+                .map(|sq| (Pointer::SqTail(io_queue_id(idx)), sq.tail))
         });
         let cqs = st.io_cqs.iter().enumerate().map(|(idx, cq)| {
             cq.as_ref()
-                .map(|cq| (Pointer::CqHead(idx as u16 + 1), cq.head))
+                .map(|cq| (Pointer::CqHead(io_queue_id(idx)), cq.head))
         });
         for (which, at) in admin.into_iter().chain(sqs).chain(cqs).flatten() {
             if new_shadow && bufs.set_driver(which, at).is_err() {
