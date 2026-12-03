@@ -20,7 +20,8 @@ feature, or a security fix.
 
 - The NVMe controller runs 24 standby workers beside its 8, for a store
   that makes each request wait, and a worker with a deep backlog reports
-  up to 16 requests together.
+  up to 16 requests together. A finished request waits at most about a
+  millisecond for that report.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
