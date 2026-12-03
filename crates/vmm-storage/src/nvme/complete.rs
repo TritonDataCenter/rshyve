@@ -5,6 +5,7 @@
 //! Finishing commands, and the drains that wait for them.
 
 use std::cell::Cell;
+use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -185,6 +186,19 @@ impl NvmeController {
         }
     }
 
+    /// A held completion that cannot be written fails the controller.
+    pub(super) fn held_written(
+        &self,
+        st: &mut NvmeState,
+        written: io::Result<()>,
+    ) {
+        if let Err(error) = written {
+            slog::error!(self.log, "nvme: held CQE write failed";
+                "error" => %error);
+            st.csts |= CSTS_CFS;
+        }
+    }
+
     /// Completions held for want of space go in now, and the commands
     /// that waited for them are admitted.
     pub(super) fn cq_head_doorbell(&self, qid: u16, new_head: u16) {
@@ -208,22 +222,11 @@ impl NvmeController {
                 cq.head = new_head;
                 // A driver that keeps a shadow copy of the admin head
                 // writes this register for every move.
-                if let Some(bufs) = st.dbbuf.as_mut() {
-                    if bufs
-                        .set_eventidx(Pointer::CqHead(ADMIN_QUEUE_ID), new_head)
-                        .is_err()
-                    {
-                        st.csts |= CSTS_CFS;
-                    }
-                }
+                st.admin_eventidx(Pointer::CqHead(ADMIN_QUEUE_ID), new_head);
                 st.flush_held(&mem, idx)
             }
         };
-        if let Err(error) = moved {
-            slog::error!(self.log, "nvme: held CQE write failed";
-                "error" => %error);
-            st.csts |= CSTS_CFS;
-        }
+        self.held_written(&mut st, moved);
         if idx.is_some() {
             self.after_finish(&mut st);
         } else if st.admin_sq.as_ref().is_some_and(|sq| sq.head != sq.tail) {
@@ -243,11 +246,7 @@ impl NvmeController {
                     .and_then(|()| st.drain_held(&mem, io)),
                 _ => st.flush_held(&mem, idx),
             };
-            if let Err(error) = flushed {
-                slog::error!(self.log, "nvme: held CQE write failed";
-                    "error" => %error);
-                st.csts |= CSTS_CFS;
-            }
+            self.held_written(st, flushed);
         }
     }
 

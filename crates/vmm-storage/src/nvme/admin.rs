@@ -55,14 +55,7 @@ impl NvmeController {
         }
         // A driver that keeps a shadow copy of the admin tail writes
         // this register for every move.
-        if let Some(bufs) = st.dbbuf.as_mut() {
-            if bufs
-                .set_eventidx(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail)
-                .is_err()
-            {
-                st.csts |= CSTS_CFS;
-            }
-        }
+        st.admin_eventidx(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail);
         drop(self.run_admin(st));
     }
 
@@ -389,11 +382,8 @@ impl NvmeController {
         // What the old pages held is acted on now: the driver sent no
         // doorbell write for it and may send none.
         for idx in 0..MAX_IO_QUEUES {
-            if let Err(error) = st.drain_held(mem, idx) {
-                slog::error!(self.log, "nvme: held CQE write failed";
-                    "error" => %error);
-                st.csts |= CSTS_CFS;
-            }
+            let written = st.drain_held(mem, idx);
+            self.held_written(st, written);
         }
         self.admit_all(st);
         (SC_SUCCESS, 0)

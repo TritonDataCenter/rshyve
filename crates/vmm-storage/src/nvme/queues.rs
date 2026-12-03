@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::bits::*;
 use super::cq::{Held, Irqs};
-use super::dbbuf::{may_advance, DoorbellBuffers};
+use super::dbbuf::{may_advance, DoorbellBuffers, Pointer};
 use super::inflight::SqSlots;
 
 /// One queue as the driver created it.
@@ -200,6 +200,16 @@ pub(super) struct NvmeState {
 }
 
 impl NvmeState {
+    /// Put an admin queue pointer in its EventIdx, so a driver with
+    /// shadow doorbells writes the register for the next move too.
+    pub(super) fn admin_eventidx(&mut self, which: Pointer, at: u16) {
+        if let Some(bufs) = self.dbbuf.as_mut() {
+            if bufs.set_eventidx(which, at).is_err() {
+                self.csts |= CSTS_CFS;
+            }
+        }
+    }
+
     /// Take the queues away from the driver and from anything in
     /// flight against them.
     pub(super) fn retire_queues(&mut self) {
