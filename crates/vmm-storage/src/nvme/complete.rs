@@ -152,7 +152,7 @@ impl NvmeController {
         // The lock-free count drops when the lock is released, once
         // this command's CQE is written.
         st.retiring += 1;
-        if st.drain_waiters > 0 {
+        if self.counts.drain_waiters.load(Ordering::SeqCst) > 0 {
             self.drained.notify_all();
         }
 
@@ -316,7 +316,6 @@ impl NvmeController {
     ) -> (Locked<'a>, bool) {
         self.counts.drains.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + budget;
-        st.drain_waiters += 1;
         self.counts.drain_waiters.fetch_add(1, Ordering::SeqCst);
         // A worker can wait on the store for one queue's request with
         // a finished one of another queue not yet reported.
@@ -341,7 +340,6 @@ impl NvmeController {
             st.wait(left);
         };
         self.backend.report_at_once(false);
-        st.drain_waiters -= 1;
         self.counts.drain_waiters.fetch_sub(1, Ordering::SeqCst);
         (st, done)
     }

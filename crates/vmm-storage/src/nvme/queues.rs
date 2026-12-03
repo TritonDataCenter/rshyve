@@ -178,8 +178,6 @@ pub(super) struct NvmeState {
     /// Source of [`super::backend::RequestId`] serials.
     pub(super) serial: u64,
     pub(super) epochs: Arc<QueueEpochs>,
-    /// Threads waiting in a drain, so a completion knows to wake one.
-    pub(super) drain_waiters: u32,
     /// Interrupts owed for completions written since the lock was taken.
     pub(super) irqs: Irqs,
     /// Commands finished since the lock was taken, still counted in
@@ -358,7 +356,6 @@ impl Default for NvmeState {
             aers_held: 0,
             serial: 0,
             epochs: Arc::default(),
-            drain_waiters: 0,
             irqs: Irqs::default(),
             retiring: 0,
             kick: false,

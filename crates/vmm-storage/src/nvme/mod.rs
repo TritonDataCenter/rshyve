@@ -117,8 +117,9 @@ struct Counts {
     /// Threads between releasing the state lock and raising the MSIs
     /// it owed.
     raising: AtomicUsize,
-    /// `NvmeState::drain_waiters`, for a thread that has let the state
-    /// lock go.
+    /// Threads waiting in a drain, so a completion knows to wake one.
+    /// Changed with the state lock held, and read by a thread that has
+    /// let it go.
     drain_waiters: AtomicUsize,
     paused: AtomicBool,
     /// Lets a test tell a drain from the idle short cut.
