@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::bits::*;
 use super::cq::{Held, Irqs};
-use super::dbbuf::{ahead, DoorbellBuffers};
+use super::dbbuf::{may_advance, DoorbellBuffers};
 use super::inflight::SqSlots;
 
 /// One queue as the driver created it.
@@ -39,25 +39,16 @@ impl SubQueue {
     /// the driver could have put it: no further than a full ring.
     /// Returns whether the tail moved.
     pub(super) fn advance_tail(&mut self, tail: u16) -> bool {
-        if tail >= self.size || tail == self.tail {
-            return false;
-        }
         let last = if self.head == 0 {
             self.size - 1
         } else {
             self.head - 1
         };
-        let (Some(step), Some(room)) = (
-            ahead(self.tail, tail, self.size),
-            ahead(self.tail, last, self.size),
-        ) else {
-            return false;
-        };
-        if step > room {
-            return false;
+        let moved = may_advance(self.tail, tail, last, self.size);
+        if moved {
+            self.tail = tail;
         }
-        self.tail = tail;
-        true
+        moved
     }
 }
 
@@ -86,20 +77,11 @@ impl CompQueue {
     /// could have consumed that far: no further than the tail. Returns
     /// whether the head moved.
     pub(super) fn advance_head(&mut self, head: u16) -> bool {
-        if head >= self.size || head == self.head {
-            return false;
+        let moved = may_advance(self.head, head, self.tail, self.size);
+        if moved {
+            self.head = head;
         }
-        let (Some(step), Some(room)) = (
-            ahead(self.head, head, self.size),
-            ahead(self.head, self.tail, self.size),
-        ) else {
-            return false;
-        };
-        if step > room {
-            return false;
-        }
-        self.head = head;
-        true
+        moved
     }
 }
 

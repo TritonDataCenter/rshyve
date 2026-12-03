@@ -121,9 +121,22 @@ impl DoorbellBuffers {
 
 /// How far `to` is ahead of `from` in a ring of `size` entries. `None`
 /// when `from` is no position in the ring.
-pub(super) fn ahead(from: u16, to: u16, size: u16) -> Option<u16> {
+fn ahead(from: u16, to: u16, size: u16) -> Option<u16> {
     match to.checked_sub(from) {
         Some(step) => Some(step),
         None => size.checked_sub(from)?.checked_add(to),
     }
+}
+
+/// Whether a driver could have moved a pointer of a ring of `size`
+/// entries from `from` to `to`: `to` is another position in the ring,
+/// and no further ahead than `limit`.
+pub(super) fn may_advance(from: u16, to: u16, limit: u16, size: u16) -> bool {
+    if to >= size || to == from {
+        return false;
+    }
+    matches!(
+        (ahead(from, to, size), ahead(from, limit, size)),
+        (Some(step), Some(room)) if step <= room
+    )
 }
