@@ -21,7 +21,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +52,11 @@ const HELD_UP: Duration = Duration::from_micros(50);
 /// How long a standby worker with nothing to run waits for a request
 /// before it stands down.
 const LINGER: Duration = Duration::from_millis(1);
+
+/// How long a finished request waits for the worker that keeps it back
+/// before the pool reports it for that worker. A batch of requests
+/// that the store does not hold up takes less.
+const KEPT_BACK: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 thread_local! {
@@ -106,6 +111,16 @@ struct Pending {
 /// Requests that have finished, with what each came to.
 type Finished = Vec<(RequestId, BlockStatus)>;
 
+/// When a worker went on to another request with finished ones kept
+/// back: microseconds since the pool began, plus one. Zero when it
+/// keeps none back, or they were reported for it.
+///
+/// Alone on its cache line, since its worker writes it for every
+/// batch.
+#[derive(Default)]
+#[repr(align(64))]
+struct KeptSince(AtomicU64);
+
 struct Shared {
     pending: Mutex<Pending>,
     ready: Condvar,
@@ -120,6 +135,12 @@ struct Shared {
     /// on the store with its own lock free, so a drain can take what
     /// it holds.
     finished: [Mutex<Finished>; ALL_WORKERS],
+    kept_since: [KeptSince; ALL_WORKERS],
+    began: Instant,
+    /// The thread that reports what is kept back too long sleeps on
+    /// `late`, with no worker keeping anything back.
+    late: Condvar,
+    late_idle: AtomicBool,
     /// The `report_at_once` calls in force.
     at_once: AtomicUsize,
 }
@@ -134,6 +155,10 @@ impl Default for Shared {
             asleep: AtomicUsize::new(0),
             spare: AtomicUsize::new(0),
             finished: std::array::from_fn(|_| Mutex::default()),
+            kept_since: std::array::from_fn(|_| KeptSince::default()),
+            began: Instant::now(),
+            late: Condvar::new(),
+            late_idle: AtomicBool::new(false),
             at_once: AtomicUsize::new(0),
         }
     }
@@ -319,6 +344,98 @@ impl Shared {
         self.lock().stopped = true;
         self.ready.notify_all();
         self.called.notify_all();
+        self.late.notify_all();
+    }
+
+    fn micros(&self, at: Instant) -> u64 {
+        let since = at.saturating_duration_since(self.began).as_micros();
+        u64::try_from(since).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// `worker` goes on to another request with finished ones kept
+    /// back.
+    fn keep(&self, worker: usize) {
+        self.kept_since[worker]
+            .0
+            .store(self.micros(Instant::now()), Ordering::SeqCst);
+        if self.late_idle.load(Ordering::SeqCst) {
+            // The late thread holds the lock from its look at the
+            // times until it sleeps, so this wake finds it asleep.
+            drop(self.lock());
+            self.late.notify_one();
+        }
+    }
+
+    /// When the first of what the workers keep back is overdue.
+    fn kept_due(&self) -> Option<Instant> {
+        self.kept_since
+            .iter()
+            .map(|since| since.0.load(Ordering::SeqCst))
+            .filter(|&since| since != 0)
+            .min()
+            .map(|since| {
+                self.began + Duration::from_micros(since - 1) + KEPT_BACK
+            })
+    }
+
+    /// What workers have kept back for longer than [`KEPT_BACK`].
+    fn take_overdue(&self, now: Instant) -> Finished {
+        let now = self.micros(now);
+        let limit = KEPT_BACK.as_micros() as u64;
+        let mut overdue = Vec::new();
+        for (worker, since) in self.kept_since.iter().enumerate() {
+            let at = since.0.load(Ordering::SeqCst);
+            if at == 0 || now.saturating_sub(at) < limit {
+                continue;
+            }
+            let mut held = self.finished(worker);
+            // A worker that reported those and has begun to keep
+            // others back stored a later time, and they have theirs.
+            if since
+                .0
+                .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                overdue.append(&mut held);
+            }
+        }
+        overdue
+    }
+
+    /// Report what a worker keeps back for too long, until the pool
+    /// stops. This thread never waits on the store, so a finished
+    /// request does not wait on one the store holds up.
+    fn report_late(&self, sink: &dyn CompletionSink) {
+        let mut pending = self.lock();
+        while !pending.stopped {
+            let Some(due) = self.kept_due() else {
+                // A worker stores its time and then reads this flag,
+                // so one of the two sees the other.
+                self.late_idle.store(true, Ordering::SeqCst);
+                if self.kept_due().is_none() {
+                    pending = self.late.wait(pending).expect("nvme: pool lock");
+                }
+                self.late_idle.store(false, Ordering::SeqCst);
+                continue;
+            };
+            let left = due.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                pending = self
+                    .late
+                    .wait_timeout(pending, left)
+                    .expect("nvme: pool lock")
+                    .0;
+                continue;
+            }
+            // The report takes the controller lock, which a thread
+            // that submits holds while it takes this one.
+            drop(pending);
+            let overdue = self.take_overdue(Instant::now());
+            if !overdue.is_empty() {
+                sink.complete(&overdue);
+            }
+            pending = self.lock();
+        }
     }
 
     fn finished(&self, worker: usize) -> MutexGuard<'_, Finished> {
@@ -353,6 +470,10 @@ impl Shared {
         spare: &mut Finished,
     ) {
         std::mem::swap(&mut *self.finished(worker), spare);
+        let kept = &self.kept_since[worker].0;
+        if kept.load(Ordering::Relaxed) != 0 {
+            kept.store(0, Ordering::SeqCst);
+        }
         if !spare.is_empty() {
             sink.complete(spare);
             spare.clear();
@@ -440,16 +561,25 @@ impl WorkerPool {
             match started {
                 Ok(handle) => workers.push(handle),
                 Err(e) => {
-                    shared.stop();
-                    for handle in workers {
-                        if handle.join().is_err() {
-                            slog::error!(log, "nvme: I/O worker panicked");
-                        }
-                    }
+                    Self::unwind(&shared, workers, &log);
                     slog::error!(log, "nvme: an I/O worker did not start";
                         "error" => %e);
                     return Err(e);
                 }
+            }
+        }
+
+        let (queue, late) = (Arc::clone(&shared), Arc::clone(&sink));
+        let started = thread::Builder::new()
+            .name("nvme-io-late".into())
+            .spawn(move || queue.report_late(late.as_ref()));
+        match started {
+            Ok(handle) => workers.push(handle),
+            Err(e) => {
+                Self::unwind(&shared, workers, &log);
+                slog::error!(log, "nvme: the late report thread did not start";
+                    "error" => %e);
+                return Err(e);
             }
         }
 
@@ -462,6 +592,20 @@ impl WorkerPool {
             sink,
             log,
         })
+    }
+
+    /// Stop the threads of a pool that did not finish starting.
+    fn unwind(
+        shared: &Shared,
+        started: Vec<thread::JoinHandle<()>>,
+        log: &slog::Logger,
+    ) {
+        shared.stop();
+        for handle in started {
+            if handle.join().is_err() {
+                slog::error!(log, "nvme: I/O worker panicked");
+            }
+        }
     }
 
     /// Stop the queue and wait for the workers, which first finish
@@ -562,7 +706,8 @@ fn is_transfer(op: BlockOp) -> bool {
 ///
 /// What a worker has finished and not reported is in its place in
 /// `Shared::finished`, where a drain finds it while the worker waits
-/// on the store for the next request of the batch.
+/// on the store for the next request of the batch, and where
+/// [`Shared::report_late`] finds it after [`KEPT_BACK`].
 fn worker(
     shared: &Shared,
     io: &dyn IoBackend,
@@ -600,6 +745,9 @@ fn worker(
                     shared.call_standby();
                 } else if transfer && held.is_some_and(|held| held < batch) {
                     next = shared.take_queued();
+                    if next.is_some() && held == Some(1) {
+                        shared.keep(me);
+                    }
                 }
             }
             let stay = held_up || !standby;

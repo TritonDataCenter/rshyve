@@ -212,6 +212,93 @@ fn a_reporting_worker_leaves_the_next_behind_what_waits() {
     assert_eq!(resubmit(&[0, 1], 2), (vec![0, 1, 2], vec![2]));
 }
 
+fn finished(tag: u16) -> (RequestId, BlockStatus) {
+    let id = RequestId {
+        queue: 1,
+        tag,
+        serial: u64::from(tag),
+    };
+    (id, BlockStatus::Success)
+}
+
+#[test]
+fn what_a_worker_keeps_back_is_overdue_after_its_time_and_not_before() {
+    let shared = Shared::default();
+    shared.finished(3).push(finished(7));
+    let before = Instant::now();
+    shared.keep(3);
+    let after = Instant::now();
+    assert!(shared.kept_due().is_some());
+
+    assert!(shared.take_overdue(before + KEPT_BACK / 2).is_empty());
+    assert_eq!(shared.take_overdue(after + KEPT_BACK), [finished(7)]);
+    assert!(shared.finished(3).is_empty());
+    assert_eq!(shared.kept_due(), None, "taken once");
+}
+
+#[test]
+fn a_worker_that_reports_keeps_nothing_back() {
+    let shared = Shared::default();
+    let reports = Reports::default();
+    shared.finished(0).push(finished(1));
+    shared.keep(0);
+
+    shared.report(0, &reports, &mut Vec::new());
+    assert_eq!(*reports.0.lock().expect("reports"), [vec![1]]);
+    assert_eq!(shared.kept_due(), None);
+    assert!(shared.take_overdue(Instant::now() + KEPT_BACK).is_empty());
+}
+
+/// The time of the first call to the sink.
+#[derive(Default)]
+struct Timed(Mutex<Option<Instant>>);
+
+impl CompletionSink for Timed {
+    fn complete(&self, _: &[(RequestId, BlockStatus)]) {
+        self.0
+            .lock()
+            .expect("timed")
+            .get_or_insert_with(Instant::now);
+    }
+}
+
+/// A finished request is kept back and no worker runs at all, as when
+/// each one waits on the store.
+#[test]
+fn a_request_kept_back_is_reported_with_no_worker_free() {
+    let shared = Arc::new(Shared::default());
+    let reported = Arc::new(Timed::default());
+    let (queue, sink) = (Arc::clone(&shared), Arc::clone(&reported));
+    let late = thread::spawn(move || queue.report_late(sink.as_ref()));
+
+    // The thread sleeps with nothing kept back, and is told.
+    let start = Instant::now();
+    while !shared.late_idle.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < WAIT, "the late thread never slept");
+        thread::sleep(Duration::from_millis(1));
+    }
+    shared.finished(5).push(finished(9));
+    let kept = Instant::now();
+    shared.keep(5);
+
+    let at = loop {
+        if let Some(at) = *reported.0.lock().expect("timed") {
+            break at;
+        }
+        assert!(start.elapsed() < WAIT, "the request was never reported");
+        thread::sleep(Duration::from_millis(1));
+    };
+    // The time kept is in whole microseconds.
+    assert!(
+        at.duration_since(kept) >= KEPT_BACK - Duration::from_micros(1),
+        "reported before it was overdue"
+    );
+    assert!(shared.finished(5).is_empty());
+
+    shared.stop();
+    late.join().expect("late thread");
+}
+
 /// Run a quick read and then a gated one on a worker with a
 /// backlog, and take what the worker holds while it waits at the
 /// gate. Returns the tags taken.
