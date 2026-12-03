@@ -81,8 +81,12 @@ fn a_restore_refuses_a_page_it_cannot_write() {
 
     for (shadow, eventidx) in [(ROM, EVENTIDX), (SHADOW, ROM)] {
         let mut bad = good.clone();
-        bad.doorbell_buffers =
-            Some(NvmeMigrateDoorbellBuffers { shadow, eventidx });
+        bad.doorbell_buffers = Some(NvmeMigrateDoorbellBuffers {
+            shadow,
+            eventidx,
+            sq_by_register: 0,
+            cq_by_register: 0,
+        });
         let dst = Harness::new();
         with_rom(&dst);
         let error = dst

@@ -182,7 +182,7 @@ impl NvmeState {
         let qid = io_queue_id(idx);
         let shadowed = self.dbbuf.is_some();
         if shadowed && !self.io_cqs.get(idx)?.as_ref()?.has_room() {
-            if let Err(error) = self.io_cq_head(mem, idx) {
+            if let Err(error) = self.io_cq_head(mem, idx, None) {
                 return Some(Err(error));
             }
         }
@@ -199,22 +199,33 @@ impl NvmeState {
 
     /// Take the head of I/O CQ `idx` from the driver's shadow copy.
     /// A doorbell write only says to look: its value may be older than
-    /// what was already read there.
+    /// what was already read there. `rung` is the value of one, which
+    /// is the head only for a driver that has put nothing in its copy
+    /// yet.
     pub(super) fn io_cq_head(
         &mut self,
         mem: &MemCtx,
         idx: usize,
+        rung: Option<u16>,
     ) -> io::Result<()> {
-        let qid = io_queue_id(idx);
+        let which = Pointer::CqHead(io_queue_id(idx));
         let Self { io_cqs, dbbuf, .. } = self;
         let (Some(bufs), Some(cq)) =
             (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
         else {
             return Ok(());
         };
-        let moved = bufs
-            .driver(Pointer::CqHead(qid))
-            .is_some_and(|head| cq.advance_head(head));
+        let moved = match (bufs.driver(which), rung) {
+            (Some(head), _) => cq.advance_head(head),
+            (None, Some(head)) if bufs.by_register(which) => {
+                let moved = cq.advance_head(head);
+                if moved {
+                    bufs.rang(which, head)?;
+                }
+                moved
+            }
+            (None, _) => false,
+        };
         if !moved {
             return Ok(());
         }

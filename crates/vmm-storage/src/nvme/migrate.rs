@@ -20,11 +20,21 @@ use vmm_devices::Lifecycle;
 
 use super::bits::*;
 use super::cq::{Cqe, Held};
-use super::dbbuf::DoorbellBuffers;
+use super::dbbuf::{DoorbellBuffers, Pointer};
 use super::queues::{
     io_queue_id, io_queue_index, CompQueue, NvmeState, SubQueue,
 };
 use super::NvmeController;
+
+/// One bit for each queue ID among `made` whose driver has yet to
+/// write its shadow entry.
+fn by_register(
+    bufs: &DoorbellBuffers,
+    made: impl Iterator<Item = Pointer>,
+) -> u16 {
+    made.filter(|which| bufs.by_register(*which))
+        .fold(0, |bits, which| bits | (1 << which.qid()))
+}
 
 impl NvmeController {
     /// Drains first: a command in a backend has left its SQ and has no
@@ -120,7 +130,22 @@ impl NvmeController {
             aers_held: st.aers_held,
             doorbell_buffers: st.dbbuf.as_ref().map(|bufs| {
                 let (shadow, eventidx) = bufs.pages();
-                NvmeMigrateDoorbellBuffers { shadow, eventidx }
+                let sqs = st.io_sqs.iter().enumerate();
+                let cqs = st.io_cqs.iter().enumerate();
+                NvmeMigrateDoorbellBuffers {
+                    shadow,
+                    eventidx,
+                    sq_by_register: by_register(
+                        bufs,
+                        sqs.filter(|(_, sq)| sq.is_some())
+                            .map(|(idx, _)| Pointer::SqTail(io_queue_id(idx))),
+                    ),
+                    cq_by_register: by_register(
+                        bufs,
+                        cqs.filter(|(_, cq)| cq.is_some())
+                            .map(|(idx, _)| Pointer::CqHead(io_queue_id(idx))),
+                    ),
+                }
             }),
         }))
     }
@@ -270,12 +295,31 @@ impl NvmeController {
         }
         self.restore_held(&mut st, mig);
         st.aers_held = mig.aers_held;
-        st.dbbuf = mig.doorbell_buffers.map(|bufs| {
-            DoorbellBuffers::new(
+        st.dbbuf = mig.doorbell_buffers.map(|wire| {
+            let mut bufs = DoorbellBuffers::new(
                 Arc::clone(&self.physmap),
-                bufs.shadow,
-                bufs.eventidx,
-            )
+                wire.shadow,
+                wire.eventidx,
+            );
+            // A driver that had yet to write an entry still tells of
+            // that pointer by register, and the entry holds it.
+            for (idx, sq) in st.io_sqs.iter().enumerate() {
+                let qid = io_queue_id(idx);
+                if let Some(sq) = sq {
+                    if wire.sq_by_register & (1 << qid) != 0 {
+                        bufs.follow_by_register(Pointer::SqTail(qid), sq.tail);
+                    }
+                }
+            }
+            for (idx, cq) in st.io_cqs.iter().enumerate() {
+                let qid = io_queue_id(idx);
+                if let Some(cq) = cq {
+                    if wire.cq_by_register & (1 << qid) != 0 {
+                        bufs.follow_by_register(Pointer::CqHead(qid), cq.head);
+                    }
+                }
+            }
+            bufs
         });
         // Nothing runs before the source has committed to never running
         // the guest again: the two would share the disk. Resume opens

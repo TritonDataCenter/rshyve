@@ -17,6 +17,12 @@ use std::sync::Arc;
 use vmm_core::common::PAGE_SIZE;
 use vmm_core::mem::{CachedRange, PhysMap};
 
+use super::bits::MAX_IO_QUEUES;
+
+/// The queues a page has entries for: the admin queue and every I/O
+/// queue.
+const QUEUES: usize = MAX_IO_QUEUES + 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pointer {
     SqTail(u16),
@@ -32,6 +38,20 @@ impl Pointer {
             Self::CqHead(qid) => usize::from(qid) * 8 + 4,
         }
     }
+
+    pub(super) fn qid(self) -> u16 {
+        match self {
+            Self::SqTail(qid) | Self::CqHead(qid) => qid,
+        }
+    }
+
+    /// Where [`DoorbellBuffers::unwritten`] keeps this pointer.
+    fn slot(self) -> (usize, usize) {
+        match self {
+            Self::SqTail(qid) => (0, usize::from(qid)),
+            Self::CqHead(qid) => (1, usize::from(qid)),
+        }
+    }
 }
 
 pub(super) struct DoorbellBuffers {
@@ -40,7 +60,18 @@ pub(super) struct DoorbellBuffers {
     eventidx: u64,
     shadow_view: CachedRange,
     eventidx_view: CachedRange,
+    /// What the controller put in the shadow entry of a queue whose
+    /// driver has never been seen to write one. A driver learns that
+    /// its first pages are in use when the command that named them
+    /// completes, and until then tells of each move by doorbell
+    /// register. The entry is kept at the pointer taken that way, so
+    /// what is read there is never behind it.
+    unwritten: Unwritten,
 }
+
+/// For each shadow entry, what the controller put there if the driver
+/// of that queue has never written one.
+pub(super) type Unwritten = [[Option<u16>; QUEUES]; 2];
 
 fn unmapped() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "doorbell buffer is unmapped")
@@ -58,6 +89,28 @@ impl DoorbellBuffers {
             eventidx,
             shadow_view: CachedRange::default(),
             eventidx_view: CachedRange::default(),
+            unwritten: [[None; QUEUES]; 2],
+        }
+    }
+
+    pub(super) fn unwritten(&self) -> Unwritten {
+        self.unwritten
+    }
+
+    /// Carry over what `was` had of the pages named before. A driver
+    /// that wrote a queue's entry there writes it here too, whatever
+    /// this page was started with.
+    pub(super) fn named_after(&mut self, was: &Unwritten, same_shadow: bool) {
+        if same_shadow {
+            self.unwritten = *was;
+            return;
+        }
+        for (kind, was) in self.unwritten.iter_mut().zip(was) {
+            for (put, was) in kind.iter_mut().zip(was) {
+                if was.is_none() {
+                    *put = None;
+                }
+            }
         }
     }
 
@@ -74,13 +127,56 @@ impl DoorbellBuffers {
     }
 
     /// The pointer the driver holds for `which`. `None` when the page
-    /// is gone or the value is no queue position at all.
+    /// is gone, the value is no queue position at all, or the entry
+    /// still holds what the controller put there.
     pub(super) fn driver(&mut self, which: Pointer) -> Option<u16> {
         let view =
             self.shadow_view
                 .get(&self.physmap, self.shadow, PAGE_SIZE)?;
         let raw: u32 = view.read_at(which.offset()).ok()?;
-        u16::try_from(u32::from_le(raw)).ok()
+        let raw = u32::from_le(raw);
+        if let Some(put) = self.unwritten_mut(which) {
+            if put.is_some_and(|put| u32::from(put) == raw) {
+                return None;
+            }
+            *put = None;
+        }
+        u16::try_from(raw).ok()
+    }
+
+    fn unwritten_mut(&mut self, which: Pointer) -> Option<&mut Option<u16>> {
+        let (kind, qid) = which.slot();
+        self.unwritten[kind].get_mut(qid)
+    }
+
+    /// Whether the driver has never written a shadow entry for
+    /// `which`, as [`Self::driver`] last found. A doorbell register
+    /// write then carries the pointer, as it does with no buffers.
+    pub(super) fn by_register(&self, which: Pointer) -> bool {
+        let (kind, qid) = which.slot();
+        self.unwritten[kind].get(qid).is_some_and(Option::is_some)
+    }
+
+    /// Take the driver of `which` to have yet to write its entry,
+    /// which holds `value`, as a migration source had it.
+    pub(super) fn follow_by_register(&mut self, which: Pointer, value: u16) {
+        if let Some(put) = self.unwritten_mut(which) {
+            *put = Some(value);
+        }
+    }
+
+    /// Follow a pointer that came by register: the entry and the
+    /// EventIdx both take it.
+    ///
+    /// The driver is inside its doorbell write for this queue, so it
+    /// writes the entry at no other place meanwhile.
+    pub(super) fn rang(
+        &mut self,
+        which: Pointer,
+        value: u16,
+    ) -> io::Result<()> {
+        self.set_driver(which, value)?;
+        self.set_eventidx(which, value)
     }
 
     /// Start the driver's copy of `which` from `value`, for a queue it
@@ -93,7 +189,11 @@ impl DoorbellBuffers {
         self.shadow_view
             .get(&self.physmap, self.shadow, PAGE_SIZE)
             .ok_or_else(unmapped)?
-            .write_at(which.offset(), &u32::from(value).to_le())
+            .write_at(which.offset(), &u32::from(value).to_le())?;
+        if let Some(put) = self.unwritten_mut(which) {
+            *put = Some(value);
+        }
+        Ok(())
     }
 
     pub(super) fn set_eventidx(

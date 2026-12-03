@@ -109,19 +109,38 @@ impl NvmeController {
             return;
         };
         let mut st = self.lock();
-        let shadowed = st.dbbuf.is_some();
-        let Some(sq) = st.io_sqs[idx].as_mut() else {
+        let NvmeState {
+            dbbuf,
+            io_sqs,
+            csts,
+            ..
+        } = &mut *st;
+        let Some(sq) = io_sqs[idx].as_mut() else {
             return;
         };
-        // With shadow doorbells the write only says to look. The tail
-        // is the driver's own copy, which may already be past a value
-        // written here, and an empty queue cannot tell an old value
-        // from a full lap of new commands.
-        if !shadowed {
-            if new_tail >= sq.size {
-                return;
+        match dbbuf.as_mut() {
+            None => {
+                if new_tail >= sq.size {
+                    return;
+                }
+                sq.tail = new_tail;
             }
-            sq.tail = new_tail;
+            // With shadow doorbells the write only says to look. The
+            // tail is the driver's own copy, which may already be past
+            // a value written here, and an empty queue cannot tell an
+            // old value from a full lap of new commands. A driver that
+            // has put nothing in its copy yet still tells by register.
+            Some(bufs) => {
+                let which = Pointer::SqTail(qid);
+                let tail = bufs.driver(which);
+                if tail.is_none()
+                    && bufs.by_register(which)
+                    && sq.advance_tail(new_tail)
+                    && bufs.rang(which, new_tail).is_err()
+                {
+                    *csts |= CSTS_CFS;
+                }
+            }
         }
         self.admit(&mut st, idx);
     }

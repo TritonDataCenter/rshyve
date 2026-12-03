@@ -206,7 +206,9 @@ impl NvmeController {
         let mut st = self.lock();
         let idx = io_queue_index(qid);
         let moved = match idx {
-            Some(idx) if st.dbbuf.is_some() => st.io_cq_head(&mem, idx),
+            Some(idx) if st.dbbuf.is_some() => {
+                st.io_cq_head(&mem, idx, Some(new_head))
+            }
             _ => {
                 let cq = match idx {
                     None if qid == ADMIN_QUEUE_ID => st.admin_cq.as_mut(),
@@ -242,7 +244,7 @@ impl NvmeController {
             // the driver's own head, which a pause may have left ahead.
             let flushed = match idx {
                 Some(io) if st.dbbuf.is_some() => st
-                    .io_cq_head(&mem, io)
+                    .io_cq_head(&mem, io, None)
                     .and_then(|()| st.drain_held(&mem, io)),
                 _ => st.flush_held(&mem, idx),
             };

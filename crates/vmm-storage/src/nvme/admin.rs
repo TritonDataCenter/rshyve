@@ -11,7 +11,7 @@ use vmm_core::mem::MemCtx;
 
 use super::bits::*;
 use super::cq::{post_or_hold, Cqe};
-use super::dbbuf::{DoorbellBuffers, Pointer};
+use super::dbbuf::{DoorbellBuffers, Pointer, Unwritten};
 use super::locked::Locked;
 use super::prp::write_to_prp;
 use super::queues::{
@@ -347,6 +347,7 @@ impl NvmeController {
         // A driver that names pages a second time has its pointers in
         // the first ones, ahead of what was last read there.
         let (mut new_shadow, mut new_eventidx) = (true, true);
+        let mut was = None;
         if let Some(old) = st.dbbuf.as_mut() {
             let (was_shadow, was_eventidx) = old.pages();
             new_shadow = was_shadow != shadow;
@@ -363,6 +364,7 @@ impl NvmeController {
                     cq.advance_head(head);
                 }
             }
+            was = Some(old.unwritten());
         }
         // The driver may be moving its pointers in a shadow page it
         // named before, and a value written back there could be an
@@ -374,7 +376,7 @@ impl NvmeController {
                 eventidx,
             );
             if let Err(status) =
-                Self::start_buffers(st, pages, new_shadow, new_eventidx)
+                Self::start_buffers(st, pages, new_shadow, new_eventidx, was)
             {
                 return (status, 0);
             }
@@ -396,6 +398,7 @@ impl NvmeController {
         mut bufs: DoorbellBuffers,
         new_shadow: bool,
         new_eventidx: bool,
+        was: Option<Unwritten>,
     ) -> Result<(), u16> {
         let admin = [
             st.admin_sq
@@ -420,6 +423,9 @@ impl NvmeController {
             if new_eventidx && bufs.set_eventidx(which, at).is_err() {
                 return Err(SC_INVALID_FIELD | SC_DNR);
             }
+        }
+        if let Some(was) = was {
+            bufs.named_after(&was, !new_shadow);
         }
         st.dbbuf = Some(bufs);
         Ok(())

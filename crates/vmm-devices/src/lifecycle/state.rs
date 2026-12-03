@@ -532,6 +532,13 @@ pub struct NvmeMigrateState {
 pub struct NvmeMigrateDoorbellBuffers {
     pub shadow: u64,
     pub eventidx: u64,
+    /// The I/O SQs, one bit for each queue ID, whose driver had yet to
+    /// write a shadow entry and told of its tail by doorbell register.
+    #[serde(default)]
+    pub sq_by_register: u16,
+    /// The same for the heads of the I/O CQs.
+    #[serde(default)]
+    pub cq_by_register: u16,
 }
 
 /// The I/O SQs and CQs Set Features granted.

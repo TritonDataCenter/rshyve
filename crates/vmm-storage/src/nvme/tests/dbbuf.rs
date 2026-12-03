@@ -287,6 +287,153 @@ fn a_config_that_keeps_the_eventidx_page_does_not_start_it_over() {
     assert_eq!(word(&h, EVENTIDX + cq_slot(1)), 0xAA);
 }
 
+const OTHER_EVENTIDX: u64 = 0x73000;
+
+/// A controller with I/O queue pair 1 whose driver names its first
+/// pages after it made the queues, and has yet to see that config
+/// complete.
+fn named_with_queues(sq_depth: u16, cq_depth: u16) -> (Harness, Arc<Manual>) {
+    let manual = Manual::new(IO_QDEPTH);
+    let mut h = Harness::manual(&manual);
+    h.enable();
+    h.create_io_queues_sized(1, sq_depth, cq_depth, SQ1, CQ1);
+    assert_eq!(config(&mut h, SHADOW, EVENTIDX).status(), Status::SUCCESS);
+    (h, manual)
+}
+
+/// Queue a read at `tail` and write the doorbell register, with the
+/// shadow entry left alone, as a driver does before it has taken its
+/// pages up.
+fn ring(h: &Harness, tail: &mut u16, depth: u16) {
+    put_sqe(h, SQ1, *tail, Sqe::read(0, 1, DATA, 0), 0x100 + *tail);
+    *tail = (*tail + 1) % depth;
+    h.sq_doorbell(1, *tail);
+}
+
+#[test]
+fn a_driver_that_has_not_taken_its_pages_up_is_followed_by_register() {
+    let (h, manual) = named_with_queues(IO_QDEPTH, IO_QDEPTH);
+    let mut tail = 0;
+    for _ in 0..2 {
+        ring(&h, &mut tail, IO_QDEPTH);
+        assert_eq!(manual.queued(), usize::from(tail));
+        // The entry follows, so nothing read there is behind the tail.
+        assert_eq!(word(&h, SHADOW + sq_slot(1)), u32::from(tail));
+        assert_eq!(word(&h, EVENTIDX + sq_slot(1)), u32::from(tail));
+    }
+
+    // The driver takes the pages up.
+    queue_quietly(&h, &mut tail, 1);
+    h.sq_doorbell(1, tail);
+    assert_eq!(manual.queued(), 3);
+
+    // From here a register write only says to look.
+    h.sq_doorbell(1, 1);
+    manual.complete_all();
+    assert_eq!(manual.queued(), 0, "nothing was read a second time");
+    assert_eq!(manual.submitted_queues().len(), 3);
+}
+
+/// The first entry a driver writes can be the value the queue started
+/// from, once the ring has wrapped. No register write comes with it
+/// here: a completion finds it.
+#[test]
+fn a_tail_that_wraps_to_where_it_started_is_seen() {
+    let (h, manual) = named_with_queues(4, IO_QDEPTH);
+    let mut tail = 0;
+    for _ in 0..2 {
+        ring(&h, &mut tail, 4);
+    }
+    manual.complete_all();
+    ring(&h, &mut tail, 4);
+    assert_eq!((tail, manual.queued()), (3, 1));
+
+    put_sqe(&h, SQ1, 3, Sqe::read(0, 1, DATA, 0), 0x200);
+    set_word(&h, SHADOW + sq_slot(1), 0);
+    manual.complete_all();
+    assert_eq!(manual.submitted_queues().len(), 4);
+}
+
+#[test]
+fn a_head_that_comes_by_register_makes_room() {
+    let (h, manual) = named_with_queues(IO_QDEPTH, 2);
+    let mut tail = 0;
+    for _ in 0..2 {
+        ring(&h, &mut tail, IO_QDEPTH);
+    }
+    manual.complete_all();
+    h.wait_cqe(CQ1, 0, true);
+
+    h.cq_doorbell(1, 1);
+    assert_eq!(h.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
+    assert_eq!(word(&h, SHADOW + cq_slot(1)), 1);
+    assert_eq!(word(&h, EVENTIDX + cq_slot(1)), 1);
+}
+
+/// A destination takes no command a second time, and goes on taking
+/// the pointers of a driver that has yet to write its entries.
+#[test]
+fn pointers_taken_by_register_cross_a_migration() {
+    let (src, manual) = named_with_queues(IO_QDEPTH, IO_QDEPTH);
+    let mut tail = 0;
+    for _ in 0..2 {
+        ring(&src, &mut tail, IO_QDEPTH);
+    }
+    manual.complete_all();
+    src.cq_doorbell(1, 2);
+    let state = src
+        .ctrl
+        .export_migrate_state()
+        .expect("export")
+        .expect("an enabled controller has state");
+
+    let there = Manual::new(IO_QDEPTH);
+    let dst = Harness::manual(&there);
+    for page in [SHADOW, SQ1, CQ1] {
+        dst.mem()
+            .write(page, &src.read_guest(page, 4096))
+            .expect("guest memory");
+    }
+    dst.ctrl.restore_migrate_state(&state).expect("restore");
+    dst.ctrl.resume();
+    assert!(there.submitted_queues().is_empty());
+    assert!(
+        !dst.wait_cqe(CQ1, 2, false).phase,
+        "nothing was taken from the queue and completed here"
+    );
+
+    ring(&dst, &mut tail, IO_QDEPTH);
+    assert_eq!(there.queued(), 1, "the tail still comes by register");
+    there.complete_all();
+    assert_eq!(dst.wait_cqe(CQ1, 2, true).status(), Status::SUCCESS);
+    dst.cq_doorbell(1, 3);
+    assert_eq!(
+        word(&dst, SHADOW + cq_slot(1)),
+        3,
+        "the head still comes by register"
+    );
+}
+
+/// A driver that kept its pointers in the pages named before keeps
+/// them in the new ones, and its register writes still only say to
+/// look.
+#[test]
+fn a_late_doorbell_write_after_other_pages_does_not_take_the_tail_back() {
+    let (mut h, manual) = shadowed(u32::MAX);
+    let mut tail = 0;
+    queue_quietly(&h, &mut tail, 3);
+    h.sq_doorbell(1, tail);
+    manual.complete_all();
+    assert_eq!(
+        config(&mut h, OTHER, OTHER_EVENTIDX).status(),
+        Status::SUCCESS
+    );
+
+    h.sq_doorbell(1, 1);
+    assert_eq!(manual.queued(), 0, "nothing was read a second time");
+    assert_eq!(manual.submitted_queues().len(), 3);
+}
+
 /// A CQ of two entries with one completion written, one held, and the
 /// driver's head already past the written one in its own copy only.
 fn held_behind_a_moved_head() -> (Harness, Arc<Manual>) {
@@ -551,6 +698,8 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         Some(NvmeMigrateDoorbellBuffers {
             shadow: SHADOW,
             eventidx: EVENTIDX,
+            sq_by_register: 0,
+            cq_by_register: 0,
         })
     );
 
@@ -561,8 +710,12 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         (SHADOW, GUEST_RAM as u64),
     ] {
         let mut bad = good.clone();
-        bad.doorbell_buffers =
-            Some(NvmeMigrateDoorbellBuffers { shadow, eventidx });
+        bad.doorbell_buffers = Some(NvmeMigrateDoorbellBuffers {
+            shadow,
+            eventidx,
+            sq_by_register: 0,
+            cq_by_register: 0,
+        });
         let dst = Harness::new();
         assert!(
             dst.ctrl
@@ -596,6 +749,8 @@ fn a_payload_with_buffers_and_no_admin_queue_is_refused() {
     payload.doorbell_buffers = Some(NvmeMigrateDoorbellBuffers {
         shadow: SHADOW,
         eventidx: EVENTIDX,
+        sq_by_register: 0,
+        cq_by_register: 0,
     });
     let error = Harness::new()
         .ctrl
