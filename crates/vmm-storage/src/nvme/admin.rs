@@ -49,14 +49,9 @@ impl NvmeController {
     /// Process admin SQ doorbell: parse and execute admin commands inline.
     pub(super) fn admin_sq_doorbell(&self, new_tail: u16) {
         let mut st = self.lock();
-        match &mut st.admin_sq {
-            Some(sq) if new_tail < sq.size => sq.tail = new_tail,
-            _ => return,
+        if st.admin_doorbell(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail) {
+            drop(self.run_admin(st));
         }
-        // A driver that keeps a shadow copy of the admin tail writes
-        // this register for every move.
-        st.admin_eventidx(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail);
-        drop(self.run_admin(st));
     }
 
     /// Run admin commands until the SQ is empty, or until the admin CQ
@@ -400,23 +395,7 @@ impl NvmeController {
         new_eventidx: bool,
         was: Option<Unwritten>,
     ) -> Result<(), u16> {
-        let admin = [
-            st.admin_sq
-                .as_ref()
-                .map(|sq| (Pointer::SqTail(ADMIN_QUEUE_ID), sq.tail)),
-            st.admin_cq
-                .as_ref()
-                .map(|cq| (Pointer::CqHead(ADMIN_QUEUE_ID), cq.head)),
-        ];
-        let sqs = st.io_sqs.iter().enumerate().map(|(idx, sq)| {
-            sq.as_ref()
-                .map(|sq| (Pointer::SqTail(io_queue_id(idx)), sq.tail))
-        });
-        let cqs = st.io_cqs.iter().enumerate().map(|(idx, cq)| {
-            cq.as_ref()
-                .map(|cq| (Pointer::CqHead(io_queue_id(idx)), cq.head))
-        });
-        for (which, at) in admin.into_iter().chain(sqs).chain(cqs).flatten() {
+        for (which, at) in st.sq_tails().chain(st.cq_heads()) {
             if new_shadow && bufs.set_driver(which, at).is_err() {
                 return Err(SC_INVALID_FIELD | SC_DNR);
             }

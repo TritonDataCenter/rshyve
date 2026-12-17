@@ -35,16 +35,19 @@ pub(super) struct SubQueue {
 }
 
 impl SubQueue {
+    fn last_tail(&self) -> u16 {
+        if self.head == 0 {
+            self.size - 1
+        } else {
+            self.head - 1
+        }
+    }
+
     /// Take `tail` from a driver with shadow doorbells, if it is where
     /// the driver could have put it: no further than a full ring.
     /// Returns whether the tail moved.
     pub(super) fn advance_tail(&mut self, tail: u16) -> bool {
-        let last = if self.head == 0 {
-            self.size - 1
-        } else {
-            self.head - 1
-        };
-        let moved = may_advance(self.tail, tail, last, self.size);
+        let moved = may_advance(self.tail, tail, self.last_tail(), self.size);
         if moved {
             self.tail = tail;
         }
@@ -205,14 +208,55 @@ pub(super) struct NvmeState {
 }
 
 impl NvmeState {
-    /// Put an admin queue pointer in its EventIdx, so a driver with
-    /// shadow doorbells writes the register for the next move too.
-    pub(super) fn admin_eventidx(&mut self, which: Pointer, at: u16) {
-        if let Some(bufs) = self.dbbuf.as_mut() {
-            if bufs.set_eventidx(which, at).is_err() {
-                self.csts |= CSTS_CFS;
+    /// Queue zero is the admin pair. Keep the IDs of sparse I/O queues.
+    pub(super) fn sq_tails(&self) -> impl Iterator<Item = (Pointer, u16)> + '_ {
+        std::iter::once(&self.admin_sq)
+            .chain(&self.io_sqs)
+            .enumerate()
+            .filter_map(|(id, sq)| {
+                Some((Pointer::SqTail(id as u16), sq.as_ref()?.tail))
+            })
+    }
+
+    pub(super) fn cq_heads(&self) -> impl Iterator<Item = (Pointer, u16)> + '_ {
+        std::iter::once(&self.admin_cq)
+            .chain(&self.io_cqs)
+            .enumerate()
+            .filter_map(|(id, cq)| {
+                Some((Pointer::CqHead(id as u16), cq.as_ref()?.head))
+            })
+    }
+
+    /// Take an admin doorbell, including any further moves the driver
+    /// published while the register write was on its way.
+    pub(super) fn admin_doorbell(&mut self, which: Pointer, rung: u16) -> bool {
+        let (at, limit, size) = match which {
+            Pointer::SqTail(_) => {
+                let Some(sq) = self.admin_sq.as_mut() else {
+                    return false;
+                };
+                let last = sq.last_tail();
+                (&mut sq.tail, last, sq.size)
             }
+            Pointer::CqHead(_) => {
+                let Some(cq) = self.admin_cq.as_mut() else {
+                    return false;
+                };
+                (&mut cq.head, cq.tail, cq.size)
+            }
+        };
+        if rung >= size {
+            return false;
         }
+        let Some(bufs) = self.dbbuf.as_mut() else {
+            *at = rung;
+            return true;
+        };
+        if bufs.admin_pointer(which, rung, at, limit, size).is_err() {
+            self.csts |= CSTS_CFS;
+            return false;
+        }
+        true
     }
 
     /// Take the queues away from the driver and from anything in

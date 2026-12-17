@@ -209,24 +209,23 @@ impl NvmeController {
             Some(idx) if st.dbbuf.is_some() => {
                 st.io_cq_head(&mem, idx, Some(new_head))
             }
-            _ => {
-                let cq = match idx {
-                    None if qid == ADMIN_QUEUE_ID => st.admin_cq.as_mut(),
-                    None => None,
-                    Some(idx) => st.io_cqs[idx].as_mut(),
-                };
-                let Some(cq) = cq else {
+            Some(i) => {
+                let Some(cq) = st.io_cqs[i].as_mut() else {
                     return;
                 };
                 if new_head >= cq.size {
                     return;
                 }
                 cq.head = new_head;
-                // A driver that keeps a shadow copy of the admin head
-                // writes this register for every move.
-                st.admin_eventidx(Pointer::CqHead(ADMIN_QUEUE_ID), new_head);
                 st.flush_held(&mem, idx)
             }
+            None if qid == ADMIN_QUEUE_ID => {
+                if !st.admin_doorbell(Pointer::CqHead(qid), new_head) {
+                    return;
+                }
+                st.flush_held(&mem, None)
+            }
+            None => return,
         };
         self.held_written(&mut st, moved);
         if idx.is_some() {

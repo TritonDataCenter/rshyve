@@ -515,6 +515,13 @@ with the guest's memory. Resume then runs the submit path for every SQ
 and reads each tail from the shadow page, so a command the guest queued
 without a doorbell write before the pause is taken.
 
+The admin queue asks for a notification on every move. A delayed
+notification can cover several submissions or acknowledgements, so the
+controller checks the shadow pointer again after updating EventIdx.
+Drivers that only ring the admin registers continue to work. Bit zero
+of the v15 SQ and CQ register masks records that choice independently
+for the admin tail and head across migration.
+
 ### State Serialized
 
 ```rust

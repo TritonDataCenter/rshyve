@@ -30,10 +30,10 @@ use super::NvmeController;
 /// write its shadow entry.
 fn by_register(
     bufs: &DoorbellBuffers,
-    made: impl Iterator<Item = Pointer>,
+    made: impl Iterator<Item = (Pointer, u16)>,
 ) -> u16 {
-    made.filter(|which| bufs.by_register(*which))
-        .fold(0, |bits, which| bits | (1 << which.qid()))
+    made.filter(|(which, _)| bufs.by_register(*which))
+        .fold(0, |bits, (which, _)| bits | (1 << which.qid()))
 }
 
 impl NvmeController {
@@ -130,21 +130,11 @@ impl NvmeController {
             aers_held: st.aers_held,
             doorbell_buffers: st.dbbuf.as_ref().map(|bufs| {
                 let (shadow, eventidx) = bufs.pages();
-                let sqs = st.io_sqs.iter().enumerate();
-                let cqs = st.io_cqs.iter().enumerate();
                 NvmeMigrateDoorbellBuffers {
                     shadow,
                     eventidx,
-                    sq_by_register: by_register(
-                        bufs,
-                        sqs.filter(|(_, sq)| sq.is_some())
-                            .map(|(idx, _)| Pointer::SqTail(io_queue_id(idx))),
-                    ),
-                    cq_by_register: by_register(
-                        bufs,
-                        cqs.filter(|(_, cq)| cq.is_some())
-                            .map(|(idx, _)| Pointer::CqHead(io_queue_id(idx))),
-                    ),
+                    sq_by_register: by_register(bufs, st.sq_tails()),
+                    cq_by_register: by_register(bufs, st.cq_heads()),
                 }
             }),
         }))
@@ -303,20 +293,14 @@ impl NvmeController {
             );
             // A driver that had yet to write an entry still tells of
             // that pointer by register, and the entry holds it.
-            for (idx, sq) in st.io_sqs.iter().enumerate() {
-                let qid = io_queue_id(idx);
-                if let Some(sq) = sq {
-                    if wire.sq_by_register & (1 << qid) != 0 {
-                        bufs.follow_by_register(Pointer::SqTail(qid), sq.tail);
-                    }
+            for (which, tail) in st.sq_tails() {
+                if wire.sq_by_register & (1 << which.qid()) != 0 {
+                    bufs.follow_by_register(which, tail);
                 }
             }
-            for (idx, cq) in st.io_cqs.iter().enumerate() {
-                let qid = io_queue_id(idx);
-                if let Some(cq) = cq {
-                    if wire.cq_by_register & (1 << qid) != 0 {
-                        bufs.follow_by_register(Pointer::CqHead(qid), cq.head);
-                    }
+            for (which, head) in st.cq_heads() {
+                if wire.cq_by_register & (1 << which.qid()) != 0 {
+                    bufs.follow_by_register(which, head);
                 }
             }
             bufs

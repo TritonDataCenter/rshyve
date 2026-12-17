@@ -207,6 +207,39 @@ impl DoorbellBuffers {
             .write_at(which.offset(), &u32::from(value).to_le())
     }
 
+    /// Some drivers ring the admin registers even with buffers enabled.
+    /// Once the driver writes a shadow pointer, a delayed register
+    /// value must never take it back. Arm and check again at each move.
+    /// The opposite cursor stays fixed, bounding the loop to one ring.
+    pub(super) fn admin_pointer(
+        &mut self,
+        which: Pointer,
+        rung: u16,
+        at: &mut u16,
+        limit: u16,
+        size: u16,
+    ) -> io::Result<()> {
+        // Only a driver still using registers can reconfigure the
+        // buffers by register when its shadow entry is unusable.
+        let fallback = if self.by_register(which) { rung } else { *at };
+        let shadow = self.driver(which);
+        if self.by_register(which) {
+            *at = rung;
+            return self.rang(which, rung);
+        }
+        let first = shadow.filter(|&v| v < size).unwrap_or(fallback);
+        if may_advance(*at, first, limit, size) {
+            *at = first;
+        }
+        while let Some(next) = self.try_arm(which, *at)? {
+            if !may_advance(*at, next, limit, size) {
+                break;
+            }
+            *at = next;
+        }
+        Ok(())
+    }
+
     /// Ask for a doorbell write when the driver moves `which` past
     /// `at`, and return the pointer it holds after that.
     ///
@@ -214,9 +247,13 @@ impl DoorbellBuffers {
     /// the barrier between this store and this load, one side always
     /// sees the other's store.
     pub(super) fn arm(&mut self, which: Pointer, at: u16) -> Option<u16> {
-        self.set_eventidx(which, at).ok()?;
+        self.try_arm(which, at).ok().flatten()
+    }
+
+    fn try_arm(&mut self, which: Pointer, at: u16) -> io::Result<Option<u16>> {
+        self.set_eventidx(which, at)?;
         fence(Ordering::SeqCst);
-        self.driver(which)
+        Ok(self.driver(which))
     }
 }
 

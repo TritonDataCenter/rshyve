@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod admin;
+
 pub(super) const SHADOW: u64 = 0x70000;
 pub(super) const EVENTIDX: u64 = 0x71000;
 pub(super) const DATA: u64 = 0x50000;
@@ -698,8 +700,9 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         Some(NvmeMigrateDoorbellBuffers {
             shadow: SHADOW,
             eventidx: EVENTIDX,
-            sq_by_register: 0,
-            cq_by_register: 0,
+            // The harness still rings both admin registers.
+            sq_by_register: 1,
+            cq_by_register: 1,
         })
     );
 
@@ -713,8 +716,7 @@ fn a_payload_with_bad_buffer_pages_is_refused() {
         bad.doorbell_buffers = Some(NvmeMigrateDoorbellBuffers {
             shadow,
             eventidx,
-            sq_by_register: 0,
-            cq_by_register: 0,
+            ..good.doorbell_buffers.expect("configured pages")
         });
         let dst = Harness::new();
         assert!(
