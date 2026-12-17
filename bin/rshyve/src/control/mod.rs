@@ -86,7 +86,7 @@ use crate::host_state::HostLocalState;
 pub use import_status::spawn_import_status;
 pub use listener::{spawn_control_thread, ControlListener};
 pub(crate) use migrate::device_blockers;
-use run_state::{LeaseOwner, StepFailed, StopFailure};
+use run_state::{LeaseOwner, ShutdownError, StepFailed, StopFailure};
 
 // ── Error type ──────────────────────────────────────────────────────
 
@@ -644,8 +644,7 @@ impl LeaseOwner for VmController {
     }
 }
 
-/// One watchdog serves SIGTERM and the control socket. Without a
-/// controller there is no operator pause or migration to coordinate.
+/// Delivers a shutdown request through the ACPI power button.
 pub(crate) struct AcpiStop {
     pub pm: Arc<vmm_devices::acpi_pm::AcpiPm>,
     pub ctrl: Option<Arc<VmController>>,
@@ -660,17 +659,16 @@ impl GuestStop for AcpiStop {
                 // Leave an operator pause intact. The watchdog retries
                 // after resume, or follows teardown if stop wins first.
                 Err(
-                    StopFailure::WrongState(VmRunState::Paused)
-                    | StopFailure::Busy,
+                    ShutdownError::WrongState(VmRunState::Paused)
+                    | ShutdownError::Busy,
                 ) => {
                     return Ok(ShutdownDelivery::Deferred);
                 }
                 // Keep suspend-before-release ordering during migration.
-                Err(StopFailure::WrongState(_)) => {
+                Err(ShutdownError::WrongState(_)) => {
                     ctrl.stop_for_signal(SuspendHow::PowerOff)?;
                     return Ok(ShutdownDelivery::Suspended);
                 }
-                Err(e) => return Err(e.into()),
             }
         }
         self.pm.press_power_button();

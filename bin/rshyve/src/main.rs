@@ -550,8 +550,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // Read once. The MADT slot count, the CPU register file and the
     // hot-add engine all read this, so the guest cannot be told about
     // a slot no engine can fill.
-    let mut vm_opts = vmm_machine::VmOpts::from_cli(&cli)?;
-    vm_opts.power_button = true;
+    let vm_opts = vmm_machine::VmOpts::from_cli(&cli)?;
     // The hot-add window is built before the VM exists, so a window an
     // operator cannot use costs no boot.
     let mem_window = vmm_machine::mem_hotplug_window(&vm_opts)?;
@@ -601,8 +600,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     let (fwcfg, acpi_tables) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
-        num_cpus,
-        mem_size,
+        vmm_devices::acpi::PowerButton::Fixed,
         bootorder::build_bootorder(&cli.pci_slot)?,
         tpm_acpi.clone(),
         log,
@@ -935,13 +933,7 @@ fn main() -> ExitCode {
             outcome: RunOutcome::Reboot,
             hotplug_specs,
             ..
-        }) => reexec_for_reboot(
-            &exe,
-            &args,
-            &hotplug_specs,
-            vmm_machine::sigterm_flag(),
-            &log,
-        ),
+        }) => reexec_for_reboot(&exe, &args, &hotplug_specs, &log),
         Ok(RunResult { outcome, .. }) => {
             vmm_machine::entry::exit_code(outcome, &log)
         }

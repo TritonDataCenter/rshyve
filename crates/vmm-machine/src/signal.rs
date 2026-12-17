@@ -20,7 +20,7 @@ use vmm_core::hdl::{SuspendHow, VmmHdl};
 use vmm_core::machine::Machine;
 
 /// One latch for SIGTERM and control shutdown. Also inhibits re-exec.
-static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Consumed by the watchdog. The separate reboot veto stays set.
 static POWEROFF_PENDING: AtomicBool = AtomicBool::new(false);
@@ -132,7 +132,7 @@ extern "C" fn sigterm_handler(_sig: libc::c_int) {
 
 /// Signal-safe publication shared by SIGTERM and socket shutdown.
 pub fn request_shutdown() {
-    SIGTERM_RECEIVED.store(true, Ordering::Relaxed);
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
     POWEROFF_PENDING.store(true, Ordering::Release);
 }
 
@@ -169,18 +169,9 @@ fn teardown_deadline() -> Option<Instant> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Borrow the flag the handler writes.
-///
-/// A caller that must re-read the flag at a later decision point takes
-/// the borrow. A caller that only needs the value now calls
-/// [`sigterm_received`].
-pub fn sigterm_flag() -> &'static AtomicBool {
-    &SIGTERM_RECEIVED
-}
-
 /// Whether SIGTERM or a control request has asked for shutdown.
-pub fn sigterm_received() -> bool {
-    SIGTERM_RECEIVED.load(Ordering::Relaxed)
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
 }
 
 /// Which shutdown the VMM reached first.
@@ -430,12 +421,14 @@ pub fn install_sigterm_handler(machine: &Machine, log: &Logger) {
 // kill the VMM while the guest is flushing or teardown is running.
 fn install_stop_handler() -> io::Result<()> {
     // SAFETY: sigaction is a C record whose spare fields can be zeroed.
-    // The handler has the one-argument ABI and only stores an atomic.
+    // The handler has the one-argument ABI and only stores atomic flags.
     // sigemptyset initializes the mask before the kernel reads it.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction =
             sigterm_handler as *const () as libc::sighandler_t;
+        // A shutdown request can reach any thread. Restart eligible
+        // blocking calls while the watchdog handles the request.
         action.sa_flags = libc::SA_RESTART;
         if libc::sigemptyset(&mut action.sa_mask) != 0
             || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut())

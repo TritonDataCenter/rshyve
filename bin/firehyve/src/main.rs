@@ -438,8 +438,7 @@ fn run(
     let (fwcfg, acpi) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
-        num_cpus,
-        mem_size,
+        vmm_devices::acpi::PowerButton::Absent,
         Vec::new(),
         None,
         log,

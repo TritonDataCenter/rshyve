@@ -78,8 +78,8 @@ pub use registry::{
     DeviceRegistry, RegisteredDevice, RegistryError, SlotState,
 };
 pub use signal::{
-    exit_wedged, install_sigterm_handler, sigterm_flag, sigterm_received,
-    terminate_wedged, SUSPEND_SOURCE_VMM,
+    exit_wedged, install_sigterm_handler, shutdown_requested, terminate_wedged,
+    SUSPEND_SOURCE_VMM,
 };
 pub use teardown::{
     registry_named_devices, run_fleet_event_loop, RunOutcome, VcpuThreads,

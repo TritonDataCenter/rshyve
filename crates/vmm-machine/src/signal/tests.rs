@@ -27,7 +27,7 @@ use super::*;
 fn repeated_sigterm_keeps_the_handler_installed() {
     const CHILD: &str = "VMM_TEST_REPEAT_SIGTERM";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(
+        let output = std::process::Command::new(
             std::env::current_exe().unwrap(),
         )
         .args([
@@ -35,9 +35,14 @@ fn repeated_sigterm_keeps_the_handler_installed() {
             "signal::tests::repeated_sigterm_keeps_the_handler_installed",
         ])
         .env(CHILD, "1")
-        .status()
+        .output()
         .expect("run the isolated signal test");
-        assert!(status.success(), "{status}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains("test result: ok. 1 passed;"),
+            "isolated SIGTERM test did not pass exactly once: {output:?}"
+        );
         return;
     }
     install_stop_handler().expect("install signal handler");
@@ -46,34 +51,25 @@ fn repeated_sigterm_keeps_the_handler_installed() {
         // signal synchronously on its own thread.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         assert!(take_poweroff_request());
-        assert!(sigterm_received());
+        assert!(shutdown_requested());
     }
 }
 
-/// One test owns the whole flag, because a second test that wrote it
-/// would race this one.
 #[test]
-fn handler_write_is_visible_through_both_accessors() {
-    // A static cannot be split across a crate boundary, and the
-    // handler cannot capture, so the accessors must hand back the
-    // same cell the handler writes.
-    assert!(std::ptr::eq(sigterm_flag(), &SIGTERM_RECEIVED));
-    assert!(!sigterm_received());
-
+fn consuming_a_request_preserves_the_reboot_veto() {
+    assert!(!shutdown_requested());
     sigterm_handler(libc::SIGTERM);
+    assert!(take_poweroff_request());
+    assert!(!take_poweroff_request());
+    assert!(shutdown_requested());
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
 
-    assert!(sigterm_received());
-    assert!(sigterm_flag().load(Ordering::Relaxed));
-    assert!(take_poweroff_request());
-    assert!(!take_poweroff_request());
-    assert!(sigterm_received());
-    SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
     request_shutdown();
     request_shutdown();
     assert!(take_poweroff_request());
     assert!(!take_poweroff_request());
-    assert!(sigterm_received());
-    SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
+    assert!(shutdown_requested());
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
 }
 
 /// One test owns the whole deadline, for the same reason.
@@ -299,9 +295,7 @@ fn arm_once(
 
 #[test]
 fn a_stop_asks_before_it_forces() {
-    // The poweroff suspend is the softer of the two: the run loop ends
-    // on it and teardown quiesces and flushes the devices. The halt
-    // skips that, so it must come second and only after a wait.
+    // A halt is the fallback if the first request never reaches teardown.
     let stop = RecordingStop::new();
 
     let run = drive(&stop);
@@ -398,8 +392,7 @@ fn a_refused_halt_still_ends_the_process() {
 
 #[test]
 fn a_running_teardown_is_watched_and_not_halted() {
-    // The halt skips the device flush, so a teardown that is already
-    // running must not be interrupted by one.
+    // An active teardown owns its own flush deadline.
     let stop = RecordingStop::new();
     let budget = Duration::from_secs(40);
 
@@ -476,9 +469,7 @@ fn a_guest_that_stops_itself_is_watched_without_a_signal() {
 
 #[test]
 fn a_signal_on_a_running_teardown_does_not_restart_it() {
-    // The halt skips the device flush. A SIGTERM that lands after the
-    // guest stopped must not take a running teardown back to the
-    // request-and-halt escalation.
+    // A late SIGTERM leaves the running teardown on its own clock.
     let stop = RecordingStop::new();
     let budget = Duration::from_secs(40);
 

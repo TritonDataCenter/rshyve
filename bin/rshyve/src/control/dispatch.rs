@@ -24,7 +24,8 @@ use super::migrate::{
 };
 use super::protocol::{Command, Response};
 use super::run_state::{
-    ChangeFailed, StepFailed, CHANGE_IN_PROGRESS, IMPORT_FAILED, IN_DOUBT,
+    ChangeFailed, ShutdownError, StepFailed, CHANGE_IN_PROGRESS, IMPORT_FAILED,
+    IN_DOUBT, STOP_WAIT,
 };
 use super::{
     park_all, unpark_all, StopFailure, VmController, VmRunState,
@@ -40,18 +41,17 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
 
     match cmd {
         Command::Status => {
-            let mut r = Response::ok();
-            r.state = Some(ctrl.state());
-            r.vm_name = Some(ctrl.vm_name.clone());
-            r.num_cpus = Some(ctrl.num_cpus);
-            r.memory_bytes = Some(ctrl.mem_size);
-            r.uptime_secs = Some(ctrl.start_time.elapsed().as_secs());
             let rings = ctrl.hdl.rings();
-            r.data = status_data(
+            let mut r = status_response(
+                ctrl.state(),
                 ctrl.release_stuck(),
                 rings.tainted(),
                 rings.leaks(),
             );
+            r.vm_name = Some(ctrl.vm_name.clone());
+            r.num_cpus = Some(ctrl.num_cpus);
+            r.memory_bytes = Some(ctrl.mem_size);
+            r.uptime_secs = Some(ctrl.start_time.elapsed().as_secs());
             r
         }
 
@@ -60,11 +60,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
             VmRunState::Paused,
             |held| pause_step(ctrl, held),
         ) {
-            Ok(()) => {
-                let mut r = Response::ok();
-                r.state = Some(VmRunState::Paused);
-                r
-            }
+            Ok(()) => Response::in_state(VmRunState::Paused),
             Err(ChangeFailed::WrongState) => Response::err("VM is not running"),
             Err(ChangeFailed::Step(why) | ChangeFailed::Faulted(why)) => {
                 Response::err(&why)
@@ -121,9 +117,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
         // than a typed Response. This arm is what a listener that
         // stopped doing so would fall back to.
         Command::Metrics | Command::MetricsPrometheus => {
-            let mut r = Response::ok();
-            r.state = Some(ctrl.state());
-            r
+            Response::in_state(ctrl.state())
         }
 
         Command::MigrateStatus => migrate_status(ctrl),
@@ -287,11 +281,7 @@ fn resume(ctrl: &VmController, force: bool) -> Response {
         .run
         .change(from, VmRunState::Running, |held| resume_step(ctrl, held))
     {
-        Ok(()) => {
-            let mut r = Response::ok();
-            r.state = Some(VmRunState::Running);
-            r
-        }
+        Ok(()) => Response::in_state(VmRunState::Running),
         Err(ChangeFailed::WrongState) => Response::err("VM is not paused"),
         Err(ChangeFailed::Step(why) | ChangeFailed::Faulted(why)) => {
             Response::err(&why)
@@ -304,18 +294,16 @@ fn shutdown(
     ctrl: &VmController,
     timeout_secs: Option<std::num::NonZeroU32>,
 ) -> Response {
-    match ctrl.run.begin_shutdown(timeout_secs, super::run_state::STOP_WAIT) {
+    match ctrl.run.begin_shutdown(timeout_secs, STOP_WAIT) {
         Ok(()) => {
             vmm_machine::signal::request_shutdown();
-            let mut r = Response::ok();
-            r.state = Some(VmRunState::PoweringOff);
-            r
+            Response::in_state(VmRunState::PoweringOff)
         }
-        Err(StopFailure::WrongState(VmRunState::Paused)) => Response::err(
+        Err(ShutdownError::WrongState(VmRunState::Paused)) => Response::err(
             "VM is paused. Use resume before shutdown or stop to halt immediately",
         ),
-        Err(StopFailure::Busy) => Response::err(CHANGE_IN_PROGRESS),
-        Err(_) => Response::err("VM is not running"),
+        Err(ShutdownError::Busy) => Response::err(CHANGE_IN_PROGRESS),
+        Err(ShutdownError::WrongState(_)) => Response::err("VM is not running"),
     }
 }
 
@@ -331,11 +319,7 @@ fn latch_stop(
     refusal: &str,
 ) -> Response {
     match ctrl.latch_stop(how, allowed) {
-        Ok(state) => {
-            let mut r = Response::ok();
-            r.state = Some(state);
-            r
-        }
+        Ok(state) => Response::in_state(state),
         Err(StopFailure::Busy) => Response::err(CHANGE_IN_PROGRESS),
         Err(StopFailure::WrongState(_)) => Response::err(refusal),
         Err(StopFailure::NotLatched(e)) => {
@@ -353,15 +337,24 @@ fn latch_stop(
     }
 }
 
-/// What `status` adds when something needs an operator: a stop that
-/// cannot give its pause back, a ring gate that refuses every
-/// write-lock ioctl, or a device left in the kernel.
-fn status_data(
+/// Extra status fields describe the same state snapshot as the wire
+/// state. Both shutdown phases keep the existing `stopping` spelling.
+fn status_response(
+    state: VmRunState,
     stuck: bool,
     tainted: Option<String>,
     leaks: u32,
-) -> Option<serde_json::Value> {
+) -> Response {
     let mut data = serde_json::Map::new();
+    match state {
+        VmRunState::PoweringOff => {
+            data.insert("shutdown_phase".into(), "guest".into());
+        }
+        VmRunState::Stopping => {
+            data.insert("shutdown_phase".into(), "suspend".into());
+        }
+        _ => {}
+    }
     if stuck {
         data.insert("release_stuck".into(), true.into());
     }
@@ -371,7 +364,10 @@ fn status_data(
     if leaks > 0 {
         data.insert("ring_devices_leaked".into(), leaks.into());
     }
-    (!data.is_empty()).then_some(serde_json::Value::Object(data))
+    let mut response = Response::in_state(state);
+    response.data =
+        (!data.is_empty()).then_some(serde_json::Value::Object(data));
+    response
 }
 
 /// Why `stop` cannot run now, or `None` when it can.
@@ -559,7 +555,7 @@ mod tests {
     use super::{
         added, cpu_added, cpu_list, device_list, hot_add_blocked,
         hotplug_disabled, mem_added, mem_list, removing, resume_from,
-        status_data, stop_refusal, window_json, MemWindowReport,
+        status_response, stop_refusal, window_json, MemWindowReport,
         CPU_HOTPLUG_OFF, MEM_HOTPLUG_OFF, NO_CPU_REMOVE, NO_MEM_REMOVE,
     };
 
@@ -1046,28 +1042,38 @@ mod tests {
     }
 
     #[test]
+    fn status_distinguishes_guest_shutdown_from_a_suspend() {
+        let response = status_response(VmRunState::PoweringOff, false, None, 0);
+        assert_eq!(
+            line(response),
+            r#"{"success":true,"state":"stopping","shutdown_phase":"guest"}"#
+        );
+    }
+
+    #[test]
     fn status_reports_a_stuck_release_beside_the_state() {
         // `data` is flattened into the line.
-        let mut stuck = Response::ok();
-        stuck.state = Some(VmRunState::Stopping);
-        stuck.data = status_data(true, None, 0);
+        let stuck = status_response(VmRunState::Stopping, true, None, 0);
         assert_eq!(
             line(stuck),
-            r#"{"success":true,"state":"stopping","release_stuck":true}"#
+            r#"{"success":true,"state":"stopping","release_stuck":true,"shutdown_phase":"suspend"}"#
         );
 
-        let mut fine = Response::ok();
-        fine.data = status_data(false, None, 0);
-        assert_eq!(line(fine), r#"{"success":true}"#);
+        let fine = status_response(VmRunState::Running, false, None, 0);
+        assert_eq!(line(fine), r#"{"success":true,"state":"running"}"#);
     }
 
     #[test]
     fn status_reports_a_tainted_gate_and_leaked_devices() {
-        let mut r = Response::ok();
-        r.data = status_data(false, Some("viona ring 1".into()), 2);
+        let r = status_response(
+            VmRunState::Running,
+            false,
+            Some("viona ring 1".into()),
+            2,
+        );
         assert_eq!(
             line(r),
-            r#"{"success":true,"ring_devices_leaked":2,"ring_gate_tainted":"viona ring 1"}"#
+            r#"{"success":true,"state":"running","ring_devices_leaked":2,"ring_gate_tainted":"viona ring 1"}"#
         );
     }
 }

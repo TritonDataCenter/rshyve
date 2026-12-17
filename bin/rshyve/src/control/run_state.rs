@@ -297,13 +297,13 @@ impl RunControl {
         &self,
         timeout_secs: Option<NonZeroU32>,
         wait: Duration,
-    ) -> Result<(), StopFailure<std::io::Error>> {
+    ) -> Result<(), ShutdownError> {
         let _guard =
-            self.lock_changing_within(wait).ok_or(StopFailure::Busy)?;
+            self.lock_changing_within(wait).ok_or(ShutdownError::Busy)?;
         if !self.transition(VmRunState::Running, VmRunState::PoweringOff) {
             let state = self.get();
             if state != VmRunState::PoweringOff {
-                return Err(StopFailure::WrongState(state));
+                return Err(ShutdownError::WrongState(state));
             }
         }
         if let Some(secs) = timeout_secs {
@@ -939,6 +939,14 @@ pub(super) enum HeldFailed<E> {
     Running,
     /// The step failed; the source is still held, or `Faulted`.
     Step(E),
+}
+
+/// A graceful request only reserves the VM. A forced stop can also
+/// fail while latching the suspend or releasing the vCPUs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShutdownError {
+    Busy,
+    WrongState(VmRunState),
 }
 
 /// Which step of a stop failed.

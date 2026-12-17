@@ -177,6 +177,13 @@ impl Response {
         }
     }
 
+    pub(super) fn in_state(state: VmRunState) -> Self {
+        Self {
+            state: Some(state),
+            ..Self::ok()
+        }
+    }
+
     pub(super) fn err(msg: &str) -> Self {
         Self {
             error: Some(msg.to_string()),
@@ -457,8 +464,7 @@ mod tests {
     /// pause, resume, shutdown, reset and stop all answer with this.
     #[test]
     fn the_state_only_line_is_unchanged() {
-        let mut r = Response::ok();
-        r.state = Some(VmRunState::Paused);
+        let r = Response::in_state(VmRunState::Paused);
 
         assert_eq!(
             serde_json::to_string(&r).expect("serializes"),

@@ -6,8 +6,9 @@
 
 use super::{
     fix_checksum, write_gas, write_gas_zero, write_header, AcpiConfig,
-    ACPI_AS_SYSTEM_IO, ACPI_GAS_BYTE, ACPI_GAS_DWORD, ACPI_GAS_WORD, IO_PMTMR,
-    PM1A_CNT_ADDR, PM1A_EVT_ADDR, RESET_REG_PORT, SCI_INT,
+    PowerButton, ACPI_AS_SYSTEM_IO, ACPI_GAS_BYTE, ACPI_GAS_DWORD,
+    ACPI_GAS_WORD, IO_PMTMR, PM1A_CNT_ADDR, PM1A_EVT_ADDR, RESET_REG_PORT,
+    SCI_INT,
 };
 use crate::acpi_gpe::{GPE0_BLK_ADDR, GPE0_BLK_LEN};
 
@@ -127,7 +128,10 @@ pub(super) fn build_fadt(
     // offset 112: Flags (u32 LE)
     let flags = FADT_WBINVD
         | FADT_PROC_C1
-        | if cfg.power_button { 0 } else { FADT_PWR_BUTTON }
+        | match cfg.power_button {
+            PowerButton::Fixed => 0,
+            PowerButton::Absent => FADT_PWR_BUTTON,
+        }
         | FADT_SLP_BUTTON
         | FADT_TMR_VAL_EXT
         | FADT_RESET_REG_SUP
@@ -251,8 +255,8 @@ mod tests {
 
     #[test]
     fn fadt_advertises_only_the_wired_fixed_button() {
-        for mut cfg in [no_hotplug(), hotplug()] {
-            cfg.power_button = true;
+        for cfg in [no_hotplug(), hotplug()] {
+            let cfg = cfg.with_power_button(PowerButton::Fixed);
             let fadt = build_fadt(0x1000, 0x2000, &cfg);
             let flags = u32::from_le_bytes([
                 fadt[112], fadt[113], fadt[114], fadt[115],

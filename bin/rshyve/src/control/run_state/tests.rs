@@ -95,7 +95,7 @@ fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
     assert_eq!(run.get(), Stopping);
     assert!(matches!(
         run.begin_shutdown(None, Duration::ZERO),
-        Err(StopFailure::WrongState(Stopping))
+        Err(ShutdownError::WrongState(Stopping))
     ));
 }
 
@@ -105,12 +105,24 @@ fn an_acpi_request_cannot_take_a_parked_or_migrating_vm() {
         let state = run.get();
         assert!(
             matches!(run.begin_shutdown(NonZeroU32::new(1), Duration::ZERO),
-            Err(StopFailure::WrongState(seen)) if seen == state)
+            Err(ShutdownError::WrongState(seen)) if seen == state)
         );
         assert_eq!(run.shutdown_deadline(), None);
         assert_eq!(run.get(), state);
         assert!(run.held());
     }
+}
+
+#[test]
+fn busy_shutdown_leaves_the_vm_and_deadline_untouched() {
+    let run = RunControl::new(Running);
+    let _hold = run.lock_changing();
+    assert_eq!(
+        run.begin_shutdown(NonZeroU32::new(5), Duration::ZERO),
+        Err(ShutdownError::Busy)
+    );
+    assert_eq!(run.get(), Running);
+    assert_eq!(run.shutdown_deadline(), None);
 }
 
 /// A source that got as far as its vCPU pause.

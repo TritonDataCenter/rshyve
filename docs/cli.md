@@ -242,7 +242,12 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 | `cpu-list`, `cpu-add`, `cpu-remove` | `id` | CPU hotplug |
 | `mem-list`, `mem-add`, `mem-remove` | `bytes` | Memory hotplug |
 
-A successful `shutdown` reports `stopping`. By default the guest can
+A successful `shutdown` reports `stopping`. While in that state,
+`status` includes `shutdown_phase`. The value `guest` means the guest
+can still run and answer the button. The value `suspend` means the VMM
+is stopping the vCPUs. Other states omit the field.
+
+By default the guest can
 take as long as it needs. Send `{"command":"shutdown","timeout_secs":60}`
 to force a halt if teardown has not begun within 60 seconds. The first
 explicit timeout (a positive integer in seconds, up to 4294967295)

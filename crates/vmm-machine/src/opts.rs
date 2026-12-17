@@ -23,8 +23,6 @@ pub struct VmOpts {
     pub mem_size: usize,
     /// Whether the guest gets the ACPI hotplug interface at all.
     pub hotplug: bool,
-    /// The binary can request shutdown through a fixed ACPI button.
-    pub power_button: bool,
     /// The memory ceiling a hot-add may reach, when one was asked for.
     pub max_mem: Option<u64>,
     pub mem_slot_size: Option<u64>,
@@ -43,7 +41,6 @@ impl VmOpts {
             max_cpus: cli.max_cpus()?,
             mem_size: cli.mem_size()?,
             hotplug: cli.hotplug,
-            power_button: false,
             max_mem: cli.max_mem()?,
             mem_slot_size: cli.mem_slot_size()?,
             smbios: cli.smbios.clone(),
