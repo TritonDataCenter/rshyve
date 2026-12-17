@@ -325,12 +325,12 @@ impl VirtioBlock {
         // size the guest is told to align to, not the unit of either.
         let capacity = disk.capacity() / bits::SECTOR_SIZE;
         let read_only = opts.read_only;
-        let disk = Arc::new(disk);
+        let disk = Arc::new(disk.with_nodelete(opts.nodelete));
 
         let limits = DiskLimits {
             capacity,
             read_only,
-            can_discard: !opts.nodelete && disk.can_discard(),
+            can_discard: disk.can_discard(),
         };
         let workers_per_queue = if num_queues <= 1 { NUM_WORKERS } else { 2 };
         let total_workers = num_queues as usize * workers_per_queue;

@@ -289,14 +289,14 @@ request that reaches the disk runs on a worker, through a host buffer
 ### NVMe (rshyve)
 
 ```
--s <slot>,nvme,<path>[,ro][,ser=<serial>][,eui64=<n>]
+-s <slot>,nvme,<path>[,ro][,nodelete][,ser=<serial>][,eui64=<n>]
 -s <slot>,nvme,mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>][,ser=<serial>][,eui64=<n>]
 ```
 
 The second form puts the namespace on a MantaBlock volume, with 4 KiB blocks and no write cache when the engine's writes are durable. It is parsed strictly; see [cli.md](cli.md#nvme-on-a-mantablock-volume). The rest of this section is about the first form.
 
-For a file or a zvol, only `ro`, `ser=` and `eui64=` have an effect.
-`sectorsize=`, `num-queues=` and `nodelete` parse and are ignored. The
+For a file or a zvol, options include `ro`, `nodelete`, `ser=` and `eui64=`.
+`sectorsize=` and `num-queues=` parse and are ignored. The
 namespace has 512-byte logical blocks and a volatile write cache.
 
 - Reports NVMe 1.4, as C bhyve does. One namespace (NSID 1). The default
@@ -310,9 +310,12 @@ namespace has 512-byte logical blocks and a volatile write cache.
   100% spare) and Firmware Slot. Other log pages return Invalid Log
   Page. The temperature thresholds read 343 K, as in C bhyve. Set
   Features Temperature Threshold is accepted and not kept.
-- I/O commands: READ, WRITE, FLUSH. A host file is offered no Dataset
-  Management or Write Zeroes, and `ONCS` is 0. The MantaBlock form
-  offers both when its engine zeroes. There is no Compare.
+- READ, WRITE and FLUSH are supported. On SmartOS a writable ZFS file
+  or raw zvol with unmap support also offers Dataset Management deallocate
+  (`ONCS=0x04`). The controller makes no readback promise (`DLFEAT=0`).
+  With `nodelete`, `ro` or an unsupported store, `ONCS=0`. Only MantaBlock
+  with engine zeroing offers both deallocate and Write Zeroes
+  (`ONCS=0x0c`, `DLFEAT=0x09`). There is no Compare.
 - A read-only namespace is the tested way to give installation media to
   a UEFI guest.
 - A completion that finds the guest completion queue full is held, not
@@ -954,7 +957,7 @@ These parse and have no effect:
 |---|---|
 | `-o <key>`, except `hotplug.maxmem`, `hotplug.memslot` and `memory.use_reservoir` | Ignored. `-o` is a key space that vmadm also uses. A misspelled `hotplug.` key is an error |
 | `-A` | Ignored. ACPI tables are always built |
-| `nvme,...,sectorsize=N`, `num-queues=N`, `nodelete` | Ignored. NVMe blocks are 512 bytes |
+| `nvme,...,sectorsize=N`, `num-queues=N` | Ignored. NVMe blocks are 512 bytes |
 | `virtio-blk,...,<unknown option>` | Ignored |
 | `fbuf,...,vga=off` | Ignored. Other `vga=` values are errors |
 | `xhci,<anything>` | The config is not read |

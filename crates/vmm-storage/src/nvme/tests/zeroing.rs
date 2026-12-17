@@ -11,7 +11,7 @@ const E512: NvmeConfig = NvmeConfig {
     lba_size: LbaSize::B512,
     volatile_write_cache: false,
     msi_policy: MsiPolicy::PerBatch,
-    deallocate: true,
+    deallocation: Deallocation::Zeroing,
     hints: Some(NsHints {
         physical_bytes: 4096,
         optimal_write_bytes: 32 * 4096,
@@ -140,7 +140,7 @@ fn ranges_past_the_end_and_unoffered_commands_are_refused() {
 
     // A backend that does not take them is not offered them.
     let plain = NvmeConfig {
-        deallocate: false,
+        deallocation: Deallocation::Disabled,
         ..E512
     };
     let (h, manual) = setup(plain);
@@ -160,29 +160,92 @@ fn ranges_past_the_end_and_unoffered_commands_are_refused() {
 #[test]
 fn a_512e_namespace_reports_its_physical_block_and_oncs() {
     let (mut h, _manual) = setup(E512);
-    let ns = {
-        let cqe = h.admin(Sqe {
-            opcode: ADMIN_OPC_IDENTIFY,
-            nsid: 1,
-            prp1: 0x20000,
-            cdw10: u32::from(IDENTIFY_CNS_NAMESPACE),
-            ..Sqe::default()
-        });
-        assert_eq!(cqe.status(), Status::SUCCESS);
-        h.read_guest(0x20000, PAGE_SIZE)
-    };
+    let ns = namespace::identify(&mut h, IDENTIFY_CNS_NAMESPACE);
     assert_eq!((ns[24], ns[33]), (0x12, 0x09));
     assert_eq!(u16::from_le_bytes([ns[36], ns[37]]), 7, "NAWUPF");
     assert_eq!(u16::from_le_bytes([ns[64], ns[65]]), 7, "NPWG");
-    let cqe = h.admin(Sqe {
-        opcode: ADMIN_OPC_IDENTIFY,
-        nsid: 0,
-        prp1: 0x20000,
-        cdw10: u32::from(IDENTIFY_CNS_CONTROLLER),
-        ..Sqe::default()
-    });
-    assert_eq!(cqe.status(), Status::SUCCESS);
-    let ctrl = h.read_guest(0x20000, PAGE_SIZE);
+    let ctrl = namespace::identify(&mut h, IDENTIFY_CNS_CONTROLLER);
     assert_eq!(u16::from_le_bytes([ctrl[520], ctrl[521]]), 0x0c, "ONCS");
     assert_eq!(ctrl[525], 0, "VWC");
+}
+
+#[test]
+fn discard_only_does_not_offer_write_zeroes_or_promise_readback() {
+    let (mut h, manual) = setup(NvmeConfig {
+        deallocation: Deallocation::Discard,
+        ..E512
+    });
+    let ctrl = namespace::identify(&mut h, IDENTIFY_CNS_CONTROLLER);
+    assert_eq!(u16::from_le_bytes([ctrl[520], ctrl[521]]), ONCS_DSM);
+    let ns = namespace::identify(&mut h, IDENTIFY_CNS_NAMESPACE);
+    assert_eq!(ns[33], 0);
+    let mut tail = 0;
+    submit_on(&h, 1, SQ1, &mut tail, write_zeroes(1, 1, true), 1);
+    assert_eq!(
+        h.wait_cqe(CQ1, 0, true).status(),
+        Status::of(SC_INVALID_OPCODE | SC_DNR)
+    );
+    assert!(manual.submitted_queues().is_empty());
+    put_ranges(&h, &[(1, 3), (2, 2)]);
+    submit_on(&h, 1, SQ1, &mut tail, dsm(2, true), 2);
+    let req = manual.take().pop().expect("DSM request");
+    assert_eq!(req.zero_ranges(), &[(512, 1536), (1024, 1024)]);
+    manual.sink().complete(&[(req.id(), BlockStatus::Success)]);
+    assert_eq!(h.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
+}
+
+fn discard_pool() -> (Harness, Arc<TestBackend>) {
+    let disk = backing_disk();
+    let backend = TestBackend::new(Arc::clone(&disk));
+    let log = slog::Logger::root(slog::Discard, slog::o!());
+    let factory = WorkerPool::factory(disk, backend.clone(), log).unwrap();
+    let mut h = Harness::from_factory(
+        factory,
+        false,
+        FENCE_BUDGETS,
+        NvmeConfig {
+            deallocation: Deallocation::Discard,
+            ..NvmeConfig::default()
+        },
+    )
+    .unwrap();
+    h.enable();
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+    put_ranges(&h, &[(1, 1)]);
+    (h, backend)
+}
+
+#[test]
+fn discard_reports_a_backend_failure() {
+    let (h, backend) = discard_pool();
+    backend.disk.file().set_len(512).unwrap();
+    submit_on(&h, 1, SQ1, &mut 0, dsm(1, true), 1);
+    assert_eq!(
+        h.wait_cqe(CQ1, 0, true).status(),
+        Status::of(SC_INTERNAL_ERROR)
+    );
+    assert_eq!(backend.started(), 1);
+}
+
+#[test]
+fn reset_drains_an_admitted_discard() {
+    let (h, backend) = discard_pool();
+    let hold = backend.hold_scope();
+    submit_on(&h, 1, SQ1, &mut 0, dsm(1, true), 1);
+    backend.wait_in_flight(1);
+    let ctrl = Arc::clone(&h.ctrl);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let start = Instant::now();
+            while ctrl.drain_count() == 0 && start.elapsed() < WAIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let waiting = ctrl.drain_count() != 0;
+            drop(hold);
+            assert!(waiting);
+        });
+        h.reg_write32(REG_CC, 0);
+        assert_eq!(backend.in_flight(), 0);
+    });
+    assert_eq!(h.csts() & CSTS_RDY, 0);
 }

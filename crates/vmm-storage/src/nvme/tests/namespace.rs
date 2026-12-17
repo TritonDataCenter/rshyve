@@ -12,11 +12,11 @@ const NO_CACHE_4K: NvmeConfig = NvmeConfig {
     lba_size: LbaSize::B4096,
     volatile_write_cache: false,
     msi_policy: MsiPolicy::PerBatch,
-    deallocate: false,
+    deallocation: Deallocation::Disabled,
     hints: None,
 };
 
-fn identify(h: &mut Harness, cns: u8) -> Vec<u8> {
+pub(super) fn identify(h: &mut Harness, cns: u8) -> Vec<u8> {
     let cqe = h.admin(Sqe {
         opcode: ADMIN_OPC_IDENTIFY,
         nsid: 1,

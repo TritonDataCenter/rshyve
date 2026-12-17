@@ -51,8 +51,8 @@ pub enum BlockOp {
         fua: bool,
     },
     Flush,
-    /// Dataset Management with deallocate: the ranges may be freed, and
-    /// read as zeros after.
+    /// Dataset Management with deallocate. Readback is guaranteed only
+    /// for stores advertising zeroing in Identify Namespace.
     Deallocate,
     /// The blocks read as zeros after; `deallocate` lets the store free
     /// them; `fua`: the zeros must be durable before it completes.
@@ -63,7 +63,7 @@ pub enum BlockOp {
 }
 
 impl BlockOp {
-    /// True for an op that zeroes ranges and moves no data.
+    /// True for a range operation that moves no data.
     pub fn is_zeroing(self) -> bool {
         matches!(self, Self::Deallocate | Self::WriteZeroes { .. })
     }
@@ -112,7 +112,7 @@ pub struct BlockRequest {
     pub(super) blocks: u32,
     pub(super) byte_offset: u64,
     pub(super) data: GuestData,
-    /// For a zeroing op: the byte ranges, as offset and length.
+    /// For a range op: the byte ranges, as offset and length.
     pub(super) zero: Vec<(u64, u64)>,
 }
 
@@ -144,7 +144,7 @@ impl BlockRequest {
         &self.data
     }
 
-    /// The byte ranges a zeroing op names, each inside the namespace and
+    /// The byte ranges a range op names, each inside the namespace and
     /// not empty; none for any other op.
     pub fn zero_ranges(&self) -> &[(u64, u64)] {
         &self.zero

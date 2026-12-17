@@ -310,7 +310,7 @@ fn parse_and_create_pci_device(
                 )
                 .with_context(|| format!("failed to open disk: {path}"))?;
                 let nvme = vmm_storage::nvme::NvmeController::with_disk(
-                    disk,
+                    disk.with_nodelete(blk_opts.nodelete),
                     nvme_identity(nvme_name, bdf, &ident),
                     Arc::clone(physmap),
                     Arc::clone(vmm_hdl),

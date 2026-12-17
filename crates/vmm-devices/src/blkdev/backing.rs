@@ -149,6 +149,12 @@ impl BackingDisk {
         self.can_discard
     }
 
+    /// Apply the disk's nodelete policy before publishing capabilities.
+    pub fn with_nodelete(mut self, nodelete: bool) -> Self {
+        self.can_discard &= !nodelete;
+        self
+    }
+
     pub fn is_attached(&self) -> bool {
         self.disk.get().is_some()
     }

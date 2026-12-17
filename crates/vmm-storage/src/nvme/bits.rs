@@ -431,7 +431,7 @@ pub fn build_identify_namespace(
     block_size: u32,
     read_only: bool,
     hints: Option<NsHints>,
-    deallocate: bool,
+    zeroes_deac: bool,
     nguid: [u8; 16],
     eui64: [u8; 8],
 ) -> [u8; IDENT_NS_SIZE] {
@@ -462,7 +462,7 @@ pub fn build_identify_namespace(
     let lbads = block_size.trailing_zeros() as u8; // e.g., 512 → 9, 4096 → 12
     data[128..132].copy_from_slice(&(u32::from(lbads) << 16).to_le_bytes());
 
-    if deallocate {
+    if zeroes_deac {
         data[33] = DLFEAT_ZEROES_DEAC;
     }
 

@@ -27,6 +27,9 @@ pub trait IoBackend: Send + Sync + 'static {
     fn read_at(&self, iov: &GuestIoVec, offset: u64) -> io::Result<usize>;
     fn write_at(&self, iov: &GuestIoVec, offset: u64) -> io::Result<usize>;
     fn sync(&self) -> io::Result<()>;
+    fn discard(&self, _ranges: &[(u64, u64)]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Whether a write is durable when `write_at` returns.
     fn durable_writes(&self) -> bool {
@@ -45,6 +48,10 @@ impl IoBackend for DiskSync {
 
     fn sync(&self) -> io::Result<()> {
         DiskSync::sync(self)
+    }
+
+    fn discard(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        DiskSync::discard(self, ranges)
     }
 }
 
@@ -336,12 +343,18 @@ impl NvmeController {
         if cmd.nsid != 1 {
             return Err(SC_INVALID_NS | SC_DNR);
         }
-        let zeroing = matches!(cmd.opcode, NVM_OPC_DSM | NVM_OPC_WRITE_ZEROES);
-        if zeroing && !self.config.deallocate {
-            return Err(SC_INVALID_OPCODE | SC_DNR);
-        }
-        if zeroing && self.read_only {
-            return Err(SC_WRITE_TO_RO_RANGE | SC_DNR);
+        let required = match cmd.opcode {
+            NVM_OPC_DSM => ONCS_DSM,
+            NVM_OPC_WRITE_ZEROES => ONCS_WRITE_ZEROES,
+            _ => 0,
+        };
+        if required != 0 {
+            if self.config.deallocation.oncs() & required == 0 {
+                return Err(SC_INVALID_OPCODE | SC_DNR);
+            }
+            if self.read_only {
+                return Err(SC_WRITE_TO_RO_RANGE | SC_DNR);
+            }
         }
         if cmd.opcode == NVM_OPC_DSM {
             return self.check_dsm(cmd, mem);

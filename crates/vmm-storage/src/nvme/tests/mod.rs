@@ -25,8 +25,8 @@ use super::bits::*;
 use super::pool::WorkerPool;
 use super::queues::NvmeState;
 use super::{
-    FenceBudgets, LbaSize, MsiPolicy, NvmeConfig, NvmeController, NvmeIdentity,
-    NvmeParts, FENCE_BUDGETS,
+    Deallocation, FenceBudgets, LbaSize, MsiPolicy, NvmeConfig, NvmeController,
+    NvmeIdentity, NvmeParts, FENCE_BUDGETS,
 };
 
 mod admin;
@@ -300,6 +300,13 @@ impl super::io::IoBackend for TestBackend {
     ) -> std::io::Result<usize> {
         self.enter();
         let done = iov.write_to(self.disk.file(), offset);
+        self.leave();
+        done
+    }
+
+    fn discard(&self, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+        self.enter();
+        let done = self.disk.discard(ranges);
         self.leave();
         done
     }
