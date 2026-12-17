@@ -26,7 +26,7 @@
 
 set -euo pipefail
 
-IMAGE="${1:-alpine:3.21}"
+IMAGE="${1:-alpine@sha256:ce64758a109eb420d874a118f87920e625e12d3634e03b4a5573fd9f6e5d3507}" # 3.21, as kernel/build.sh
 HOST="${VMM_FIREHYVE_HOST:?set VMM_FIREHYVE_HOST to user@host of your illumos test node}"
 KEY="${VMM_FIREHYVE_KEY:?set VMM_FIREHYVE_KEY to the SSH key for that node}"
 DIR="${VMM_FIREHYVE_DIR:-/var/tmp/virtiofs-test}"
