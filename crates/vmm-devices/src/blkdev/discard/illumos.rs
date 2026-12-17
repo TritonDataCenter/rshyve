@@ -2,53 +2,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::super::{DiskOps, Dkioc, DKIOC};
-use super::Discard;
+use super::super::DKIOC;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
-use std::sync::Arc;
 
-const DKIOC_CANFREE: i32 = DKIOC | 60;
 const DKIOCFREE: i32 = DKIOC | 50;
 
-pub(in crate::blkdev) fn probe(file: &Arc<File>) -> Option<Discard> {
-    let kind = file.metadata().ok()?.file_type();
-    if kind.is_file() {
-        // F_FREESP has no non-destructive capability query.
-        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: fstatvfs fills stat on success.
-        if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // SAFETY: fstatvfs succeeded above.
-        let stat = unsafe { stat.assume_init() };
-        return stat
-            .f_basetype
-            .map(|b| b as u8)
-            .starts_with(b"zfs\0")
-            .then_some(freesp);
+pub(super) fn is_zfs(file: &File) -> io::Result<bool> {
+    // F_FREESP has no non-destructive capability query.
+    if !file.metadata()?.is_file() {
+        return Ok(false);
     }
-    if !kind.is_char_device()
-        || Dkioc(Arc::clone(file)).drive_name().ok()? != "zvol"
-    {
-        return None;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: fstatvfs fills stat on success.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let mut enabled = 0i32;
-    // SAFETY: DKIOC_CANFREE copies out one int.
-    unsafe {
-        vmm_api_common::ioctl(
-            file.as_raw_fd(),
-            DKIOC_CANFREE,
-            std::ptr::from_mut(&mut enabled).cast(),
-        )
-    }
-    .ok()?;
-    (enabled != 0).then_some(unmap)
+    // SAFETY: fstatvfs succeeded above.
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.f_basetype.map(|b| b as u8).starts_with(b"zfs\0"))
 }
 
-fn freesp(file: &File, start: u64, len: u64) -> io::Result<()> {
+pub(super) fn freesp(file: &File, start: u64, len: u64) -> io::Result<()> {
     // SAFETY: flock consists entirely of integer fields. The range
     // fits off_t and is nonempty after validation in apply.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
@@ -74,7 +50,14 @@ struct FreeList {
     len: u64,
 }
 
-fn unmap(file: &File, start: u64, len: u64) -> io::Result<()> {
+const _: () = {
+    assert!(size_of::<FreeList>() == 40);
+    assert!(std::mem::offset_of!(FreeList, num_exts) == 8);
+    assert!(std::mem::offset_of!(FreeList, start) == 24);
+    assert!(std::mem::offset_of!(FreeList, len) == 32);
+};
+
+pub(super) fn unmap(file: &File, start: u64, len: u64) -> io::Result<()> {
     let mut list = FreeList {
         flags: 0,
         num_exts: 1,

@@ -45,7 +45,8 @@ fn image(dir: &Path) -> PathBuf {
 
 fn destination(path: &Path) -> Harness {
     let log = slog::Logger::root(slog::Discard, slog::o!());
-    let disk = BackingDisk::deferred(path, false, &log).expect("probe");
+    let disk =
+        BackingDisk::deferred(path, Default::default(), &log).expect("probe");
     Harness::from_factory(
         LateFile::factory(disk, log),
         false,

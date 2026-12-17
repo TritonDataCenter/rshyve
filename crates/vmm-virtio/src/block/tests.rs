@@ -43,7 +43,7 @@ fn disk(file: File) -> Arc<DiskSync> {
     Arc::new(
         DiskSync::new(
             Arc::new(file),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify backing file"),
@@ -53,7 +53,7 @@ fn disk(file: File) -> Arc<DiskSync> {
 /// The store a worker serves, open from the start.
 fn worker_disk(disk: Arc<DiskSync>) -> Arc<BackingDisk> {
     let log = slog::Logger::root(slog::Discard, slog::o!());
-    Arc::new(BackingDisk::from_disk(disk, false, &log).expect("an open disk"))
+    Arc::new(BackingDisk::from_disk(disk, &log).expect("an open disk"))
 }
 
 /// A worker context wired to `physmap`, with a fresh session.
@@ -116,8 +116,8 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
 #[test]
 fn default_opts() {
     let opts = VirtioBlockOpts::default();
-    assert!(!opts.read_only);
-    assert!(!opts.nodelete);
+    assert!(!opts.disk.read_only);
+    assert!(!opts.disk.nodelete);
     assert_eq!(opts.sector_size, 512);
 }
 
@@ -448,7 +448,10 @@ fn device_features_includes_ro_for_readonly() {
     tmpfile.flush().expect("flush");
     let physmap = Arc::new(PhysMap::new());
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(tmpfile, &opts, physmap, 1).unwrap();
@@ -740,8 +743,10 @@ fn dwz_harness(case: &DwzCase<'_>) -> DwzHarness {
     let backing = file.try_clone().expect("clone backing file");
 
     let opts = VirtioBlockOpts {
-        read_only: case.read_only,
-        nodelete: case.nodelete,
+        disk: DiskOptions {
+            read_only: case.read_only,
+            nodelete: case.nodelete,
+        },
         ..Default::default()
     };
     let block = VirtioBlock::new(file, &opts, Arc::clone(&physmap), 1)
@@ -1016,7 +1021,10 @@ fn nodelete_disk_advertises_write_zeroes_only() {
     let file = tempfile::tempfile().expect("create tempfile");
     file.set_len(512 * 1024).expect("set file length");
     let opts = VirtioBlockOpts {
-        nodelete: true,
+        disk: DiskOptions {
+            nodelete: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
@@ -1070,7 +1078,10 @@ fn read_only_disk_publishes_no_discard_limits() {
     let file = tempfile::tempfile().expect("create tempfile");
     file.set_len(512 * 1024).expect("set file length");
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
@@ -1135,10 +1146,13 @@ fn a_destination_disk_opens_at_the_attach_and_a_failed_open_retries() {
     std::fs::write(&path, vec![0u8; 8192]).expect("write the image");
     let log = slog::Logger::root(slog::Discard, slog::o!());
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..VirtioBlockOpts::default()
     };
-    let disk = BackingDisk::deferred(&path, true, &log).expect("probe");
+    let disk = BackingDisk::deferred(&path, opts.disk, &log).expect("probe");
     let id = BlockId::bhyve(None, &path);
     let block =
         VirtioBlock::with_disk(disk, &opts, id, Arc::new(PhysMap::new()), 1)

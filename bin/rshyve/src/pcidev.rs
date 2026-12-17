@@ -304,13 +304,13 @@ fn parse_and_create_pci_device(
                 // an open zvol refuses the last zfs increment as busy.
                 let disk = vmm_devices::blkdev::BackingDisk::new(
                     std::path::Path::new(path),
-                    blk_opts.read_only,
+                    blk_opts,
                     is_migrate_dest,
                     &disk_log,
                 )
                 .with_context(|| format!("failed to open disk: {path}"))?;
                 let nvme = vmm_storage::nvme::NvmeController::with_disk(
-                    disk.with_nodelete(blk_opts.nodelete),
+                    disk,
                     nvme_identity(nvme_name, bdf, &ident),
                     Arc::clone(physmap),
                     Arc::clone(vmm_hdl),

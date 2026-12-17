@@ -22,6 +22,14 @@ use std::sync::Arc;
 mod backing;
 mod discard;
 pub use backing::BackingDisk;
+use discard::DiscardMode;
+
+/// Access policy shared by file and zvol devices.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskOptions {
+    pub read_only: bool,
+    pub nodelete: bool,
+}
 
 #[cfg(target_os = "illumos")]
 const DKIOC: libc::c_int = 0x04 << 8; // 0x0400
@@ -34,11 +42,57 @@ const DKIOCSETWCE: libc::c_int = DKIOC | 37; // 0x0425
 #[cfg(target_os = "illumos")]
 const DKIOCFLUSHWRITECACHE: libc::c_int = DKIOC | 34; // 0x0422
 
-/// The disk ioctls the flush policy rests on, so tests can inject results.
+#[cfg(any(target_os = "illumos", test))]
+#[derive(Clone, Copy)]
+enum StoreKind {
+    ReadOnly,
+    File,
+    Zvol,
+    Device,
+}
+
+#[cfg(any(target_os = "illumos", test))]
+impl StoreKind {
+    fn inspect(
+        file: &File,
+        mode: u32,
+        options: DiskOptions,
+        ops: &dyn DiskOps,
+        log: &slog::Logger,
+    ) -> (Self, DiscardMode) {
+        let kind = Self::classify(mode, options, ops, log);
+        (kind, DiscardMode::probe(kind, options, file, ops, log))
+    }
+
+    fn classify(
+        mode: u32,
+        options: DiskOptions,
+        ops: &dyn DiskOps,
+        log: &slog::Logger,
+    ) -> Self {
+        if options.read_only {
+            return Self::ReadOnly;
+        }
+        if mode & ifmt::MASK != ifmt::CHR {
+            return Self::File;
+        }
+        match ops.drive_name() {
+            Ok(name) if name == "zvol" => Self::Zvol,
+            Err(e) if !unsupported(&e) => {
+                slog::warn!(log, "could not identify disk driver"; "error" => %e);
+                Self::Device
+            }
+            _ => Self::Device,
+        }
+    }
+}
+
+/// Disk controls used to select flush and discard policies.
 #[cfg(any(target_os = "illumos", test))]
 pub(crate) trait DiskOps: Send + Sync {
     /// The drive name from DKIOCINFO (`dki_dname`).
     fn drive_name(&self) -> io::Result<String>;
+    fn can_free(&self) -> io::Result<bool>;
     fn flush(&self) -> io::Result<()>;
     fn get_wce(&self) -> io::Result<bool>;
     fn set_wce(&self, on: bool) -> io::Result<()>;
@@ -61,6 +115,7 @@ pub fn open_disk(path: &Path, read_only: bool) -> io::Result<File> {
 pub struct DiskSync {
     file: Arc<File>,
     mode: Mode,
+    discard: DiscardMode,
 }
 
 enum Mode {
@@ -81,18 +136,19 @@ impl DiskSync {
     /// zvol write cache changes go to `log`.
     pub fn new(
         file: Arc<File>,
-        read_only: bool,
+        options: DiskOptions,
         log: &slog::Logger,
     ) -> io::Result<Self> {
         let st_mode = file.metadata()?.mode();
         #[cfg(target_os = "illumos")]
         {
             let ops = Arc::new(Dkioc(Arc::clone(&file)));
-            Self::build(file, st_mode, read_only, ops, log)
+            Self::build(file, st_mode, options, ops, log)
         }
         #[cfg(not(target_os = "illumos"))]
         {
             let _ = log;
+            let read_only = options.read_only;
             check_not_block(st_mode, read_only, None)?;
             let mode = if read_only {
                 Mode::ReadOnly
@@ -102,11 +158,16 @@ impl DiskSync {
                     return Ok(Self {
                         file,
                         mode: Mode::DiskFlush,
+                        discard: DiscardMode::Disabled,
                     });
                 }
                 Mode::Fsync
             };
-            Ok(Self { file, mode })
+            Ok(Self {
+                file,
+                mode,
+                discard: DiscardMode::Disabled,
+            })
         }
     }
 
@@ -114,19 +175,28 @@ impl DiskSync {
     fn build(
         file: Arc<File>,
         st_mode: u32,
-        read_only: bool,
+        options: DiskOptions,
         ops: Arc<dyn DiskOps>,
         log: &slog::Logger,
     ) -> io::Result<Self> {
-        check_not_block(st_mode, read_only, None)?;
-        let mode = if read_only {
-            Mode::ReadOnly
-        } else if st_mode & ifmt::MASK == ifmt::CHR {
-            Mode::Device(Device::open(ops, log)?)
-        } else {
-            Mode::Fsync
+        check_not_block(st_mode, options.read_only, None)?;
+        let (kind, discard) =
+            StoreKind::inspect(&file, st_mode, options, ops.as_ref(), log);
+        let mode = match kind {
+            StoreKind::ReadOnly => Mode::ReadOnly,
+            StoreKind::Zvol => {
+                Mode::Device(Device::open_zvol(ops, log.clone()))
+            }
+            StoreKind::Device => {
+                Mode::Device(Device::open_disk(ops, log.clone())?)
+            }
+            StoreKind::File => Mode::Fsync,
         };
-        Ok(Self { file, mode })
+        Ok(Self {
+            file,
+            mode,
+            discard,
+        })
     }
 
     pub fn file(&self) -> &Arc<File> {
@@ -276,14 +346,6 @@ struct Device {
 
 #[cfg(any(target_os = "illumos", test))]
 impl Device {
-    fn open(ops: Arc<dyn DiskOps>, log: &slog::Logger) -> io::Result<Self> {
-        let log = log.clone();
-        if ops.drive_name().is_ok_and(|n| n == "zvol") {
-            return Ok(Self::open_zvol(ops, log));
-        }
-        Self::open_disk(ops, log)
-    }
-
     /// Best effort writeback. Another open of this zvol may restore
     /// write-through under us or leave writeback on after us; either is
     /// safe because a zvol flush always commits the ZIL.
@@ -439,6 +501,10 @@ impl DiskOps for Dkioc {
         Ok(dname(&info.dki_dname.map(|c| c as u8)))
     }
 
+    fn can_free(&self) -> io::Result<bool> {
+        dkioc_can_free(self.0.as_fd())
+    }
+
     fn flush(&self) -> io::Result<()> {
         // SAFETY: a null argument asks for a synchronous flush; the
         // kernel reads nothing through it.
@@ -454,13 +520,13 @@ impl DiskOps for Dkioc {
 
     fn get_wce(&self) -> io::Result<bool> {
         let mut v: libc::c_int = 0;
-        dkioc_wce(self.0.as_fd(), DKIOCGETWCE, &mut v)?;
+        dkioc_int(self.0.as_fd(), DKIOCGETWCE, &mut v)?;
         Ok(v != 0)
     }
 
     fn set_wce(&self, on: bool) -> io::Result<()> {
         let mut v = libc::c_int::from(on);
-        dkioc_wce(self.0.as_fd(), DKIOCSETWCE, &mut v)
+        dkioc_int(self.0.as_fd(), DKIOCSETWCE, &mut v)
     }
 }
 
@@ -491,13 +557,21 @@ struct DkCinfo {
 const _: () = assert!(size_of::<DkCinfo>() == 68);
 
 #[cfg(target_os = "illumos")]
-fn dkioc_wce(
+fn dkioc_can_free(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    const DKIOC_CANFREE: libc::c_int = DKIOC | 60;
+    let mut enabled = 0;
+    dkioc_int(fd, DKIOC_CANFREE, &mut enabled)?;
+    Ok(enabled != 0)
+}
+
+#[cfg(target_os = "illumos")]
+fn dkioc_int(
     fd: BorrowedFd<'_>,
     cmd: libc::c_int,
     v: &mut libc::c_int,
 ) -> io::Result<()> {
-    // SAFETY: `v` lives through the call and is the size
-    // DKIOC{GET,SET}WCE reads and writes.
+    // SAFETY: `v` lives through the call and is the native int
+    // used by DKIOC{GET,SET}WCE and DKIOC_CANFREE.
     unsafe {
         vmm_api_common::ioctl(fd.as_raw_fd(), cmd, std::ptr::from_mut(v).cast())
     }?;

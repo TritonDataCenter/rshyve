@@ -44,7 +44,7 @@ use vmm_core::hdl::VmmHdl;
 use vmm_core::mem::PhysMap;
 use vmm_core::mmio::MmioBus;
 
-use vmm_devices::blkdev::{BackingDisk, DiskSync};
+use vmm_devices::blkdev::{BackingDisk, DiskOptions, DiskSync};
 use vmm_devices::lifecycle::{
     BackingAttach, DeviceStateError, Indicator, NvmeMigrateBackend,
 };
@@ -210,9 +210,16 @@ impl NvmeController {
     ) -> anyhow::Result<Arc<Self>> {
         // Turns a zvol's write cache on before any I/O, so first writes
         // already hit the fast path.
-        let disk = DiskSync::new(Arc::new(file), read_only, &log)?;
+        let disk = DiskSync::new(
+            Arc::new(file),
+            DiskOptions {
+                read_only,
+                ..Default::default()
+            },
+            &log,
+        )?;
         Self::with_disk(
-            BackingDisk::from_disk(Arc::new(disk), read_only, &log)?,
+            BackingDisk::from_disk(Arc::new(disk), &log)?,
             identity,
             physmap,
             hdl,

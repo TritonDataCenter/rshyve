@@ -26,7 +26,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use vmm_devices::blkdev::{BackingDisk, DiskSync};
+use vmm_devices::blkdev::{BackingDisk, DiskOptions, DiskSync};
 use vmm_devices::lifecycle::{
     BackingAttach, BlockMigrateState, DeviceStateError, Indicator,
     VirtioDeviceMigrateState, BLOCK_KIND,
@@ -99,8 +99,7 @@ struct VirtioBlkReqHdr {
 
 #[derive(Debug, Clone)]
 pub struct VirtioBlockOpts {
-    pub read_only: bool,
-    pub nodelete: bool,
+    pub disk: DiskOptions,
     pub sector_size: u32,
     /// Number of virtqueues. `None` means "caller decides" (typically
     /// `min(num_vcpus, 4)`). Capped at 8: a zvol has one SPA sync
@@ -114,8 +113,7 @@ pub struct VirtioBlockOpts {
 impl Default for VirtioBlockOpts {
     fn default() -> Self {
         Self {
-            read_only: false,
-            nodelete: false,
+            disk: DiskOptions::default(),
             sector_size: 512,
             num_queues: None,
             serial: None,
@@ -286,8 +284,8 @@ impl VirtioBlock {
     ) -> std::io::Result<Self> {
         // Turns a zvol's write cache on before any I/O, so first guest
         // writes already hit the fast path.
-        let disk = DiskSync::new(Arc::new(file), opts.read_only, log)?;
-        let disk = BackingDisk::from_disk(Arc::new(disk), opts.read_only, log)?;
+        let disk = DiskSync::new(Arc::new(file), opts.disk, log)?;
+        let disk = BackingDisk::from_disk(Arc::new(disk), log)?;
         let id =
             BlockId::bhyve(opts.serial.as_deref(), std::path::Path::new(""));
         Self::build(
@@ -324,8 +322,16 @@ impl VirtioBlock {
         // sector in the same units. `sector_size` is the logical block
         // size the guest is told to align to, not the unit of either.
         let capacity = disk.capacity() / bits::SECTOR_SIZE;
-        let read_only = opts.read_only;
-        let disk = Arc::new(disk.with_nodelete(opts.nodelete));
+        let read_only = disk.read_only();
+        if opts.disk.read_only != read_only
+            || (opts.disk.nodelete && disk.can_discard())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "virtio-blk options disagree with backing disk policy",
+            ));
+        }
+        let disk = Arc::new(disk);
 
         let limits = DiskLimits {
             capacity,
@@ -386,7 +392,7 @@ impl VirtioBlock {
         Ok(Self {
             capacity,
             sector_size: opts.sector_size,
-            read_only: opts.read_only,
+            read_only,
             can_discard: limits.can_discard,
             num_queues,
             id: Mutex::new(id),

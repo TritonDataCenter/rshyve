@@ -154,7 +154,7 @@ fn backing_disk() -> Arc<DiskSync> {
     Arc::new(
         DiskSync::new(
             Arc::new(backing_file()),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify"),

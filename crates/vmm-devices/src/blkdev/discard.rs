@@ -4,44 +4,91 @@
 
 //! Reclaim complete guest sectors without changing adjacent data.
 
-use super::{store_len, DiskSync, Mode};
+use super::DiskSync;
+#[cfg(any(target_os = "illumos", test))]
+use super::{unsupported, DiskOps, DiskOptions, StoreKind};
 use std::io;
 
 #[cfg(target_os = "illumos")]
 mod illumos;
-#[cfg(target_os = "illumos")]
-pub(super) use illumos::probe;
 
-#[cfg(not(target_os = "illumos"))]
-pub(super) fn probe(_: &std::sync::Arc<std::fs::File>) -> Option<Discard> {
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscardMode {
+    Disabled,
+    #[cfg(target_os = "illumos")]
+    ZfsFile,
+    #[cfg(any(target_os = "illumos", test))]
+    Zvol,
 }
 
-type Discard = fn(&std::fs::File, u64, u64) -> io::Result<()>;
+#[cfg(any(target_os = "illumos", test))]
+impl DiscardMode {
+    pub(super) fn probe(
+        kind: StoreKind,
+        options: DiskOptions,
+        _file: &std::fs::File,
+        ops: &dyn DiskOps,
+        log: &slog::Logger,
+    ) -> Self {
+        if options.nodelete {
+            return Self::Disabled;
+        }
+        let (mode, result) = match kind {
+            StoreKind::Zvol => (Self::Zvol, ops.can_free()),
+            #[cfg(target_os = "illumos")]
+            StoreKind::File => (Self::ZfsFile, illumos::is_zfs(_file)),
+            _ => return Self::Disabled,
+        };
+        match result {
+            Ok(true) => mode,
+            Err(e) if !unsupported(&e) => {
+                slog::warn!(log, "could not probe disk discard support"; "error" => %e);
+                Self::Disabled
+            }
+            _ => Self::Disabled,
+        }
+    }
+}
 
 impl DiskSync {
-    fn discard_op(&self) -> Option<Discard> {
-        if matches!(self.mode, Mode::ReadOnly) {
-            return None;
-        }
-        probe(self.file())
-    }
-
     /// Whether this writable disk supports freeing byte ranges.
     pub fn can_discard(&self) -> bool {
-        self.discard_op().is_some()
+        self.discard != DiscardMode::Disabled
     }
 
     /// Free (byte offset, byte length) pairs. A backend failure can leave
     /// preceding ranges freed. Invalid input changes nothing.
     pub fn discard(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
-        let free = self.discard_op().ok_or(io::ErrorKind::Unsupported)?;
-        apply(ranges, store_len(self.file())?, |offset, len| {
-            free(self.file(), offset, len)
-        })
+        #[cfg(target_os = "illumos")]
+        {
+            let free = match self.discard {
+                DiscardMode::ZfsFile => illumos::freesp,
+                DiscardMode::Zvol => {
+                    use std::os::fd::AsFd;
+                    // zvol can disable unmap at runtime. DKIOCFREE then silently succeeds.
+                    if !super::dkioc_can_free(self.file().as_fd())? {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    illumos::unmap
+                }
+                DiscardMode::Disabled => {
+                    return Err(io::ErrorKind::Unsupported.into())
+                }
+            };
+            // The backing length may have changed since open.
+            apply(ranges, super::store_len(self.file())?, |offset, len| {
+                free(self.file(), offset, len)
+            })
+        }
+        #[cfg(not(target_os = "illumos"))]
+        {
+            let _ = ranges;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 }
 
+#[cfg(any(target_os = "illumos", test))]
 fn apply(
     ranges: &[(u64, u64)],
     capacity: u64,
@@ -117,7 +164,15 @@ mod tests {
         let log = slog::Logger::root(slog::Discard, slog::o!());
         let file = std::sync::Arc::new(tempfile::tempfile().unwrap());
         file.set_len(512).unwrap();
-        let disk = DiskSync::new(file, true, &log).unwrap();
+        let disk = DiskSync::new(
+            file,
+            DiskOptions {
+                read_only: true,
+                ..Default::default()
+            },
+            &log,
+        )
+        .unwrap();
         assert!(!disk.can_discard());
         assert_eq!(
             disk.discard(&[(0, 512)]).unwrap_err().kind(),

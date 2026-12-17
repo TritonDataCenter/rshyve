@@ -80,10 +80,7 @@ pub fn virtio_blk(
 ) -> anyhow::Result<Arc<VirtioPciDevice<VirtioBlock>>> {
     let log = log.new(slog::o!("path" => path.display().to_string()));
     let disk = vmm_devices::blkdev::BackingDisk::new(
-        path,
-        opts.read_only,
-        defer_open,
-        &log,
+        path, opts.disk, defer_open, &log,
     )
     .with_context(|| format!("failed to open disk: {}", path.display()))?;
 

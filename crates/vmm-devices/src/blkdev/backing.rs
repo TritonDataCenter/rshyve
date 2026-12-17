@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{open_disk, store_len, DiskSync};
+use super::{open_disk, store_len, DiskOptions, DiskSync};
 
 const FIRST_BACKOFF: Duration = Duration::from_millis(20);
 const MAX_BACKOFF: Duration = Duration::from_millis(500);
@@ -38,14 +38,14 @@ impl BackingDisk {
     /// [`Self::open`].
     pub fn new(
         path: &Path,
-        read_only: bool,
+        options: DiskOptions,
         defer_open: bool,
         log: &slog::Logger,
     ) -> io::Result<Self> {
         if defer_open {
-            Self::deferred(path, read_only, log)
+            Self::deferred(path, options, log)
         } else {
-            Self::open(path, read_only, log)
+            Self::open(path, options, log)
         }
     }
 
@@ -53,45 +53,32 @@ impl BackingDisk {
     /// destination does.
     pub fn open(
         path: &Path,
-        read_only: bool,
+        options: DiskOptions,
         log: &slog::Logger,
     ) -> io::Result<Self> {
-        let file = open_disk(path, read_only)?;
+        let file = open_disk(path, options.read_only)?;
         let capacity = store_len(&file)?;
-        let disk = DiskSync::new(Arc::new(file), read_only, log)?;
-        Ok(Self::with_disk(
-            path,
-            read_only,
-            capacity,
-            Arc::new(disk),
-            log,
-        ))
+        let disk = DiskSync::new(Arc::new(file), options, log)?;
+        Ok(Self::with_disk(path, capacity, Arc::new(disk), log))
     }
 
     /// A store that is open already. For a caller that opened it itself.
     pub fn from_disk(
         disk: Arc<DiskSync>,
-        read_only: bool,
         log: &slog::Logger,
     ) -> io::Result<Self> {
         let capacity = store_len(disk.file())?;
-        Ok(Self::with_disk(
-            Path::new(""),
-            read_only,
-            capacity,
-            disk,
-            log,
-        ))
+        Ok(Self::with_disk(Path::new(""), capacity, disk, log))
     }
 
     fn with_disk(
         path: &Path,
-        read_only: bool,
         capacity: u64,
         disk: Arc<DiskSync>,
         log: &slog::Logger,
     ) -> Self {
-        let can_discard = !read_only && disk.can_discard();
+        let read_only = matches!(disk.mode, super::Mode::ReadOnly);
+        let can_discard = disk.can_discard();
         let slot = OnceLock::new();
         let _ = slot.set(disk);
         Self {
@@ -114,20 +101,34 @@ impl BackingDisk {
     /// fails here, before the source gives the guest up.
     pub fn deferred(
         path: &Path,
-        read_only: bool,
+        options: DiskOptions,
         log: &slog::Logger,
     ) -> io::Result<Self> {
         // open_disk also refuses a writable block node, which would
         // fail at the attach.
-        let probe = Arc::new(open_disk(path, read_only)?);
-        let can_discard = !read_only && super::discard::probe(&probe).is_some();
+        let probe = Arc::new(open_disk(path, options.read_only)?);
+        #[cfg(target_os = "illumos")]
+        let can_discard = {
+            use std::os::unix::fs::MetadataExt;
+            let ops = super::Dkioc(Arc::clone(&probe));
+            let (_, mode) = super::StoreKind::inspect(
+                &probe,
+                probe.metadata()?.mode(),
+                options,
+                &ops,
+                log,
+            );
+            mode != super::DiscardMode::Disabled
+        };
+        #[cfg(not(target_os = "illumos"))]
+        let can_discard = false;
         let capacity = store_len(&probe)?;
         drop(probe);
         slog::info!(log, "disk opens after the migration commits";
             "path" => %path.display(), "bytes" => capacity);
         Ok(Self {
             path: path.to_path_buf(),
-            read_only,
+            read_only: options.read_only,
             capacity,
             can_discard,
             disk: OnceLock::new(),
@@ -147,12 +148,6 @@ impl BackingDisk {
     /// Available before a deferred open, just like capacity.
     pub fn can_discard(&self) -> bool {
         self.can_discard
-    }
-
-    /// Apply the disk's nodelete policy before publishing capabilities.
-    pub fn with_nodelete(mut self, nodelete: bool) -> Self {
-        self.can_discard &= !nodelete;
-        self
     }
 
     pub fn is_attached(&self) -> bool {
@@ -208,7 +203,12 @@ impl BackingDisk {
                 format!("{now} bytes; the guest has {} bytes", self.capacity),
             ));
         }
-        let disk = DiskSync::new(Arc::new(file), self.read_only, &self.log)?;
+        // The guest keeps the capability published at probe time.
+        let options = DiskOptions {
+            read_only: self.read_only,
+            nodelete: !self.can_discard,
+        };
+        let disk = DiskSync::new(Arc::new(file), options, &self.log)?;
         if self.can_discard && !disk.can_discard() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -257,7 +257,8 @@ mod tests {
     fn a_deferred_disk_holds_nothing_until_it_attaches() {
         let img = image(8192);
         let disk =
-            BackingDisk::deferred(img.path(), false, &log()).expect("probe");
+            BackingDisk::deferred(img.path(), DiskOptions::default(), &log())
+                .expect("probe");
         assert_eq!(disk.capacity(), 8192);
         assert!(!disk.is_attached());
         assert!(disk.get().is_none());
@@ -275,7 +276,12 @@ mod tests {
         // A directory opens for reading but never for writing, even for
         // root, so only a probe in the attach's mode sees it.
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(BackingDisk::deferred(dir.path(), false, &log()).is_err());
+        assert!(BackingDisk::deferred(
+            dir.path(),
+            DiskOptions::default(),
+            &log()
+        )
+        .is_err());
     }
 
     #[test]
@@ -283,7 +289,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("disk");
         std::fs::write(&path, vec![0u8; 4096]).expect("write");
-        let disk = BackingDisk::deferred(&path, false, &log()).expect("probe");
+        let disk = BackingDisk::deferred(&path, DiskOptions::default(), &log())
+            .expect("probe");
 
         std::fs::remove_file(&path).expect("remove");
         let until = Instant::now() + Duration::from_millis(60);
@@ -301,7 +308,8 @@ mod tests {
     fn a_disk_that_changed_size_is_refused_at_once() {
         let img = image(8192);
         let disk =
-            BackingDisk::deferred(img.path(), false, &log()).expect("probe");
+            BackingDisk::deferred(img.path(), DiskOptions::default(), &log())
+                .expect("probe");
         img.as_file().set_len(4096).expect("shrink");
 
         let started = Instant::now();
@@ -316,8 +324,31 @@ mod tests {
     #[test]
     fn an_open_disk_is_attached_from_the_start() {
         let img = image(4096);
-        let disk = BackingDisk::open(img.path(), false, &log()).expect("open");
+        let disk =
+            BackingDisk::open(img.path(), DiskOptions::default(), &log())
+                .expect("open");
         assert!(disk.is_attached());
         assert_eq!(disk.capacity(), 4096);
+    }
+
+    #[test]
+    fn nodelete_reaches_the_open_store_even_after_attach() {
+        let img = image(4096);
+        let opts = DiskOptions {
+            nodelete: true,
+            ..Default::default()
+        };
+        for deferred in [false, true] {
+            let disk =
+                BackingDisk::new(img.path(), opts, deferred, &log()).unwrap();
+            assert!(!disk.can_discard());
+            disk.attach(Instant::now()).unwrap();
+            let store = disk.get().unwrap();
+            assert!(!store.can_discard());
+            assert_eq!(
+                store.discard(&[(0, 512)]).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 }
