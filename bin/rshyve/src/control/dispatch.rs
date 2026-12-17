@@ -73,9 +73,15 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
 
         Command::Resume { force } => resume(ctrl, force),
 
-        Command::Shutdown => guest_stop(ctrl, SuspendHow::PowerOff, "shutdown"),
+        Command::Shutdown => shutdown(ctrl),
 
-        Command::Reset => guest_stop(ctrl, SuspendHow::Reset, "reset"),
+        Command::Reset => latch_stop(
+            ctrl,
+            SuspendHow::Reset,
+            "reset",
+            |state| matches!(state, VmRunState::Running | VmRunState::Paused),
+            "VM is not running or paused",
+        ),
 
         Command::Stop => latch_stop(
             ctrl,
@@ -293,19 +299,26 @@ fn resume(ctrl: &VmController, force: bool) -> Response {
     }
 }
 
-/// `shutdown` and `reset`, which only a running or paused guest takes.
-fn guest_stop(
-    ctrl: &Arc<VmController>,
-    how: SuspendHow,
-    what: &str,
-) -> Response {
-    latch_stop(
-        ctrl,
-        how,
-        what,
-        |state| matches!(state, VmRunState::Running | VmRunState::Paused),
-        "VM is not running or paused",
-    )
+/// Give a running guest the same deadline as SIGTERM. A paused VM
+/// cannot answer the button and must stay parked until suspend latches.
+fn shutdown(ctrl: &Arc<VmController>) -> Response {
+    match ctrl.run.begin_shutdown() {
+        Ok(()) => {
+            vmm_machine::signal::request_shutdown();
+            let mut r = Response::ok();
+            r.state = Some(VmRunState::PoweringOff);
+            r
+        }
+        Err(StopFailure::WrongState(VmRunState::Paused)) => latch_stop(
+            ctrl,
+            SuspendHow::PowerOff,
+            "shutdown",
+            |state| state == VmRunState::Paused,
+            "VM is no longer paused",
+        ),
+        Err(StopFailure::Busy) => Response::err(CHANGE_IN_PROGRESS),
+        Err(_) => Response::err("VM is not running or paused"),
+    }
 }
 
 /// Latch a stop and report what happened.

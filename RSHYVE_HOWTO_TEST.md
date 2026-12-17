@@ -97,6 +97,27 @@ verdict, so check guest-initiated shutdown separately.
 The privilege lock is mandatory. It rejects virtio-fs at startup even
 with read-only shares. The old default share tests cannot boot this VMM.
 
+## Check ACPI shutdown
+
+Use a disposable UEFI Linux guest with a private boot disk. Give
+`vmadm stop` a timeout longer than the VMM's 30-second grace period.
+Use a fresh marker and a different log for each boot.
+
+1. Check that Linux sees the ACPI power button and the guest is set
+   to power off on a press. Start a service whose stop hook writes the
+   run ID to disk and syncs it. Save a checksum of a separate synced
+   payload. Keep verified fio writes active in a disposable file.
+2. Run `vmadm stop "$uuid"` without a control socket. Repeat on a fresh
+   boot with `--control-socket` and send `{"command":"shutdown"}`.
+   Confirm the guest runs the hook and enters S5 without escalation.
+   Boot the same disk after each stop and check the marker and checksum.
+3. Configure the guest to ignore the power button. Request shutdown
+   twice, a few seconds apart. Check for a single timeout and forced
+   halt about 30 seconds after the first request. Check the logs and
+   confirm the process and VM instance are gone.
+4. On separate boots test `stop` during the grace period and `shutdown`
+   while paused. Both must stop promptly without waiting for S5.
+
 ## Exercise rshyve NVMe under load
 
 Use the lab's pre-provisioned, offline Linux guest harness. Do not rerun its

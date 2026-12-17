@@ -71,8 +71,8 @@ pub use pci::{
 };
 pub use pm::{
     mem_hotplug_window, register_platform, register_pm_devices,
-    setup_timers_and_pm, start_mem_hotplug, Gpe0, HotplugOpts,
-    HotplugRegisters, TimerAndPmDevices,
+    setup_timers_and_pm, start_mem_hotplug, HotplugOpts, HotplugRegisters,
+    TimerAndPmDevices,
 };
 pub use registry::{
     DeviceRegistry, RegisteredDevice, RegistryError, SlotState,

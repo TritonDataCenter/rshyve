@@ -67,6 +67,40 @@ fn stop(
     )
 }
 
+#[test]
+fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
+    let run = RunControl::new(Running);
+    run.begin_shutdown().expect("first request");
+    run.begin_shutdown().expect("repeat request");
+    assert_eq!(run.get(), VmRunState::PoweringOff);
+    assert_eq!(
+        serde_json::to_string(&run.get()).expect("state"),
+        "\"stopping\""
+    );
+    assert!(run.change(Running, Paused, |_| step_ok()).is_err());
+    assert!(run.admit_source(|| None).is_err());
+
+    let calls = Calls::default();
+    stop(&run, &calls).expect("a forced stop must still latch");
+    assert_eq!(calls.counts(), (0, 1, 0));
+    assert_eq!(run.get(), Stopping);
+    assert!(matches!(
+        run.begin_shutdown(),
+        Err(StopFailure::WrongState(Stopping))
+    ));
+}
+
+#[test]
+fn an_acpi_request_cannot_take_a_parked_or_migrating_vm() {
+    for run in [RunControl::new(Paused), parked_source()] {
+        let state = run.get();
+        assert!(matches!(run.begin_shutdown(),
+            Err(StopFailure::WrongState(seen)) if seen == state));
+        assert_eq!(run.get(), state);
+        assert!(run.held());
+    }
+}
+
 /// A source that got as far as its vCPU pause.
 fn parked_source() -> RunControl {
     let run = RunControl::new(Running);

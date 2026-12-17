@@ -111,9 +111,9 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/<vm>/control.
 echo '{"command":"metrics"}' | socat - UNIX-CONNECT:/var/run/rshyve/<vm>/control.sock
 ```
 
-SIGTERM stops the VM with `VM_SUSPEND_POWEROFF`. The guest gets no ACPI
-power-button event, so it cannot flush first. To stop a guest cleanly,
-power it off from inside the guest.
+SIGTERM and control-socket `shutdown` ask a running rshyve guest to
+power off using ACPI. See the [shutdown checks](../RSHYVE_HOWTO_TEST.md#check-acpi-shutdown)
+for guest acknowledgement, persistence and timeout tests.
 
 ### firehyve (direct boot)
 

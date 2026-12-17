@@ -73,12 +73,18 @@ no base64 decode.
 
 ### Stopping a VM
 
-vmadm stops a VM with SIGTERM. rshyve turns SIGTERM into
-`VM_SUSPEND_POWEROFF`: every vCPU stops at once, and the guest gets no
-ACPI power-button event and no chance to flush. If the VM does not stop
-in time, rshyve halts it. C bhyve sends an ACPI power-button event
-instead. rshyve exits 1 on a poweroff, like C bhyve, so the zone does
-not restart the guest.
+For a running rshyve VM, `vmadm stop` (SIGTERM) and control-socket
+`shutdown` request one fixed ACPI power-button event. Configure the
+guest to power off on that event. It has 30 seconds to shut down its
+services, flush storage and enter S5. The watchdog logs a timeout and
+halts the VM if teardown has not started. Repeating a request never
+extends the deadline. An orderly poweroff exits 1 and a halt exits 2.
+
+The socket reports `stopping` while the guest shuts down. Use `stop`
+to halt immediately. A paused VM cannot answer the button, so shutdown
+powers it off before releasing its pause. Resume it first for a clean
+shutdown. During migration, socket `shutdown` is refused and SIGTERM
+keeps the existing [migration stop ordering](migration.md).
 
 ### Metadata
 
@@ -191,4 +197,4 @@ fixed time ([features.md](features.md#known-caveats)).
 | CPUID masking | No | Yes (`--cpu-baseline`) |
 | Built-in metadata agent | No | Yes |
 | Control socket | No | Yes (JSON over a Unix socket) |
-| SIGTERM | ACPI power button | `VM_SUSPEND_POWEROFF`, no guest shutdown |
+| SIGTERM | ACPI power button | ACPI power button on a running VM, forced halt after 30 seconds |

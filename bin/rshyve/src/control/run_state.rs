@@ -11,6 +11,7 @@
 //! | `Migrating` | dest: as `Paused`; source: runs until its own pause  |
 //! |             | (a source whose commit was never confirmed stays)    |
 //! | `Stopped`   | a migrated-away source: devices parked, pause held   |
+//! | `PoweringOff` | guest running with a shutdown request pending      |
 //! | `Stopping`  | suspend latched; the pause may still be held         |
 //! | `Faulted`   | pause held, devices may run; only a stop is taken    |
 //! | `ImportFailed`  | as `Paused`, guest half written; retry or stop   |
@@ -283,6 +284,23 @@ impl RunControl {
                 return None;
             }
             std::thread::sleep(STOP_POLL);
+        }
+    }
+
+    /// Reserve the running VM for the watchdog. Keep this distinct
+    /// from Stopping so a forced stop can still latch a real suspend.
+    pub(super) fn begin_shutdown(
+        &self,
+    ) -> Result<(), StopFailure<std::io::Error>> {
+        let _guard = self
+            .lock_changing_within(STOP_WAIT)
+            .ok_or(StopFailure::Busy)?;
+        if self.transition(VmRunState::Running, VmRunState::PoweringOff) {
+            return Ok(());
+        }
+        match self.get() {
+            VmRunState::PoweringOff => Ok(()),
+            other => Err(StopFailure::WrongState(other)),
         }
     }
 

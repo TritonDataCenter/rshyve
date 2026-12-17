@@ -36,6 +36,10 @@ fn handler_write_is_visible_through_both_accessors() {
     assert!(sigterm_received());
     assert!(sigterm_flag().load(Ordering::Relaxed));
     SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
+    request_shutdown();
+    request_shutdown();
+    assert!(sigterm_received());
+    SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
 }
 
 /// One test owns the whole deadline, for the same reason.

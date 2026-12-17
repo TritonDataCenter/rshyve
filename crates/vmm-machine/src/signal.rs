@@ -20,7 +20,7 @@ use slog::{error, info, warn, Logger};
 use vmm_core::hdl::{SuspendHow, VmmHdl};
 use vmm_core::machine::Machine;
 
-/// Atomic flag set by the SIGTERM signal handler.
+/// One latch for SIGTERM and control shutdown. Also inhibits re-exec.
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 /// How often the poller reads the flag the handler writes.
@@ -112,6 +112,12 @@ impl GuestStop for HdlStop {
 /// shutdown runs in the poller thread, because a handler may call only
 /// async-signal-safe functions.
 extern "C" fn sigterm_handler(_sig: libc::c_int) {
+    request_shutdown();
+}
+
+/// Share a single watchdog sequence across control requests and signals.
+/// Keep this signal-safe. Repeated requests must never extend the deadline.
+pub fn request_shutdown() {
     SIGTERM_RECEIVED.store(true, Ordering::Relaxed);
 }
 
@@ -153,7 +159,7 @@ pub fn sigterm_flag() -> &'static AtomicBool {
     &SIGTERM_RECEIVED
 }
 
-/// Whether the SIGTERM handler has fired.
+/// Whether SIGTERM or a control request has asked for shutdown.
 pub fn sigterm_received() -> bool {
     SIGTERM_RECEIVED.load(Ordering::Relaxed)
 }
@@ -207,7 +213,7 @@ fn watchdog(
             watch_teardown(&wait, &now, &deadline_of, deadline, give_up, log)
         }
         Shutdown::Signal => {
-            info!(log, "SIGTERM received, stopping the guest");
+            info!(log, "host requested guest shutdown");
             shutdown_sequence(vm, wait, now, deadline_of, give_up, log)
         }
     }
@@ -227,11 +233,8 @@ fn shutdown_sequence(
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    // The first step is a suspend, not an ACPI power button: the
-    // kernel turns VM_SUSPEND_POWEROFF straight into a suspend exit on
-    // every vCPU, so the guest is not asked and gets no flush window.
-    // The wait that follows is for the run loop to see the exit and
-    // for teardown to take over, not for the guest to answer.
+    // A running rshyve guest gets the grace period to answer the ACPI
+    // button. An immediate suspend uses it to reach teardown.
     if let Err(e) = vm.request_poweroff() {
         warn!(log, "the stop request did not reach the VM"; "error" => %e);
     }

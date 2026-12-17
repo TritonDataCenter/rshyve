@@ -36,15 +36,6 @@ use crate::registry::{DeviceRegistry, RegisteredDevice, RegistryError};
 /// ISA IRQ the SCI is delivered on. The FADT publishes the same number.
 const SCI_IRQ: u8 = 9;
 
-/// The GPE0 block and the PIC that carries its SCI.
-///
-/// One unit, because a `LegacyPin` holds only a weak reference to its
-/// PIC: a GPE0 block whose PIC was dropped raises no interrupt.
-pub struct Gpe0 {
-    pub block: Arc<AcpiGpe>,
-    pub sci_pic: Arc<LegacyPIC>,
-}
-
 /// The three hotplug register files, once their ports are claimed.
 ///
 /// Each one only records what the guest asked for. The draining and the
@@ -151,7 +142,9 @@ pub struct TimerAndPmDevices {
     pub pmtimer: Arc<BhyvePmTimer>,
     pub acpi_pm: Arc<AcpiPm>,
     /// `None` unless the VM publishes the ACPI hotplug interface.
-    pub gpe: Option<Gpe0>,
+    pub gpe: Option<Arc<AcpiGpe>>,
+    /// Both SCI pins keep weak references, including on a VM without GPE0.
+    _sci_pic: Arc<LegacyPIC>,
     /// `None` for the same reason: the register files answer only the
     /// AML that a hotplug VM emits.
     pub hotplug: Option<HotplugRegisters>,
@@ -302,7 +295,7 @@ pub fn register_pm_devices(
         "acpi/pm1",
         Arc::clone(&devs.acpi_pm) as Arc<dyn vmm_devices::Lifecycle>,
     )?;
-    register_gpe0(registry, devs.gpe.as_ref().map(|gpe| &gpe.block))?;
+    register_gpe0(registry, devs.gpe.as_ref())?;
     if let Some(hotplug) = &devs.hotplug {
         if let Some(cpu) = &hotplug.cpu {
             register_platform(
@@ -377,14 +370,6 @@ pub fn setup_timers_and_pm(
         machine.hdl().clone(),
         log.new(slog::o!("component" => "acpi-pm")),
     );
-    let acpi_pm = AcpiPm::create_and_attach(
-        machine.bus_pio(),
-        Arc::clone(&suspend_sink),
-        log.new(slog::o!("component" => "acpi-pm")),
-    )
-    .context("failed to attach ACPI PM registers")?;
-    info!(log, "ACPI PM registers attached"; "pmbase" => format!("{:#x}", 0x400));
-
     // The SCI keeps its own PIC. IRQ 9 is the SCI's alone: the legacy
     // devices take IRQs 1, 3, 4 and 12, and firmware routes PCI INTx to
     // IRQ 10 or 11, so no shared level count is lost here.
@@ -392,19 +377,29 @@ pub fn setup_timers_and_pm(
         machine.hdl().clone(),
         log.new(slog::o!("component" => "sci-pic")),
     );
-    let sci: Arc<dyn IntrPin> = sci_pic
-        .pin_handle(SCI_IRQ)
-        .with_context(|| format!("IRQ {SCI_IRQ} cannot carry the SCI"))?;
-    // The PIC follows the block it feeds: a VM with no GPE0 block drops
-    // both here.
-    let gpe = attach_gpe0(machine.bus_pio(), opts.enabled, sci, log)?;
+    // Separate handles share the PIC's level count. Acknowledging
+    // a button must leave a pending hotplug SCI asserted and vice versa.
+    let sci_pin = || -> anyhow::Result<Arc<dyn IntrPin>> {
+        Ok(sci_pic
+            .pin_handle(SCI_IRQ)
+            .with_context(|| format!("IRQ {SCI_IRQ} cannot carry the SCI"))?)
+    };
+    let acpi_pm = AcpiPm::create_and_attach(
+        machine.bus_pio(),
+        Arc::clone(&suspend_sink),
+        sci_pin()?,
+        log.new(slog::o!("component" => "acpi-pm")),
+    )
+    .context("failed to attach ACPI PM registers")?;
+    info!(log, "ACPI PM registers attached"; "pmbase" => format!("{:#x}", 0x400));
+
+    let gpe = attach_gpe0(machine.bus_pio(), opts.enabled, sci_pin()?, log)?;
     let hotplug = gpe
         .as_ref()
         .map(|block| {
             attach_hotplug_registers(machine.bus_pio(), opts, block, log)
         })
         .transpose()?;
-    let gpe = gpe.map(|block| Gpe0 { block, sci_pic });
 
     // pvpanic device: the guest writes to port 0x505 on kernel panic
     let pvpanic = PvPanic::new(log.clone());
@@ -426,6 +421,7 @@ pub fn setup_timers_and_pm(
     Ok(TimerAndPmDevices {
         pmtimer,
         acpi_pm,
+        _sci_pic: sci_pic,
         gpe,
         hotplug,
         pvpanic,

@@ -21,7 +21,7 @@
 //! | `status`      | Returns VM state, name, CPU count, memory    |
 //! | `pause`       | Pauses all vCPUs and kernel timers           |
 //! | `resume`      | Resumes a paused VM; `force` for one in doubt |
-//! | `shutdown`    | Graceful ACPI poweroff (VM_SUSPEND_POWEROFF) |
+//! | `shutdown`    | ACPI power button on a running VM            |
 //! | `reset`       | Guest restart (VM_SUSPEND_RESET); VMM re-execs |
 //! | `stop`        | Immediate VM halt (VM_SUSPEND_HALT)          |
 //! | `device-list` | Lists the registered devices and their state |
@@ -120,6 +120,10 @@ pub enum VmRunState {
     /// guest is here and nowhere else.
     #[serde(rename = "import-committed")]
     ImportCommitted = 8,
+    /// Still executing until S5 or a forced stop. Keep the wire state
+    /// compatible with clients waiting for shutdown to finish.
+    #[serde(rename = "stopping")]
+    PoweringOff = 9,
 }
 
 impl VmRunState {
@@ -134,6 +138,7 @@ impl VmRunState {
             6 => Self::ImportFailed,
             7 => Self::ImportInDoubt,
             8 => Self::ImportCommitted,
+            9 => Self::PoweringOff,
             _other => Self::Stopped,
         }
     }
@@ -639,25 +644,36 @@ impl LeaseOwner for VmController {
     }
 }
 
-/// SIGTERM shutdown driven through the control plane.
-///
-/// Only the control plane knows whether the VM is parked on the
-/// kernel's pause. A latched stop that no resume follows leaves a
-/// paused VM parked for ever, so this stop also releases the pause.
-struct ControlStop(Arc<VmController>);
-
-/// The stop a VM with a control socket uses for SIGTERM.
-pub(crate) fn sigterm_stop(ctrl: Arc<VmController>) -> Arc<dyn GuestStop> {
-    Arc::new(ControlStop(ctrl))
+/// One watchdog serves SIGTERM and the control socket. Without a
+/// controller there is no operator pause or migration to coordinate.
+pub(crate) struct AcpiStop {
+    pub pm: Arc<vmm_devices::acpi_pm::AcpiPm>,
+    pub ctrl: Option<Arc<VmController>>,
+    pub fallback: vmm_machine::signal::HdlStop,
 }
 
-impl GuestStop for ControlStop {
+impl GuestStop for AcpiStop {
     fn request_poweroff(&self) -> io::Result<()> {
-        self.0.stop_for_signal(SuspendHow::PowerOff)
+        if let Some(ctrl) = &self.ctrl {
+            match ctrl.run.begin_shutdown() {
+                Ok(()) => {}
+                // A parked guest cannot service an SCI. Keep the existing
+                // suspend-before-release ordering, also during migration.
+                Err(StopFailure::WrongState(_)) => {
+                    return ctrl.stop_for_signal(SuspendHow::PowerOff);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.pm.press_power_button();
+        Ok(())
     }
 
     fn halt(&self) -> io::Result<()> {
-        self.0.stop_for_signal(SuspendHow::Halt)
+        match &self.ctrl {
+            Some(ctrl) => ctrl.stop_for_signal(SuspendHow::Halt),
+            None => self.fallback.halt(),
+        }
     }
 }
 

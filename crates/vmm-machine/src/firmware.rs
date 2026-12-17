@@ -74,8 +74,9 @@ pub fn setup_fwcfg_and_acpi(
     // The FADT GPE0_BLK field, the DSDT `\_GPE` methods and the I/O
     // port claims in `pm::setup_timers_and_pm` must agree, so all of
     // them read `opts.hotplug`.
-    let acpi_cfg = acpi::AcpiConfig::new(num_cpus, opts.max_cpus)?
+    let mut acpi_cfg = acpi::AcpiConfig::new(num_cpus, opts.max_cpus)?
         .with_hotplug(opts.hotplug);
+    acpi_cfg.power_button = opts.power_button;
 
     let fwcfg = FwCfg::new();
     fwcfg.attach(machine.bus_pio());

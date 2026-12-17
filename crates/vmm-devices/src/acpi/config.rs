@@ -39,6 +39,8 @@ pub struct AcpiConfig {
     pub tpm: Option<TpmDevice>,
     /// Publish the GPE0 block and emit the `\\_GPE` handlers.
     pub hotplug: bool,
+    /// A fixed power button wired to PM1.
+    pub power_button: bool,
 }
 
 /// Why an [`AcpiConfig`] cannot describe a bootable VM.
@@ -74,6 +76,7 @@ impl AcpiConfig {
             max_cpus,
             tpm: None,
             hotplug: false,
+            power_button: false,
         })
     }
 
@@ -88,6 +91,7 @@ impl AcpiConfig {
             max_cpus: num_cpus,
             tpm: None,
             hotplug: false,
+            power_button: false,
         }
     }
 

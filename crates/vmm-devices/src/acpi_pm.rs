@@ -8,17 +8,15 @@
 //! reset register at 0xCF9. PM1_CNT SLP_TYP 5 with SLP_EN is the ACPI
 //! S5 poweroff the guest asks for, and 0xCF9 is its reset.
 //!
-//! No event source raises a PM1 status bit: there is no fixed power or
-//! sleep button, and the PM timer is the kernel's. The status register
-//! therefore reads zero and the FADT says so. A poweroff from the
-//! control plane goes through `VM_SUSPEND_POWEROFF`, not through an
-//! SCI the guest would have to answer.
+//! The fixed power button latches PWRBTN_STS until the guest clears
+//! it. With ACPI mode and the event enabled it holds its SCI pin high.
 
 use std::sync::{Arc, Mutex};
 
 use slog;
 use vmm_core::common::RWOp;
 use vmm_core::hdl::{SuspendHow, SuspendOutcome};
+use vmm_core::intr_pins::IntrPin;
 use vmm_core::pio::{PioBus, PioFn};
 
 use crate::bhyve::pmtimer::PMBASE_DEFAULT as PMBASE;
@@ -105,6 +103,7 @@ impl SuspendSink for HdlSuspendSink {
 pub struct AcpiPm {
     log: slog::Logger,
     sink: Arc<dyn SuspendSink>,
+    sci: Arc<dyn IntrPin>,
     inner: Mutex<AcpiPmInner>,
 }
 
@@ -123,11 +122,13 @@ impl AcpiPm {
     pub fn create_and_attach(
         bus_pio: &PioBus,
         sink: Arc<dyn SuspendSink>,
+        sci: Arc<dyn IntrPin>,
         log: slog::Logger,
     ) -> anyhow::Result<Arc<Self>> {
         let pm = Arc::new(Self {
             log,
             sink,
+            sci,
             inner: Mutex::new(AcpiPmInner {
                 pm1_status: 0,
                 pm1_enable: 0,
@@ -182,6 +183,24 @@ impl AcpiPm {
         Ok(pm)
     }
 
+    /// Request a guest shutdown. A second press before acknowledgement
+    /// leaves the same event pending, including while it is masked.
+    pub fn press_power_button(&self) {
+        let mut inner = self.inner.lock().expect("pm lock poisoned");
+        inner.pm1_status |= PM1_PWRBTN_STS;
+        self.update_sci(&inner);
+    }
+
+    // Drive this pin while holding the register lock so a concurrent
+    // acknowledgement cannot race an older assertion.
+    fn update_sci(&self, inner: &AcpiPmInner) {
+        self.sci.set_state(
+            inner.pm1_control & PM1_SCI_EN != 0
+                && inner.pm1_enable & PM1_PWRBTN_EN != 0
+                && inner.pm1_status & PM1_PWRBTN_STS != 0,
+        );
+    }
+
     /// Handle PM1 Event block I/O (status at offset 0, enable at offset 2).
     fn handle_pm1_evt(&self, offset: u16, rwo: RWOp<'_>) {
         let mut inner = self.inner.lock().expect("pm lock poisoned");
@@ -194,6 +213,7 @@ impl AcpiPm {
             (0, RWOp::Write(wo)) => {
                 let val = wo.read_u16();
                 inner.pm1_status &= !(val & PM1_STS_CLEARABLE);
+                self.update_sci(&inner);
             }
             (2, RWOp::Read(ro)) => {
                 ro.write_u16(inner.pm1_enable);
@@ -201,6 +221,7 @@ impl AcpiPm {
             (2, RWOp::Write(wo)) => {
                 let val = wo.read_u16();
                 inner.pm1_enable = val & PM1_EN_WRITABLE;
+                self.update_sci(&inner);
             }
             (_, RWOp::Read(ro)) => {
                 // A byte access or an odd offset reads as zero.
@@ -251,10 +272,9 @@ impl AcpiPm {
                 ACPI_DISABLE => {
                     inner.pm1_control &= !PM1_SCI_EN;
                 }
-                _ => {
-                    // Other SMI commands are dropped.
-                }
+                _ => return,
             }
+            self.update_sci(&inner);
         }
     }
 
@@ -321,6 +341,7 @@ impl Lifecycle for AcpiPm {
         inner.pm1_control = (mig.pm1_control & PM1_SCI_EN)
             | (mig.pm1_control & !(PM1_SLP_EN | PM1_ALWAYS_ZERO));
         inner.reset_control = mig.reset_control;
+        self.update_sci(&inner);
         Ok(())
     }
 }
@@ -328,6 +349,24 @@ impl Lifecycle for AcpiPm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vmm_core::intr_pins::NoOpPin;
+
+    #[derive(Default)]
+    struct TestSci(std::sync::atomic::AtomicBool);
+
+    impl IntrPin for TestSci {
+        fn assert(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn deassert(&self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn is_asserted(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
 
     struct RecordingSink(Mutex<Vec<SuspendHow>>);
 
@@ -355,9 +394,42 @@ mod tests {
         let bus = PioBus::new();
         let sink = RecordingSink::new();
         let sink_arg: Arc<dyn SuspendSink> = sink.clone();
-        let pm = AcpiPm::create_and_attach(&bus, sink_arg, test_log())
-            .expect("ACPI PM registers should attach");
+        let pm = AcpiPm::create_and_attach(
+            &bus,
+            sink_arg,
+            Arc::new(TestSci::default()),
+            test_log(),
+        )
+        .expect("ACPI PM registers should attach");
         (bus, pm, sink)
+    }
+
+    #[test]
+    fn a_masked_button_stays_pending_until_acknowledged() {
+        let (bus, pm, sink) = attached_pm();
+        let button = u32::from(PM1_PWRBTN_STS);
+        pm.press_power_button();
+        assert_eq!(bus.handle_in(PMBASE, 2), button);
+        assert!(!pm.sci.is_asserted());
+        bus.handle_out(PMBASE + 2, 2, u32::from(PM1_PWRBTN_EN));
+        assert!(!pm.sci.is_asserted());
+        bus.handle_out(SMI_CMD_PORT, 1, u32::from(ACPI_ENABLE));
+        assert!(pm.sci.is_asserted());
+        bus.handle_out(SMI_CMD_PORT, 1, u32::from(ACPI_DISABLE));
+        assert!(!pm.sci.is_asserted());
+        bus.handle_out(SMI_CMD_PORT, 1, u32::from(ACPI_ENABLE));
+        bus.handle_out(PMBASE + 2, 2, 0);
+        assert!(!pm.sci.is_asserted());
+        bus.handle_out(PMBASE + 2, 2, u32::from(PM1_PWRBTN_EN));
+        pm.press_power_button();
+        bus.handle_out(PMBASE, 2, u32::from(PM1_RTC_STS));
+        assert!(pm.sci.is_asserted());
+        bus.handle_out(PMBASE, 2, button);
+        assert!(!pm.sci.is_asserted());
+        assert_eq!(bus.handle_in(PMBASE, 2), 0);
+        assert!(sink.recorded().is_empty());
+        bus.handle_out(PMBASE + 4, 2, u32::from(PM1_SLP_EN | (5 << 10)));
+        assert_eq!(sink.recorded(), vec![SuspendHow::PowerOff]);
     }
 
     #[test]
@@ -365,6 +437,8 @@ mod tests {
         let (bus, src, _) = attached_pm();
         bus.handle_out(SMI_CMD_PORT, 1, u32::from(ACPI_ENABLE));
         bus.handle_out(PMBASE + 2, 2, u32::from(PM1_PWRBTN_EN | PM1_GBL_EN));
+        src.press_power_button();
+        assert!(src.sci.is_asserted());
         let state = src.export_migrate_state().expect("export").expect("x");
         let text = ron::ser::to_string(&state).expect("serialize");
         let state: DeviceMigrateState = ron::de::from_str(&text).expect("de");
@@ -380,6 +454,9 @@ mod tests {
             dst_bus.handle_in(PMBASE + 2, 2),
             u32::from(PM1_PWRBTN_EN | PM1_GBL_EN)
         );
+        assert!(dst.sci.is_asserted());
+        dst_bus.handle_out(PMBASE, 2, u32::from(PM1_PWRBTN_STS));
+        assert!(!dst.sci.is_asserted());
         assert!(dst_sink.recorded().is_empty());
     }
 
@@ -410,8 +487,13 @@ mod tests {
         let bus = PioBus::new();
         let sink = RecordingSink::new();
         let sink_arg: Arc<dyn SuspendSink> = sink.clone();
-        AcpiPm::create_and_attach(&bus, sink_arg, test_log())
-            .expect("ACPI PM registers should attach");
+        AcpiPm::create_and_attach(
+            &bus,
+            sink_arg,
+            Arc::new(TestSci::default()),
+            test_log(),
+        )
+        .expect("ACPI PM registers should attach");
         (bus, sink)
     }
 
@@ -477,7 +559,12 @@ mod tests {
             .expect("dummy reset handler should attach");
         let sink: Arc<dyn SuspendSink> = RecordingSink::new();
 
-        let result = AcpiPm::create_and_attach(&bus, sink, test_log());
+        let result = AcpiPm::create_and_attach(
+            &bus,
+            sink,
+            Arc::new(NoOpPin),
+            test_log(),
+        );
 
         assert!(result.is_err());
     }

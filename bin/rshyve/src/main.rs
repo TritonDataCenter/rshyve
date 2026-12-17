@@ -359,9 +359,8 @@ fn connect_migration_socket(
 struct ControlSocket {
     /// The listener. Dropping it stops the accept loop.
     listener: Option<control::ControlListener>,
-    /// How SIGTERM stops the VM. `None` without a control socket,
-    /// which is the only kind of VM that cannot be paused.
-    stop: Option<Arc<dyn vmm_machine::signal::GuestStop>>,
+    /// Coordinates shutdown with operator pauses and migration.
+    ctrl: Option<Arc<control::VmController>>,
 }
 
 /// Optionally spawn the control socket listener thread.
@@ -397,13 +396,16 @@ fn spawn_control_socket(
         migration,
         log.clone(),
     );
-    let stop = control::sigterm_stop(Arc::clone(&ctrl));
-    let listener = control::spawn_control_thread(sock_path, ctrl, log.clone())?;
+    let listener = control::spawn_control_thread(
+        sock_path,
+        Arc::clone(&ctrl),
+        log.clone(),
+    )?;
     info!(log, "control socket listening";
         "path" => listener.path().display().to_string());
     Ok(ControlSocket {
         listener: Some(listener),
-        stop: Some(stop),
+        ctrl: Some(ctrl),
     })
 }
 
@@ -548,7 +550,8 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // Read once. The MADT slot count, the CPU register file and the
     // hot-add engine all read this, so the guest cannot be told about
     // a slot no engine can fill.
-    let vm_opts = vmm_machine::VmOpts::from_cli(&cli)?;
+    let mut vm_opts = vmm_machine::VmOpts::from_cli(&cli)?;
+    vm_opts.power_button = true;
     // The hot-add window is built before the VM exists, so a window an
     // operator cannot use costs no boot.
     let mem_window = vmm_machine::mem_hotplug_window(&vm_opts)?;
@@ -825,8 +828,10 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // Phase 13: Signal handling. The control-plane stop is preferred
     // because only it knows whether the VM is parked on the kernel's
     // pause, where a suspend alone is never seen.
-    let stop = control_socket.stop.clone().unwrap_or_else(|| {
-        Arc::new(vmm_machine::signal::HdlStop::new(machine.hdl().clone()))
+    let stop = Arc::new(control::AcpiStop {
+        pm: Arc::clone(&timer_pm_devs.acpi_pm),
+        ctrl: control_socket.ctrl.clone(),
+        fallback: vmm_machine::signal::HdlStop::new(machine.hdl().clone()),
     });
     vmm_machine::signal::install_sigterm_handler_with(stop, log);
 
