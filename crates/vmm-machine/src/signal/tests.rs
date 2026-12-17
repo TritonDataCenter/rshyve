@@ -204,29 +204,7 @@ fn drive_with(
     stop: &RecordingStop,
     on_wait: impl Fn(&FakeClock, &Mutex<Option<Instant>>),
 ) -> Run {
-    let clock = FakeClock::new();
-    let deadline: Mutex<Option<Instant>> = Mutex::new(None);
-    let gave_up = Mutex::new(false);
-
-    shutdown_sequence(
-        stop,
-        |slice| {
-            clock.advance(slice);
-            on_wait(&clock, &deadline);
-        },
-        || clock.now(),
-        || false,
-        || *deadline.lock().expect("deadline lock"),
-        || *gave_up.lock().expect("gave up lock") = true,
-        &null_log(),
-    );
-
-    let ended = *gave_up.lock().expect("gave up lock");
-    Run {
-        steps: stop.steps(),
-        waited: clock.elapsed(),
-        ended,
-    }
+    drive_watchdog(stop, true, |clock, deadline, _| on_wait(clock, deadline))
 }
 
 /// Most waits one watchdog run may take before the test gives up on
@@ -241,11 +219,12 @@ const WAIT_CAP: usize = 10_000;
 /// for as long as the VMM lives.
 fn drive_watchdog(
     stop: &RecordingStop,
+    initially_requested: bool,
     on_wait: impl Fn(&FakeClock, &Mutex<Option<Instant>>, &Mutex<bool>),
 ) -> Run {
     let clock = FakeClock::new();
     let deadline: Mutex<Option<Instant>> = Mutex::new(None);
-    let signalled = Mutex::new(false);
+    let signalled = Mutex::new(initially_requested);
     let gave_up = Mutex::new(false);
     let waits = std::cell::Cell::new(0usize);
 
@@ -325,11 +304,26 @@ fn deferred_button_waits_for_resume_and_still_watches_teardown() {
 }
 
 #[test]
+fn teardown_preempts_a_deferred_button_and_a_late_retry() {
+    let stop = RecordingStop::new();
+    stop.paused.store(true, Ordering::Relaxed);
+    *stop.budget.lock().unwrap() = None;
+    let run = drive_watchdog(&stop, true, |clock, deadline, request| {
+        arm_once(clock, deadline, Duration::from_secs(2));
+        stop.paused.store(false, Ordering::Relaxed);
+        *request.lock().unwrap() = true;
+    });
+    assert!(run.steps.is_empty());
+    assert_eq!(run.waited, POLL_INTERVAL + Duration::from_secs(2));
+    assert!(run.ended);
+}
+
+#[test]
 fn repeated_requests_redeliver_the_button_without_moving_the_deadline() {
     let mut stop = RecordingStop::new();
     stop.delivered = ShutdownDelivery::ButtonPressed;
     *stop.budget.lock().unwrap() = Some(Duration::from_secs(5));
-    let run = drive_watchdog(&stop, |clock, _, request| {
+    let run = drive_watchdog(&stop, false, |clock, _, request| {
         if [1, 3, 6].contains(&clock.elapsed().as_secs())
             && clock.elapsed().subsec_nanos() == 0
         {
@@ -454,7 +448,7 @@ fn a_guest_that_stops_itself_is_watched_without_a_signal() {
     let stop = RecordingStop::new();
     let budget = Duration::from_secs(40);
 
-    let run = drive_watchdog(&stop, |clock, deadline, _signalled| {
+    let run = drive_watchdog(&stop, false, |clock, deadline, _signalled| {
         arm_once(clock, deadline, budget);
     });
 
@@ -473,7 +467,7 @@ fn a_signal_on_a_running_teardown_does_not_restart_it() {
     let stop = RecordingStop::new();
     let budget = Duration::from_secs(40);
 
-    let run = drive_watchdog(&stop, |clock, deadline, signalled| {
+    let run = drive_watchdog(&stop, false, |clock, deadline, signalled| {
         arm_once(clock, deadline, budget);
         *signalled.lock().expect("signal lock") = true;
     });
@@ -488,7 +482,7 @@ fn a_signal_with_no_teardown_runs_the_full_escalation() {
     // then force.
     let stop = RecordingStop::new();
 
-    let run = drive_watchdog(&stop, |_clock, _deadline, signalled| {
+    let run = drive_watchdog(&stop, false, |_clock, _deadline, signalled| {
         *signalled.lock().expect("signal lock") = true;
     });
 

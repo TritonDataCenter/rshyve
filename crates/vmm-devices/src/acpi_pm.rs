@@ -500,23 +500,9 @@ mod tests {
             .is_err());
     }
 
-    fn attached_bus() -> (PioBus, Arc<RecordingSink>) {
-        let bus = PioBus::new();
-        let sink = RecordingSink::new();
-        let sink_arg: Arc<dyn SuspendSink> = sink.clone();
-        AcpiPm::create_and_attach(
-            &bus,
-            sink_arg,
-            Arc::new(TestSci::default()),
-            test_log(),
-        )
-        .expect("ACPI PM registers should attach");
-        (bus, sink)
-    }
-
     #[test]
     fn s5_write_triggers_poweroff() {
-        let (bus, sink) = attached_bus();
+        let (bus, _, sink) = attached_pm();
 
         bus.handle_out(PMBASE + 4, 2, (PM1_SLP_EN | (5 << 10)) as u32);
 
@@ -525,7 +511,7 @@ mod tests {
 
     #[test]
     fn s1_write_is_inert() {
-        let (bus, sink) = attached_bus();
+        let (bus, _, sink) = attached_pm();
 
         bus.handle_out(PMBASE + 4, 2, (PM1_SLP_EN | (1 << 10)) as u32);
 
@@ -534,7 +520,7 @@ mod tests {
 
     #[test]
     fn slp_typ5_without_slp_en_is_inert() {
-        let (bus, sink) = attached_bus();
+        let (bus, _, sink) = attached_pm();
 
         bus.handle_out(PMBASE + 4, 2, (5 << 10) as u32);
 
@@ -543,7 +529,7 @@ mod tests {
 
     #[test]
     fn cf9_bit2_triggers_reset() {
-        let (bus, sink) = attached_bus();
+        let (bus, _, sink) = attached_pm();
 
         bus.handle_out(0xCF9, 1, 0x06);
 
@@ -552,7 +538,7 @@ mod tests {
 
     #[test]
     fn cf9_without_bit2_is_inert() {
-        let (bus, sink) = attached_bus();
+        let (bus, _, sink) = attached_pm();
 
         bus.handle_out(0xCF9, 1, 0x02);
 
@@ -561,7 +547,7 @@ mod tests {
 
     #[test]
     fn cf9_reads_back_last_write() {
-        let (bus, _sink) = attached_bus();
+        let (bus, _, _) = attached_pm();
 
         bus.handle_out(0xCF9, 1, 0x06);
 

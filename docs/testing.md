@@ -112,8 +112,11 @@ echo '{"command":"metrics"}' | socat - UNIX-CONNECT:/var/run/rshyve/<vm>/control
 ```
 
 SIGTERM and control-socket `shutdown` ask a running rshyve guest to
-power off using ACPI. See the [shutdown checks](../RSHYVE_HOWTO_TEST.md#check-acpi-shutdown)
-for guest acknowledgement, persistence and timeout tests.
+power off using ACPI. Run `cargo test -p vmm_devices acpi_pm::tests`
+for the PM1 registers and `cargo test -p vmm_machine signal::tests`
+for delivery, retries and teardown ordering on a simulated clock.
+The [guest checks](../RSHYVE_HOWTO_TEST.md#check-acpi-shutdown)
+cover boot-time requests, persistence and timeout behavior on SmartOS.
 
 ### firehyve (direct boot)
 
