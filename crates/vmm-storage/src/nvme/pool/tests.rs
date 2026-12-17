@@ -36,8 +36,8 @@ impl IoBackend for Scripted {
         Ok(512)
     }
 
-    fn write_at(&self, _: &GuestIoVec, _: u64) -> io::Result<usize> {
-        Ok(512)
+    fn write_at(&self, iov: &GuestIoVec, offset: u64) -> io::Result<usize> {
+        self.read_at(iov, offset)
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -401,4 +401,120 @@ fn after_a_request_the_store_held_up_the_next_is_reported_alone() {
     io.opened.notify_all();
     shared.stop();
     worker.join().expect("worker");
+}
+
+#[test]
+fn writer_limit_covers_queued_batched_and_direct_writes_including_fua() {
+    let mem = guest_ram();
+    let shared = Shared::default();
+    for fua in [true, false] {
+        let op = BlockOp::Write { fua };
+        let submit = || assert!(shared.push(request(&mem, 1, op, 0)).is_none());
+        assert!(shared.reporting(true, writers::MIN, submit).is_none());
+        assert!(shared.take_queued(writers::MIN).is_none());
+        assert_eq!(shared.take_queued(0).unwrap().op(), op);
+        assert_eq!(shared.reporting(true, 0, submit).unwrap().op(), op);
+    }
+    let last = ALL_WORKERS - 1;
+    for op in [BlockOp::Read, BlockOp::Flush] {
+        let submit = || assert!(shared.push(request(&mem, 2, op, 0)).is_none());
+        assert_eq!(shared.reporting(true, last, submit).unwrap().op(), op);
+    }
+}
+
+#[test]
+fn wake_only_eligible_writers_then_wake_waiting_readers() {
+    let shared = Shared::default();
+    let mem = guest_ram();
+    let write = BlockOp::Write { fua: false };
+    let reader = 1 << writers::MIN;
+    shared.asleep.store(1 | reader, Ordering::Relaxed);
+    shared.spare.store(1 << NUM_WORKERS, Ordering::Relaxed);
+    for op in [write, BlockOp::Read] {
+        assert!(shared.queue(request(&mem, 0, op, 0)).is_none());
+    }
+    shared.wake();
+    assert_eq!(shared.asleep.load(Ordering::Relaxed), reader);
+    shared.call_standby(false);
+    assert_ne!(shared.spare.load(Ordering::Relaxed), 0);
+    assert_eq!(shared.take_queued(0).unwrap().op(), write);
+    assert_eq!(shared.asleep.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        shared.take_queued(writers::MIN).unwrap().op(),
+        BlockOp::Read
+    );
+}
+
+#[test]
+fn shrinking_leaves_dispatched_writes_alone_and_stops_new_handoffs() {
+    let shared = Shared::default();
+    let mem = guest_ram();
+    let last = ALL_WORKERS - 1;
+    shared
+        .write_mask
+        .store(first_workers(ALL_WORKERS), Ordering::Relaxed);
+    shared.spare.store(1 << last, Ordering::Relaxed);
+    let submit = || {
+        let write = BlockOp::Write { fua: false };
+        assert!(shared.push(request(&mem, 1, write, 0)).is_none());
+    };
+    submit();
+    shared.call_standby(true);
+    assert_eq!(shared.spare.load(Ordering::Relaxed), 0);
+    let dispatched = shared.take_queued(last).unwrap();
+    shared
+        .write_mask
+        .store(first_workers(writers::MIN), Ordering::Relaxed);
+    assert_eq!(run(&dispatched, &Scripted::default()), BlockStatus::Success);
+    assert!(shared.reporting(true, last, submit).is_none());
+    assert!(shared.take_queued(last).is_none());
+    assert!(shared.take_queued(0).is_some());
+}
+
+#[test]
+fn a_saturated_pool_drains_every_write_once_on_stop() {
+    let shared = Arc::new(Shared::default());
+    let reports = Arc::new(Reports::default());
+    let store = Arc::new(Scripted::default());
+    let mem = guest_ram();
+    let workers: Vec<_> = (0..NUM_WORKERS)
+        .map(|me| {
+            let queue = Arc::clone(&shared);
+            let io = Arc::clone(&store);
+            let sink = Arc::clone(&reports);
+            thread::spawn(move || {
+                worker(&queue, io.as_ref(), sink.as_ref(), false, me)
+            })
+        })
+        .collect();
+    for tag in 0..32 {
+        let op = BlockOp::Write { fua: tag % 2 == 0 };
+        assert!(shared.queue(request(&mem, tag, op, GATED)).is_none());
+    }
+    shared.wake();
+    let start = Instant::now();
+    while store.at_the_gate.load(Ordering::SeqCst) < writers::MIN
+        || shared.asleep.load(Ordering::Acquire).count_ones() as usize
+            != NUM_WORKERS - writers::MIN
+    {
+        assert!(start.elapsed() < WAIT, "workers never reached the limit");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(store.at_the_gate.load(Ordering::SeqCst), writers::MIN);
+    shared.stop();
+    *store.open.lock().expect("gate") = true;
+    store.opened.notify_all();
+    for handle in workers {
+        handle.join().expect("worker");
+    }
+    let mut tags: Vec<_> = reports
+        .0
+        .lock()
+        .expect("reports")
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    tags.sort_unstable();
+    assert_eq!(tags, (0..32).collect::<Vec<_>>());
 }

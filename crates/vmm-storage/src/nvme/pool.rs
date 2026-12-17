@@ -13,10 +13,10 @@
 //! passes from the guest's queue to a thread with no queue and no wake
 //! between them.
 //!
-//! A store that answers from memory is served best by a few threads. A
-//! store that makes each request wait for a device goes only as fast as
-//! the number of requests inside it, so more threads start while that
-//! is what the requests are doing.
+//! Reads can call standby workers when storage is slow. Writes use a
+//! per-pool limit based on how much extra work more writers complete.
+
+mod writers;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -45,8 +45,7 @@ const STANDBY_WORKERS: usize = 24;
 /// Every thread of a pool.
 pub(super) const ALL_WORKERS: usize = NUM_WORKERS + STANDBY_WORKERS;
 
-/// A request the store took longer than this over waited for a device.
-/// A copy of a few blocks from memory takes less.
+/// Report slow requests promptly, and recruit help for slow reads.
 const HELD_UP: Duration = Duration::from_micros(50);
 
 /// How long a standby worker with nothing to run waits for a request
@@ -98,12 +97,7 @@ fn batch_for(queued: usize) -> usize {
 #[derive(Default)]
 struct Pending {
     requests: VecDeque<BlockRequest>,
-    /// Workers asleep on `Shared::ready`.
-    asleep: usize,
-    /// Standby workers asleep on `Shared::called`.
-    parked: usize,
-    /// How many of those have been called and have yet to wake.
-    calls: usize,
+    writers: writers::Writers,
     /// Nothing more will be queued.
     stopped: bool,
 }
@@ -123,12 +117,13 @@ struct KeptSince(AtomicU64);
 
 struct Shared {
     pending: Mutex<Pending>,
-    ready: Condvar,
-    called: Condvar,
-    /// `Pending::requests.len()`, `Pending::asleep` and the parked
-    /// standby workers not yet called, changed only under the lock and
-    /// read without it.
+    /// Target wakeups to workers eligible for the front request.
+    ready: [Condvar; ALL_WORKERS],
+    write_mask: AtomicUsize,
+    writes: AtomicUsize,
     queued: AtomicUsize,
+    /// Bit sets of sleeping and parked workers. Modified under the
+    /// pending lock, with unlocked hints to avoid taking it for no work.
     asleep: AtomicUsize,
     spare: AtomicUsize,
     /// What each worker has finished and not reported. A worker waits
@@ -149,8 +144,9 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             pending: Mutex::default(),
-            ready: Condvar::new(),
-            called: Condvar::new(),
+            ready: std::array::from_fn(|_| Condvar::new()),
+            write_mask: AtomicUsize::new(first_workers(writers::MIN)),
+            writes: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             asleep: AtomicUsize::new(0),
             spare: AtomicUsize::new(0),
@@ -165,14 +161,19 @@ impl Default for Shared {
 }
 
 thread_local! {
-    /// The pool whose worker this thread is, while it reports a
-    /// request. Zero when none.
+    /// Pool and worker ID during completion reporting. Pool zero
+    /// means this thread cannot accept a direct handoff.
     // Some clippy releases flag a `const` initializer as not const.
     #[allow(clippy::missing_const_for_thread_local)]
-    static REPORTING: Cell<usize> = const { Cell::new(0) };
+    static REPORTING: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// The request submitted to this thread during that report.
     #[allow(clippy::missing_const_for_thread_local)]
     static HANDED: RefCell<Option<BlockRequest>> = const { RefCell::new(None) };
+}
+
+/// A bit per worker. The lowest IDs are always the primary workers.
+fn first_workers(count: usize) -> usize {
+    usize::MAX >> (usize::BITS as usize - count)
 }
 
 impl Shared {
@@ -189,7 +190,9 @@ impl Shared {
     /// The worker that reports takes the request itself only when
     /// nothing waits in the queue: what waits there is older.
     fn push(&self, req: BlockRequest) -> Option<BlockRequest> {
-        if REPORTING.get() == self.id()
+        let (pool, me) = REPORTING.get();
+        if pool == self.id()
+            && self.eligible(&req) & (1 << me) != 0
             && self.queued.load(Ordering::Acquire) == 0
         {
             let handed = HANDED.with(|slot| {
@@ -216,48 +219,108 @@ impl Shared {
         None
     }
 
-    /// Wake a sleeping worker for each request that waits.
-    fn wake(&self) {
-        if self.asleep.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let wanted = {
-            let pending = self.lock();
-            pending.requests.len().min(pending.asleep)
-        };
-        for _ in 0..wanted {
-            self.ready.notify_one();
+    /// Worker IDs below the limit may write. Lowering it leaves
+    /// already dispatched requests alone, including their FUA sync.
+    fn eligible(&self, req: &BlockRequest) -> usize {
+        if matches!(req.op(), BlockOp::Write { .. }) {
+            self.write_mask.load(Ordering::Relaxed)
+        } else {
+            usize::MAX
         }
     }
 
-    fn pop(&self, pending: &mut Pending) -> Option<BlockRequest> {
+    fn sample_write(&self, elapsed: Duration) {
+        if !self
+            .writes
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(writers::SAMPLE)
+        {
+            return;
+        }
+        let mut pending = self.lock();
+        let backlog = pending
+            .requests
+            .front()
+            .is_some_and(|r| matches!(r.op(), BlockOp::Write { .. }));
+        let limit = pending.writers.sample(Instant::now(), elapsed, backlog);
+        let mask = first_workers(limit);
+        let old = self.write_mask.load(Ordering::Relaxed);
+        if mask != old {
+            self.write_mask.store(mask, Ordering::Relaxed);
+            if mask > old {
+                self.wake_locked(&pending);
+            }
+        }
+    }
+
+    /// Wake a sleeping worker for each request that waits.
+    fn wake(&self) {
+        if self.asleep.load(Ordering::Acquire) != 0 {
+            self.wake_locked(&self.lock());
+        }
+    }
+
+    fn wake_locked(&self, pending: &Pending) {
+        let Some(front) = pending.requests.front() else {
+            return;
+        };
+        let mut mask =
+            self.asleep.load(Ordering::Relaxed) & self.eligible(front);
+        for _ in 0..pending.requests.len() {
+            if mask == 0 {
+                break;
+            }
+            let me = mask.trailing_zeros() as usize;
+            self.asleep.fetch_and(!(1 << me), Ordering::Release);
+            self.ready[me].notify_one();
+            mask &= mask - 1;
+        }
+    }
+
+    fn pop(&self, pending: &mut Pending, me: usize) -> Option<BlockRequest> {
+        if self.eligible(pending.requests.front()?) & (1 << me) == 0 {
+            return None;
+        }
         let req = pending.requests.pop_front()?;
         self.queued.store(pending.requests.len(), Ordering::Release);
+        // A write at the head may have kept readers asleep. Wake
+        // them as soon as the next operation can use the whole pool.
+        if matches!(req.op(), BlockOp::Write { .. })
+            && pending
+                .requests
+                .front()
+                .is_some_and(|next| !matches!(next.op(), BlockOp::Write { .. }))
+        {
+            self.wake_locked(pending);
+        }
         Some(req)
     }
 
     /// A request that already waits, if there is one.
-    fn take_queued(&self) -> Option<BlockRequest> {
+    fn take_queued(&self, me: usize) -> Option<BlockRequest> {
         if self.queued.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.pop(&mut self.lock())
+        self.pop(&mut self.lock(), me)
     }
 
     /// The next request. `None` once the pool has stopped and the
     /// queue is empty, and for a standby worker also when none came
     /// within `LINGER`.
-    fn take(&self, standby: bool) -> Option<BlockRequest> {
+    fn take(&self, standby: bool, me: usize) -> Option<BlockRequest> {
         for _ in 0..SPINS_BEFORE_SLEEP {
-            if let Some(req) = self.take_queued() {
+            if let Some(req) = self.take_queued(me) {
                 return Some(req);
+            }
+            if self.queued.load(Ordering::Relaxed) != 0 {
+                break;
             }
             std::hint::spin_loop();
         }
         let until = standby.then(|| Instant::now() + LINGER);
         let mut pending = self.lock();
         loop {
-            if let Some(req) = self.pop(&mut pending) {
+            if let Some(req) = self.pop(&mut pending, me) {
                 return Some(req);
             }
             if pending.stopped {
@@ -273,53 +336,53 @@ impl Shared {
                 }
                 None => None,
             };
-            pending.asleep += 1;
-            self.asleep.store(pending.asleep, Ordering::Release);
+            self.asleep.fetch_or(1 << me, Ordering::Release);
             pending = match left {
                 Some(left) => {
-                    self.ready
+                    self.ready[me]
                         .wait_timeout(pending, left)
                         .expect("nvme: pool lock")
                         .0
                 }
-                None => self.ready.wait(pending).expect("nvme: pool lock"),
+                None => self.ready[me].wait(pending).expect("nvme: pool lock"),
             };
-            pending.asleep -= 1;
-            self.asleep.store(pending.asleep, Ordering::Release);
+            self.asleep.fetch_and(!(1 << me), Ordering::Release);
         }
     }
 
     /// Start a standby worker when one is parked and a request waits.
-    fn call_standby(&self) {
+    fn call_standby(&self, write: bool) {
+        let candidates = if write {
+            self.write_mask.load(Ordering::Relaxed)
+        } else {
+            usize::MAX
+        };
         if self.queued.load(Ordering::Acquire) == 0
-            || self.spare.load(Ordering::Acquire) == 0
+            || self.spare.load(Ordering::Acquire) & candidates == 0
         {
             return;
         }
-        let mut pending = self.lock();
-        if pending.requests.is_empty() || pending.calls == pending.parked {
+        let pending = self.lock();
+        let Some(front) = pending.requests.front() else {
             return;
+        };
+        let mask = self.spare.load(Ordering::Relaxed) & self.eligible(front);
+        if mask != 0 {
+            let me = mask.trailing_zeros() as usize;
+            self.spare.fetch_and(!(1 << me), Ordering::Release);
+            self.ready[me].notify_one();
         }
-        pending.calls += 1;
-        self.spare
-            .store(pending.parked - pending.calls, Ordering::Release);
-        drop(pending);
-        self.called.notify_one();
     }
 
     /// Sleep until called. False once the pool has stopped.
-    fn park(&self) -> bool {
+    fn park(&self, me: usize) -> bool {
         let mut pending = self.lock();
-        pending.parked += 1;
-        self.spare
-            .store(pending.parked - pending.calls, Ordering::Release);
-        while pending.calls == 0 && !pending.stopped {
-            pending = self.called.wait(pending).expect("nvme: pool lock");
+        let bit = 1 << me;
+        self.spare.fetch_or(bit, Ordering::Release);
+        while self.spare.load(Ordering::Relaxed) & bit != 0 && !pending.stopped
+        {
+            pending = self.ready[me].wait(pending).expect("nvme: pool lock");
         }
-        pending.parked -= 1;
-        pending.calls = pending.calls.saturating_sub(1);
-        self.spare
-            .store(pending.parked - pending.calls, Ordering::Release);
         !pending.stopped
     }
 
@@ -328,13 +391,14 @@ impl Shared {
     fn reporting(
         &self,
         stay: bool,
+        me: usize,
         report: impl FnOnce(),
     ) -> Option<BlockRequest> {
         if !stay {
             report();
             return None;
         }
-        let outer = REPORTING.replace(self.id());
+        let outer = REPORTING.replace((self.id(), me));
         report();
         REPORTING.set(outer);
         HANDED.take()
@@ -342,8 +406,9 @@ impl Shared {
 
     fn stop(&self) {
         self.lock().stopped = true;
-        self.ready.notify_all();
-        self.called.notify_all();
+        for ready in &self.ready {
+            ready.notify_one();
+        }
         self.late.notify_all();
     }
 
@@ -697,12 +762,10 @@ fn is_transfer(op: BlockOp) -> bool {
 /// finishes. A request that waits on the store longer than a transfer
 /// holds no finished one back, and is reported alone.
 ///
-/// A request the store held up is reported at once, and a standby
-/// worker is called for what waits behind it. The request after it is
-/// reported alone too, as is the first of a standby worker, so nothing
-/// finished waits on a store known to be slow. A standby worker runs
-/// while its requests are held up like that, and parks again after one
-/// that was not or when none comes.
+/// Slow requests recruit a standby for the backlog and force a
+/// prompt report. Writes can also recruit up to the current writer
+/// limit on a fast store. A standby parks again after a quick read
+/// or a millisecond without work.
 ///
 /// What a worker has finished and not reported is in its place in
 /// `Shared::finished`, where a drain finds it while the worker waits
@@ -717,42 +780,56 @@ fn worker(
 ) {
     let mut spare = Vec::with_capacity(BATCH_MAX);
     loop {
-        if standby && !shared.park() {
+        if standby && !shared.park(me) {
             return;
         }
         let mut handed = None;
         let mut held_up = standby;
-        while let Some(first) = handed.take().or_else(|| shared.take(standby)) {
+        while let Some(first) =
+            handed.take().or_else(|| shared.take(standby, me))
+        {
             let batch = if held_up {
                 1
             } else {
                 batch_for(shared.queued.load(Ordering::Acquire))
             };
             let mut next = Some(first);
+            let mut write = false;
             while let Some(req) = next.take() {
                 let transfer = is_transfer(req.op());
+                write = matches!(req.op(), BlockOp::Write { .. });
                 if !transfer {
                     shared.report(me, sink, &mut spare);
                 }
                 let began = Instant::now();
                 let done = (req.id(), run(&req, io));
-                held_up = began.elapsed() > HELD_UP;
+                let elapsed = began.elapsed();
+                held_up = elapsed > HELD_UP;
+                if write && done.1 == BlockStatus::Success {
+                    shared.sample_write(elapsed);
+                }
                 // The request is done with guest memory before its
                 // completion lets the driver have the pages back.
                 drop(req);
                 let held = shared.finish(me, done);
-                if held_up {
-                    shared.call_standby();
-                } else if transfer && held.is_some_and(|held| held < batch) {
-                    next = shared.take_queued();
+                if held_up || write {
+                    shared.call_standby(write);
+                }
+                if !held_up && transfer && held.is_some_and(|held| held < batch)
+                {
+                    next = shared.take_queued(me);
                     if next.is_some() && held == Some(1) {
                         shared.keep(me);
                     }
                 }
             }
-            let stay = held_up || !standby;
-            handed =
-                shared.reporting(stay, || shared.report(me, sink, &mut spare));
+            let stay = !standby
+                || held_up
+                || (write
+                    && shared.write_mask.load(Ordering::Relaxed) & (1 << me)
+                        != 0);
+            handed = shared
+                .reporting(stay, me, || shared.report(me, sink, &mut spare));
             if !stay {
                 break;
             }

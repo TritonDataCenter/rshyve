@@ -325,7 +325,27 @@ The controller takes Doorbell Buffer Config (OACS bit 8). A driver that uses it,
 
 A driver that names its first pages with I/O queues in use learns that they are in use only when the command completes. Until it writes a queue's entry in the shadow page, the controller takes that queue's pointer from the doorbell register, as it does with no buffers, and keeps the entry at that value. A driver that names other pages later must have no I/O in flight: the controller reads the new shadow page from the moment of the command, so a tail or a head the driver moves on the old page after that is not seen until it moves it again on the new one. No controller can tell when a driver has moved to its new pages, and an old page read after that could be anything. One hold of the controller's lock takes at most 1024 commands from the submission queues, and a thread of the controller takes what is left, so a driver that keeps queueing commands does not keep the lock.
 
-Eight workers serve a store that answers from memory, where more threads only add wake-ups. A store that makes each request wait for a device goes as fast as the number of requests inside it, so a worker whose request took longer than 50 microseconds reports it at once and calls one of 24 standby workers for what is queued behind it. The request it runs next is reported alone as well, so a finished request does not wait on a store known to be slow. A standby worker parks again after a request that was quick, or after a millisecond with nothing to run.
+The file and zvol pool starts with eight primary workers and 24 on
+standby. All can read. A slow read (over 50 microseconds) can call a
+standby worker. A slow transfer is reported promptly, as is the next
+request. Standby workers park after a quick read or a millisecond idle.
+
+Each pool starts with four workers eligible for writes, including FUA.
+It tries adjacent limits of 4, 8, 12, 16, 24 and 32. Every 32 successful
+writes it samples service time and checks for a write at the head of
+the FIFO. A window lasts at least 100 ms and needs four samples.
+With a backlog in at least half the samples, the pool can try a higher
+limit. It keeps the increase for at least 10% more completions per
+second. A lower limit must retain at least 95% of throughput. Either
+trial is rejected if mean sampled service time more than doubles.
+After a failed trial or reaching an endpoint, it holds the limit for
+eight windows. A gap of one second between samples restarts learning.
+
+Changes apply to new dispatches. Writes already issued finish normally.
+A queued write can delay a later read. The pool uses observed throughput
+and latency, so it needs no zone privileges or CPU-cap configuration.
+The limit is local to the host and is not part of migration state.
+The MantaBlock ring backend uses its own submission path.
 
 ### AHCI CD-ROM (rshyve)
 
