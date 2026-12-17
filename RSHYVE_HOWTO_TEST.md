@@ -256,7 +256,7 @@ the checkout, make a separate input archive for each boot.
 set -euo pipefail
 payload=$(mktemp -d)
 cp tools/trim-guest-test.sh "$payload/run.sh"
-for mode in fill-empty-trim-scratch trim verify; do
+for mode in fill-empty-trim-scratch trim verify stress; do
     echo "$mode" > "$payload/mode"
     COPYFILE_DISABLE=1 tar --format ustar -cf "$payload/$mode.tar" \
         -C "$payload" run.sh mode
@@ -277,6 +277,12 @@ nonzero discard limits and both controls must report zero.
 3. The verify stage checks that the deleted file is absent and validates
    the survivors after a fresh boot. Compare the eight SHA-256 values
    from each boot against those saved on the host after fill.
+4. The stress stage frees a fresh 16 MiB file ten times per disk while
+   fio writes and verifies a separate file. Require successful pressure
+   jobs, positive `trims_during_fio`, and unchanged checksums. Compare
+   `trim_us` per slot between builds, using fresh disks for each run.
+   The timings include the guest command overhead. Check for an 8 MiB
+   discard limit on virtio disks in the candidate.
 
 For host measurements, set `P` to the private dataset and `D` to the
 host directory containing d10 through d13. Wait for ZFS accounting to
@@ -294,8 +300,8 @@ on **each** active backing store. Guest `fstrim` counts include space
 that was already free. Snapshots can retain blocks and reservations
 can hide changes in pool availability. Use fresh disks without either.
 
-For the in-flight virtio reset check, use a writable ZFS directory as
-`TMPDIR` on illumos and require one passing test.
+For the in-flight virtio pause and reset checks, use a writable ZFS
+directory as `TMPDIR` on illumos and require two passing tests.
 
 ```sh
 cargo test --locked -p vmm_virtio --lib discard_in_flight -- --ignored

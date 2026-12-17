@@ -243,7 +243,25 @@ fn a_starved_queue_is_due_once_half_the_budget_is_free() {
     assert_eq!(budget.take_kicks(), [1]);
 }
 
-/// A FLUSH or a DISCARD names no data bytes. Without a floor on the
+#[test]
+fn range_commands_charge_the_maximum_work_the_payload_can_name() {
+    for opcode in [bits::VIRTIO_BLK_T_DISCARD, bits::VIRTIO_BLK_T_WRITE_ZEROES]
+    {
+        let budget = Budget::new(budget::INFLIGHT_BYTES);
+        let segment = budget::cost(opcode, discard::SEG_SIZE);
+        assert_eq!(segment, 8 << 20);
+        let full =
+            budget::cost(opcode, discard::SEG_SIZE * discard::MAX_SEG as usize);
+        assert_eq!(full, budget::INFLIGHT_BYTES);
+        let ticket = budget.charge(0, full).unwrap();
+        assert!(budget.charge(1, segment).is_none());
+        drop(ticket);
+        assert_eq!(budget.take_kicks(), [1]);
+        assert!(budget.charge(1, segment).is_some());
+    }
+}
+
+/// A FLUSH names no data bytes. Without a floor on the
 /// cost and a cap on the count, a guest could queue any number of them.
 #[test]
 fn work_with_no_data_bytes_is_still_bounded() {

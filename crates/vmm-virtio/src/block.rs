@@ -847,9 +847,8 @@ impl VirtioDevice for VirtioBlock {
         // so every field a negotiated feature implies must be non-zero.
         if !self.read_only {
             if self.can_discard {
-                config[0x24..0x28].copy_from_slice(
-                    &discard::MAX_DISCARD_SECTORS.to_le_bytes(),
-                );
+                config[0x24..0x28]
+                    .copy_from_slice(&discard::MAX_RANGE_SECTORS.to_le_bytes());
                 config[0x28..0x2C]
                     .copy_from_slice(&discard::MAX_SEG.to_le_bytes());
                 // Alignment is counted in 512-byte sectors.
@@ -858,9 +857,8 @@ impl VirtioDevice for VirtioBlock {
                     .max(1) as u32;
                 config[0x2C..0x30].copy_from_slice(&align.to_le_bytes());
             }
-            config[0x30..0x34].copy_from_slice(
-                &discard::MAX_WRITE_ZEROES_SECTORS.to_le_bytes(),
-            );
+            config[0x30..0x34]
+                .copy_from_slice(&discard::MAX_RANGE_SECTORS.to_le_bytes());
             config[0x34..0x38].copy_from_slice(&discard::MAX_SEG.to_le_bytes());
             // WRITE_ZEROES writes zeros and never deallocates.
             config[0x38] = 0;

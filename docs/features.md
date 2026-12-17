@@ -272,7 +272,9 @@ firehyve -c 2 -m 512M \
   writable ZFS files and raw zvols with unmap support also offer DISCARD.
   It frees the specified ranges and reports host failures as I/O errors.
   With `nodelete` or an unsupported store, DISCARD is hidden and requests
-  return `VIRTIO_BLK_S_UNSUPP`.
+  return `VIRTIO_BLK_S_UNSUPP`. Each DISCARD or WRITE_ZEROES request
+  can name up to eight ranges of 8 MiB each. The device reserves 8 MiB
+  per range against its 64 MiB work budget until the request finishes.
 
 The backing store is a plain file: a raw image, a zvol raw node
 (`/dev/zvol/rdsk/...`) or an ISO. A writable block node is refused

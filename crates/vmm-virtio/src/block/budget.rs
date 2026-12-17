@@ -85,8 +85,8 @@ impl PauseGrace {
 /// done, and the guest gets the copies it asked for.
 pub(super) const MAX_REQUESTS: usize = 128;
 
-/// The least a request costs. FLUSH and DISCARD name no data bytes,
-/// but each one is still a call to the backing store.
+/// The least a request costs. A FLUSH names no data bytes
+/// but still calls the backing store.
 pub(super) const MIN_COST: u64 = 4096;
 
 pub(super) const MAX_QUEUES: u16 = u64::BITS as u16;
@@ -301,20 +301,17 @@ impl Drop for Charge {
 
 /// Bytes of backing-store work a checked request can cause.
 ///
-/// `span` is every data byte the chain names. A WRITE_ZEROES payload
-/// is 16 bytes per range and each range can zero up to its maximum,
-/// so the cost is that maximum per range the payload has room for. The
-/// worker refuses a payload with more ranges than that. DISCARD and
-/// FLUSH move no data. [`Budget::charge`] raises each cost to at least
-/// [`MIN_COST`].
+/// The worker copies the ranges later, so admission can trust only the
+/// payload length. Charge the largest valid operation per descriptor
+/// in the payload. A partial descriptor fails validation before any I/O.
 pub(super) fn cost(rtype: u32, span: usize) -> u64 {
     match rtype {
         bits::VIRTIO_BLK_T_IN | bits::VIRTIO_BLK_T_OUT => span as u64,
-        bits::VIRTIO_BLK_T_WRITE_ZEROES => {
+        bits::VIRTIO_BLK_T_DISCARD | bits::VIRTIO_BLK_T_WRITE_ZEROES => {
             let ranges =
                 (span / discard::SEG_SIZE).min(discard::MAX_SEG as usize);
             ranges as u64
-                * u64::from(discard::MAX_WRITE_ZEROES_SECTORS)
+                * u64::from(discard::MAX_RANGE_SECTORS)
                 * bits::SECTOR_SIZE
         }
         _ => 0,

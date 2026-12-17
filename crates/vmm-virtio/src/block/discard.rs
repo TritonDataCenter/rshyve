@@ -33,13 +33,9 @@ pub(super) const SEG_SIZE: usize = 16;
 /// `max_discard_seg` and `max_write_zeroes_seg`.
 pub(super) const MAX_SEG: u32 = 8;
 
-/// Sectors per DISCARD segment (2 GiB).
-pub(super) const MAX_DISCARD_SECTORS: u32 = 4 * 1024 * 1024;
-
-/// Sectors per WRITE_ZEROES segment (8 MiB). Each segment costs a
-/// bounded loop of `pwrite`, so keep one request short enough that it
-/// does not hold an I/O worker for long.
-pub(super) const MAX_WRITE_ZEROES_SECTORS: u32 = 16 * 1024;
+/// Eight ranges of 8 MiB fit in the device's 64 MiB admission budget.
+/// The same limit applies to DISCARD and WRITE_ZEROES.
+pub(super) const MAX_RANGE_SECTORS: u32 = 16 * 1024;
 
 /// The only flag defined for WRITE_ZEROES. It is not legal on DISCARD.
 const FLAG_UNMAP: u32 = 1 << 0;
@@ -61,15 +57,6 @@ impl Ranges {
     pub(super) fn bytes(&self) -> &[(u64, u64)] {
         &self.ranges[..self.len]
     }
-}
-
-/// What one DISCARD or WRITE_ZEROES request asks for.
-pub(super) enum Plan {
-    /// Nothing left to do at the backing store: the status is settled.
-    Settled(u8),
-    /// Ranges the request must zero.
-    Zero(Ranges),
-    Discard(Ranges),
 }
 
 /// Copy the request payload out of guest memory.
@@ -108,33 +95,27 @@ pub(super) fn plan(
     rtype: u32,
     chain: &[ChainBuf],
     physmap: &PhysMap,
-) -> Plan {
+) -> Result<Ranges, u8> {
     let write_zeroes = rtype == bits::VIRTIO_BLK_T_WRITE_ZEROES;
 
     if limits.read_only {
-        return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+        return Err(bits::VIRTIO_BLK_S_IOERR);
     }
     if !write_zeroes && !limits.can_discard {
-        return Plan::Settled(bits::VIRTIO_BLK_S_UNSUPP);
+        return Err(bits::VIRTIO_BLK_S_UNSUPP);
     }
     // Header, at least one payload buffer, status byte.
     if chain.len() < 3 {
-        return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+        return Err(bits::VIRTIO_BLK_S_IOERR);
     }
 
     let mut raw = [0u8; SEG_SIZE * MAX_SEG as usize];
     let Some(payload) = read_payload(chain, physmap, &mut raw) else {
-        return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+        return Err(bits::VIRTIO_BLK_S_IOERR);
     };
     if payload.is_empty() || !payload.len().is_multiple_of(SEG_SIZE) {
-        return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+        return Err(bits::VIRTIO_BLK_S_IOERR);
     }
-
-    let max_sectors = if write_zeroes {
-        MAX_WRITE_ZEROES_SECTORS
-    } else {
-        MAX_DISCARD_SECTORS
-    };
 
     // The length check above leaves no remainder.
     let (segments, _) = payload.as_chunks::<SEG_SIZE>();
@@ -155,16 +136,16 @@ pub(super) fn plan(
         // action occurred when it did not.
         let allowed = if write_zeroes { FLAG_UNMAP } else { 0 };
         if flags & !allowed != 0 {
-            return Plan::Settled(bits::VIRTIO_BLK_S_UNSUPP);
+            return Err(bits::VIRTIO_BLK_S_UNSUPP);
         }
-        if num_sectors > max_sectors {
-            return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+        if num_sectors > MAX_RANGE_SECTORS {
+            return Err(bits::VIRTIO_BLK_S_IOERR);
         }
         if sector
             .checked_add(u64::from(num_sectors))
             .is_none_or(|end| end > limits.capacity)
         {
-            return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
+            return Err(bits::VIRTIO_BLK_S_IOERR);
         }
         // Capacity is the backing length divided by SECTOR_SIZE.
         out.ranges[out.len] = (
@@ -174,12 +155,7 @@ pub(super) fn plan(
         out.len += 1;
     }
 
-    if write_zeroes {
-        // UNMAP never relaxes the readback guarantee.
-        Plan::Zero(out)
-    } else {
-        Plan::Discard(out)
-    }
+    Ok(out)
 }
 
 /// Write zeros without holding guest-access permission.

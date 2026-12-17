@@ -902,16 +902,25 @@ fn discard_rejects_a_sector_past_capacity() {
 }
 
 #[test]
-fn write_zeroes_rejects_more_sectors_than_advertised() {
-    let over = discard::MAX_WRITE_ZEROES_SECTORS + 1;
-    let mut h = dwz_harness(&DwzCase {
-        segs: &[encode_seg(0, over, 0)],
-        // Big enough that only the advertised limit can refuse this.
-        file_bytes: u64::from(over) * 512,
-        fill: None,
-        ..Default::default()
-    });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_IOERR);
+fn range_commands_reject_more_sectors_than_advertised() {
+    let over = discard::MAX_RANGE_SECTORS + 1;
+    for rtype in [bits::VIRTIO_BLK_T_WRITE_ZEROES, bits::VIRTIO_BLK_T_DISCARD] {
+        let mut h = dwz_harness(&DwzCase {
+            rtype,
+            segs: &[encode_seg(0, over, 0)],
+            file_bytes: u64::from(over) * 512,
+            fill: None,
+            ..Default::default()
+        });
+        let status = if rtype == bits::VIRTIO_BLK_T_DISCARD
+            && !h.block.disk.can_discard()
+        {
+            bits::VIRTIO_BLK_S_UNSUPP
+        } else {
+            bits::VIRTIO_BLK_S_IOERR
+        };
+        assert_eq!(dwz_run(&mut h), status);
+    }
 }
 
 #[test]
@@ -1026,19 +1035,15 @@ fn nodelete_disk_advertises_write_zeroes_only() {
 fn cfg_read_publishes_the_advertised_discard_limits() {
     let blk = make_test_block(512 * 1024);
     // Linux reads a zero limit as "unlimited", so none may be zero.
-    assert_ne!(discard::MAX_DISCARD_SECTORS, 0);
-    assert_ne!(discard::MAX_WRITE_ZEROES_SECTORS, 0);
+    assert_ne!(discard::MAX_RANGE_SECTORS, 0);
     assert_ne!(discard::MAX_SEG, 0);
 
     // VirtIO 1.3 sec 5.2.4 field offsets.
     let enabled = u32::from(blk.disk.can_discard());
-    assert_eq!(
-        blk.cfg_read(0x24, 4),
-        enabled * discard::MAX_DISCARD_SECTORS
-    );
+    assert_eq!(blk.cfg_read(0x24, 4), enabled * discard::MAX_RANGE_SECTORS);
     assert_eq!(blk.cfg_read(0x28, 4), enabled * discard::MAX_SEG);
     assert_eq!(blk.cfg_read(0x2C, 4), enabled);
-    assert_eq!(blk.cfg_read(0x30, 4), discard::MAX_WRITE_ZEROES_SECTORS);
+    assert_eq!(blk.cfg_read(0x30, 4), discard::MAX_RANGE_SECTORS);
     assert_eq!(blk.cfg_read(0x34, 4), discard::MAX_SEG);
     // The device writes zeros and does not deallocate.
     assert_eq!(blk.cfg_read(0x38, 1), 0);
