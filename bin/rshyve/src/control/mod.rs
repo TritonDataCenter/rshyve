@@ -78,7 +78,7 @@ use vmm_devices::lifecycle::{
     DeviceMigrateState, DeviceStateError, DeviceStatePayload, WireBdf,
 };
 use vmm_devices::quiesce::NamedDevice;
-use vmm_machine::signal::GuestStop;
+use vmm_machine::signal::{GuestStop, ShutdownDelivery};
 use vmm_machine::{DeviceRegistry, HotplugEngines, SUSPEND_SOURCE_VMM};
 
 use crate::host_state::HostLocalState;
@@ -653,9 +653,9 @@ pub(crate) struct AcpiStop {
 }
 
 impl GuestStop for AcpiStop {
-    fn request_poweroff(&self) -> io::Result<()> {
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery> {
         if let Some(ctrl) = &self.ctrl {
-            match ctrl.run.begin_shutdown(None) {
+            match ctrl.run.begin_shutdown(None, Duration::ZERO) {
                 Ok(()) => {}
                 // Leave an operator pause intact. The watchdog retries
                 // after resume, or follows teardown if stop wins first.
@@ -663,17 +663,18 @@ impl GuestStop for AcpiStop {
                     StopFailure::WrongState(VmRunState::Paused)
                     | StopFailure::Busy,
                 ) => {
-                    return Err(io::ErrorKind::WouldBlock.into());
+                    return Ok(ShutdownDelivery::Deferred);
                 }
                 // Keep suspend-before-release ordering during migration.
                 Err(StopFailure::WrongState(_)) => {
-                    return ctrl.stop_for_signal(SuspendHow::PowerOff);
+                    ctrl.stop_for_signal(SuspendHow::PowerOff)?;
+                    return Ok(ShutdownDelivery::Suspended);
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         self.pm.press_power_button();
-        Ok(())
+        Ok(ShutdownDelivery::ButtonPressed)
     }
 
     fn poweroff_deadline(&self, _started: Instant) -> Option<Instant> {

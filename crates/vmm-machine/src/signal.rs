@@ -5,9 +5,8 @@
 //! The shutdown watchdog: the SIGTERM escalation, and the clock every
 //! teardown is held to.
 //!
-//! The static, the `extern "C"` handler that writes it, and the poller
-//! that reads it live together: a `static` cannot be split across a
-//! crate boundary, and a signal handler cannot capture.
+//! The handler only publishes atomic flags. The watchdog delivers
+//! requests and owns escalation outside the signal context.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +21,9 @@ use vmm_core::machine::Machine;
 
 /// One latch for SIGTERM and control shutdown. Also inhibits re-exec.
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+/// Consumed by the watchdog. The separate reboot veto stays set.
+static POWEROFF_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// How often the poller reads the flag the handler writes.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -60,6 +62,17 @@ const WEDGED_EXIT: i32 = 4;
 /// down would hand a stuck lease the whole process.
 static TEARDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The result of one attempt to deliver a host shutdown request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownDelivery {
+    /// The controller is paused or busy. Retry on the next poll.
+    Deferred,
+    /// A later operator request may raise a fresh ACPI event.
+    ButtonPressed,
+    /// A VM suspend has latched. Only teardown or escalation remains.
+    Suspended,
+}
+
 /// How a shutdown reaches the VM.
 ///
 /// Indirected through a trait so the escalation is testable without a
@@ -67,9 +80,7 @@ static TEARDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 /// through it. Only the control plane knows whether an operator has
 /// the VM paused.
 pub trait GuestStop: Send + Sync + 'static {
-    /// Ask the guest to power off. Return `WouldBlock` to defer
-    /// delivery until the next poll while an ACPI guest is paused.
-    fn request_poweroff(&self) -> io::Result<()>;
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery>;
 
     /// When to force a halt. ACPI guests can wait for the operator
     /// indefinitely, or acquire a deadline from a later socket request.
@@ -102,10 +113,10 @@ impl HdlStop {
 }
 
 impl GuestStop for HdlStop {
-    fn request_poweroff(&self) -> io::Result<()> {
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery> {
         self.0
             .suspend(SuspendHow::PowerOff, SUSPEND_SOURCE_VMM)
-            .map(drop)
+            .map(|_| ShutdownDelivery::Suspended)
     }
 
     fn halt(&self) -> io::Result<()> {
@@ -115,17 +126,18 @@ impl GuestStop for HdlStop {
     }
 }
 
-/// Signal handler for SIGTERM. It only sets the atomic flag. The
-/// shutdown runs in the poller thread, because a handler may call only
-/// async-signal-safe functions.
 extern "C" fn sigterm_handler(_sig: libc::c_int) {
     request_shutdown();
 }
 
-/// Share a single watchdog sequence across control requests and signals.
-/// Keep this signal-safe. Repeated requests must never extend the deadline.
+/// Signal-safe publication shared by SIGTERM and socket shutdown.
 pub fn request_shutdown() {
     SIGTERM_RECEIVED.store(true, Ordering::Relaxed);
+    POWEROFF_PENDING.store(true, Ordering::Release);
+}
+
+fn take_poweroff_request() -> bool {
+    POWEROFF_PENDING.swap(false, Ordering::Acquire)
 }
 
 /// Give the running teardown a deadline the escalation holds it to.
@@ -186,14 +198,14 @@ enum Shutdown {
 /// the guest it would ask to stop has stopped.
 fn wait_for_shutdown(
     wait: &impl Fn(Duration),
-    signalled: &impl Fn() -> bool,
+    take_request: &impl Fn() -> bool,
     deadline_of: &impl Fn() -> Option<Instant>,
 ) -> Shutdown {
     loop {
         if let Some(deadline) = deadline_of() {
             return Shutdown::Teardown(deadline);
         }
-        if signalled() {
+        if take_request() {
             return Shutdown::Signal;
         }
         wait(POLL_INTERVAL);
@@ -209,64 +221,66 @@ fn watchdog(
     vm: &dyn GuestStop,
     wait: impl Fn(Duration),
     now: impl Fn() -> Instant,
-    signalled: impl Fn() -> bool,
+    take_request: impl Fn() -> bool,
     deadline_of: impl Fn() -> Option<Instant>,
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    match wait_for_shutdown(&wait, &signalled, &deadline_of) {
+    match wait_for_shutdown(&wait, &take_request, &deadline_of) {
         // The guest has stopped already, so it is asked for nothing.
         Shutdown::Teardown(deadline) => {
             watch_teardown(&wait, &now, &deadline_of, deadline, give_up, log)
         }
         Shutdown::Signal => {
             info!(log, "host requested guest shutdown");
-            shutdown_sequence(vm, wait, now, deadline_of, give_up, log)
+            shutdown_sequence(
+                vm,
+                wait,
+                now,
+                take_request,
+                deadline_of,
+                give_up,
+                log,
+            )
         }
     }
 }
 
-/// Run one SIGTERM shutdown to its end.
-///
-/// Each wait is only reached while the VMM is still alive: a VM that
-/// stopped ends the event loop, `main` returns, and the process exit
-/// takes this thread with it. So reaching a later step means the step
-/// before it did not work.
+/// A new press can wake a guest that cleared the first event during
+/// boot. Neither a retry nor a new press restarts the shutdown clock.
 fn shutdown_sequence(
     vm: &dyn GuestStop,
     wait: impl Fn(Duration),
     now: impl Fn() -> Instant,
+    take_request: impl Fn() -> bool,
     deadline_of: impl Fn() -> Option<Instant>,
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    loop {
-        let untimed = vm.poweroff_deadline(now()).is_none();
-        match vm.request_poweroff() {
-            Ok(()) => break,
-            Err(e) if untimed && e.kind() == io::ErrorKind::WouldBlock => {
-                wait(POLL_INTERVAL);
-                if let Some(deadline) = deadline_of() {
-                    return watch_teardown(
-                        &wait,
-                        &now,
-                        &deadline_of,
-                        deadline,
-                        give_up,
-                        log,
-                    );
-                }
-            }
-            Err(e) => {
-                warn!(log, "the stop request did not reach the VM"; "error" => %e);
-                break;
-            }
-        }
-    }
+    use ShutdownDelivery::{Deferred, Suspended};
     let started = now();
-    let mut armed = wait_for_teardown(&wait, &now, &deadline_of, || {
-        vm.poweroff_deadline(started)
-    });
+    let mut delivery = Some(Deferred);
+    let mut armed = wait_for_teardown(
+        &wait,
+        &now,
+        &deadline_of,
+        || vm.poweroff_deadline(started),
+        || {
+            let requested = take_request();
+            if delivery == Some(Suspended)
+                || (!requested && delivery != Some(Deferred))
+            {
+                return;
+            }
+            delivery = match vm.request_poweroff() {
+                Ok(result) => Some(result),
+                Err(e) => {
+                    warn!(log, "the stop request did not reach the VM"; "error" => %e);
+                    None
+                }
+            };
+        },
+    );
 
     if armed.is_none() {
         warn!(log, "the guest did not stop in time; halting it";
@@ -275,7 +289,8 @@ fn shutdown_sequence(
             warn!(log, "the halt did not reach the VM"; "error" => %e);
         }
         let hard = now() + HARD_BUDGET;
-        armed = wait_for_teardown(&wait, &now, &deadline_of, || Some(hard));
+        armed =
+            wait_for_teardown(&wait, &now, &deadline_of, || Some(hard), || {});
     }
 
     match armed {
@@ -293,6 +308,7 @@ fn wait_for_teardown(
     now: &impl Fn() -> Instant,
     deadline_of: &impl Fn() -> Option<Instant>,
     force_at: impl Fn() -> Option<Instant>,
+    mut poll: impl FnMut(),
 ) -> Option<Instant> {
     loop {
         if let Some(deadline) = deadline_of() {
@@ -304,6 +320,7 @@ fn wait_for_teardown(
         if slice.is_zero() {
             return None;
         }
+        poll();
         wait(slice);
     }
 }
@@ -448,7 +465,7 @@ pub fn install_sigterm_handler_with(stop: Arc<dyn GuestStop>, log: &Logger) {
                 stop.as_ref(),
                 vmm_core::thread::sleep,
                 Instant::now,
-                sigterm_received,
+                take_poweroff_request,
                 teardown_deadline,
                 terminal_exit,
                 &log_sig,

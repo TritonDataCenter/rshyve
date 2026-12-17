@@ -70,13 +70,16 @@ fn stop(
 #[test]
 fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
     let run = RunControl::new(Running);
-    run.begin_shutdown(None).expect("first request");
+    run.begin_shutdown(None, Duration::ZERO)
+        .expect("first request");
     assert_eq!(run.shutdown_deadline(), None);
-    run.begin_shutdown(NonZeroU32::new(5)).expect("add timeout");
+    run.begin_shutdown(NonZeroU32::new(5), Duration::ZERO)
+        .expect("add timeout");
     let first = run.shutdown_deadline().expect("deadline armed");
-    run.begin_shutdown(NonZeroU32::new(90))
+    run.begin_shutdown(NonZeroU32::new(90), Duration::ZERO)
         .expect("repeat request");
-    run.begin_shutdown(None).expect("untimed repeat");
+    run.begin_shutdown(None, Duration::ZERO)
+        .expect("untimed repeat");
     assert_eq!(run.shutdown_deadline(), Some(first));
     assert_eq!(run.get(), VmRunState::PoweringOff);
     assert_eq!(
@@ -91,7 +94,7 @@ fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
     assert_eq!(calls.counts(), (0, 1, 0));
     assert_eq!(run.get(), Stopping);
     assert!(matches!(
-        run.begin_shutdown(None),
+        run.begin_shutdown(None, Duration::ZERO),
         Err(StopFailure::WrongState(Stopping))
     ));
 }
@@ -100,8 +103,10 @@ fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
 fn an_acpi_request_cannot_take_a_parked_or_migrating_vm() {
     for run in [RunControl::new(Paused), parked_source()] {
         let state = run.get();
-        assert!(matches!(run.begin_shutdown(NonZeroU32::new(1)),
-            Err(StopFailure::WrongState(seen)) if seen == state));
+        assert!(
+            matches!(run.begin_shutdown(NonZeroU32::new(1), Duration::ZERO),
+            Err(StopFailure::WrongState(seen)) if seen == state)
+        );
         assert_eq!(run.shutdown_deadline(), None);
         assert_eq!(run.get(), state);
         assert!(run.held());

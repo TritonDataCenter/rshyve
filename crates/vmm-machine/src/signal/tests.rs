@@ -45,7 +45,8 @@ fn repeated_sigterm_keeps_the_handler_installed() {
         // SAFETY: this child has installed the handler and raises the
         // signal synchronously on its own thread.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-        assert!(SIGTERM_RECEIVED.swap(false, Ordering::Relaxed));
+        assert!(take_poweroff_request());
+        assert!(sigterm_received());
     }
 }
 
@@ -63,9 +64,14 @@ fn handler_write_is_visible_through_both_accessors() {
 
     assert!(sigterm_received());
     assert!(sigterm_flag().load(Ordering::Relaxed));
+    assert!(take_poweroff_request());
+    assert!(!take_poweroff_request());
+    assert!(sigterm_received());
     SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
     request_shutdown();
     request_shutdown();
+    assert!(take_poweroff_request());
+    assert!(!take_poweroff_request());
     assert!(sigterm_received());
     SIGTERM_RECEIVED.store(false, Ordering::Relaxed);
 }
@@ -92,6 +98,7 @@ struct RecordingStop {
     steps: Mutex<Vec<String>>,
     poweroff_refused: bool,
     paused: AtomicBool,
+    delivered: ShutdownDelivery,
     budget: Mutex<Option<Duration>>,
     halt_refused: bool,
 }
@@ -102,6 +109,7 @@ impl RecordingStop {
             steps: Mutex::new(Vec::new()),
             poweroff_refused: false,
             paused: AtomicBool::new(false),
+            delivered: ShutdownDelivery::Suspended,
             budget: Mutex::new(Some(GRACEFUL_BUDGET)),
             halt_refused: false,
         }
@@ -124,15 +132,15 @@ fn refused() -> io::Result<()> {
 }
 
 impl GuestStop for RecordingStop {
-    fn request_poweroff(&self) -> io::Result<()> {
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery> {
         if self.paused.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::WouldBlock.into());
+            return Ok(ShutdownDelivery::Deferred);
         }
         self.push("poweroff");
         if self.poweroff_refused {
-            return refused();
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(())
+        Ok(self.delivered)
     }
 
     fn poweroff_deadline(&self, started: Instant) -> Option<Instant> {
@@ -211,6 +219,7 @@ fn drive_with(
             on_wait(&clock, &deadline);
         },
         || clock.now(),
+        || false,
         || *deadline.lock().expect("deadline lock"),
         || *gave_up.lock().expect("gave up lock") = true,
         &null_log(),
@@ -262,7 +271,7 @@ fn drive_watchdog(
             on_wait(&clock, &deadline, &signalled);
         },
         || clock.now(),
-        || *signalled.lock().expect("signal lock"),
+        || std::mem::take(&mut *signalled.lock().expect("signal lock")),
         || *deadline.lock().expect("deadline lock"),
         || *gave_up.lock().expect("gave up lock") = true,
         &null_log(),
@@ -319,6 +328,35 @@ fn deferred_button_waits_for_resume_and_still_watches_teardown() {
     assert_eq!(run.steps, ["poweroff"]);
     assert_eq!(run.waited, Duration::from_secs(65));
     assert!(run.ended);
+}
+
+#[test]
+fn repeated_requests_redeliver_the_button_without_moving_the_deadline() {
+    let mut stop = RecordingStop::new();
+    stop.delivered = ShutdownDelivery::ButtonPressed;
+    *stop.budget.lock().unwrap() = Some(Duration::from_secs(5));
+    let run = drive_watchdog(&stop, |clock, _, request| {
+        if [1, 3, 6].contains(&clock.elapsed().as_secs())
+            && clock.elapsed().subsec_nanos() == 0
+        {
+            *request.lock().unwrap() = true;
+        }
+    });
+    assert_eq!(run.steps, ["poweroff", "poweroff", "halt"]);
+    assert_eq!(run.waited, Duration::from_secs(6) + HARD_BUDGET);
+}
+
+#[test]
+fn timed_delivery_retries_after_a_busy_controller() {
+    let stop = RecordingStop::new();
+    stop.paused.store(true, Ordering::Relaxed);
+    let run = drive_with(&stop, |clock, _| {
+        if clock.elapsed() == POLL_INTERVAL {
+            stop.paused.store(false, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(run.steps, ["poweroff", "halt"]);
+    assert_eq!(run.waited, GRACEFUL_BUDGET + HARD_BUDGET);
 }
 
 #[test]

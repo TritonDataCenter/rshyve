@@ -770,8 +770,10 @@ mod tests {
     struct NoStop;
 
     impl GuestStop for NoStop {
-        fn request_poweroff(&self) -> std::io::Result<()> {
-            Ok(())
+        fn request_poweroff(
+            &self,
+        ) -> std::io::Result<vmm_machine::signal::ShutdownDelivery> {
+            Ok(vmm_machine::signal::ShutdownDelivery::Suspended)
         }
         fn halt(&self) -> std::io::Result<()> {
             Ok(())

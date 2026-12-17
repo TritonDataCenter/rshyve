@@ -405,6 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_press_reaches_a_guest_that_cleared_the_boot_event() {
+        let (bus, pm, _) = attached_pm();
+        let button = u32::from(PM1_PWRBTN_STS);
+        pm.press_power_button();
+        // Linux clears status before enabling its fixed event handler.
+        bus.handle_out(SMI_CMD_PORT, 1, u32::from(ACPI_ENABLE));
+        bus.handle_out(PMBASE, 2, button);
+        bus.handle_out(PMBASE + 2, 2, u32::from(PM1_PWRBTN_EN));
+        assert!(!pm.sci.is_asserted());
+        pm.press_power_button();
+        assert!(pm.sci.is_asserted());
+        pm.press_power_button();
+        bus.handle_out(PMBASE, 2, button);
+        assert!(!pm.sci.is_asserted());
+    }
+
+    #[test]
     fn a_masked_button_stays_pending_until_acknowledged() {
         let (bus, pm, sink) = attached_pm();
         let button = u32::from(PM1_PWRBTN_STS);

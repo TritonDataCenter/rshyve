@@ -296,10 +296,10 @@ impl RunControl {
     pub(super) fn begin_shutdown(
         &self,
         timeout_secs: Option<NonZeroU32>,
+        wait: Duration,
     ) -> Result<(), StopFailure<std::io::Error>> {
-        let _guard = self
-            .lock_changing_within(STOP_WAIT)
-            .ok_or(StopFailure::Busy)?;
+        let _guard =
+            self.lock_changing_within(wait).ok_or(StopFailure::Busy)?;
         if !self.transition(VmRunState::Running, VmRunState::PoweringOff) {
             let state = self.get();
             if state != VmRunState::PoweringOff {

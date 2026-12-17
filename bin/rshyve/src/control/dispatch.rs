@@ -304,7 +304,7 @@ fn shutdown(
     ctrl: &VmController,
     timeout_secs: Option<std::num::NonZeroU32>,
 ) -> Response {
-    match ctrl.run.begin_shutdown(timeout_secs) {
+    match ctrl.run.begin_shutdown(timeout_secs, super::run_state::STOP_WAIT) {
         Ok(()) => {
             vmm_machine::signal::request_shutdown();
             let mut r = Response::ok();

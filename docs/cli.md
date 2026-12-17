@@ -247,7 +247,8 @@ take as long as it needs. Send `{"command":"shutdown","timeout_secs":60}`
 to force a halt if teardown has not begun within 60 seconds. The first
 explicit timeout (a positive integer in seconds, up to 4294967295)
 starts when accepted, even after an earlier untimed request. Repeating
-the request cannot change that deadline or send another button press.
+the request leaves that deadline unchanged. Once the guest clears the
+pending event, a new request can press the button again.
 Resume a paused VM before requesting shutdown.
 See [stopping a VM](platform.md#stopping-a-vm). `reset` and `stop`
 act immediately. `migrate-source` and `migrate-dest` refuse a

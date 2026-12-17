@@ -459,9 +459,12 @@ impl VmLifecycle for VmControl {
 /// The signal path and the `halt` verb stop through this, so a paused
 /// VM still stops.
 impl GuestStop for VmControl {
-    fn request_poweroff(&self) -> std::io::Result<()> {
-        self.stop.request_poweroff()?;
-        self.run_into_stop(&mut self.lock())
+    fn request_poweroff(
+        &self,
+    ) -> std::io::Result<vmm_machine::signal::ShutdownDelivery> {
+        let delivery = self.stop.request_poweroff()?;
+        self.run_into_stop(&mut self.lock())?;
+        Ok(delivery)
     }
 
     fn halt(&self) -> std::io::Result<()> {

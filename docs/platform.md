@@ -74,8 +74,12 @@ no base64 decode.
 ### Stopping a VM
 
 For a running rshyve VM, SIGTERM and control-socket `shutdown` request
-one fixed ACPI power-button event. Configure the guest to power off on
-that event. `vmadm stop` owns escalation for a managed VM. Use its
+a fixed ACPI power-button event. Configure the guest to power off on
+that event. Requests coalesce while the event is pending. Guests may
+clear the event during boot. If that happens, repeat the request after
+the guest has started its power-button handler.
+
+`vmadm stop` owns escalation for a managed VM. Use its
 `-t` option to set the timeout. A bare SIGTERM has no rshyve timeout.
 
 Socket `shutdown` reports `stopping` while the guest shuts down. By

@@ -455,9 +455,11 @@ mod tests {
     }
 
     impl GuestStop for FakeStop {
-        fn request_poweroff(&self) -> std::io::Result<()> {
+        fn request_poweroff(
+            &self,
+        ) -> std::io::Result<vmm_machine::signal::ShutdownDelivery> {
             self.poweroffs.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(vmm_machine::signal::ShutdownDelivery::Suspended)
         }
 
         fn halt(&self) -> std::io::Result<()> {

@@ -126,6 +126,11 @@ marker and a different log for each boot.
    `resume` and `stop` and confirm it remains paused past the timeout.
    Send SIGTERM, confirm the pause holds, then resume and check for
    the shutdown hook and S5 without sending another request.
+6. On a fresh boot, request socket shutdown as soon as the socket
+   responds, before Linux registers the button. Confirm the VMM logs
+   the request. If boot continues, wait for the guest service and fio,
+   then send SIGTERM to the verified VMM PID. Check for the shutdown
+   hook and S5. Repeat with SIGTERM first and socket shutdown second.
 
 ## Exercise rshyve NVMe under load
 
