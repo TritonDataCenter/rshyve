@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 mod backing;
+mod discard;
 pub use backing::BackingDisk;
 
 #[cfg(target_os = "illumos")]

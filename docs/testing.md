@@ -278,3 +278,12 @@ it back, on either transport.
 for one VMM boot with DTrace. It needs the global zone.
 [tools/profile/README.md](../tools/profile/README.md) tells how to use
 it.
+
+## SmartOS disk reclamation
+
+The shared disk layer checks writable raw zvols with `DKIOC_CANFREE`
+and uses `DKIOCFREE`. Regular ZFS files use `F_FREESP`. Other stores
+and read-only disks have no discard capability. The disk layer checks
+the entire list of byte ranges before freeing any, skips empty ranges,
+and never rounds out to ZFS block boundaries. A host error can leave
+earlier ranges freed. Repeating a discard is safe before any new writes.

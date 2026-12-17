@@ -26,6 +26,7 @@ pub struct BackingDisk {
     /// In bytes. The guest sees this size before the store is open, so
     /// the store must have it when it opens.
     capacity: u64,
+    can_discard: bool,
     disk: OnceLock<Arc<DiskSync>>,
     /// Two attaches must not both open the store.
     opening: Mutex<()>,
@@ -90,12 +91,14 @@ impl BackingDisk {
         disk: Arc<DiskSync>,
         log: &slog::Logger,
     ) -> Self {
+        let can_discard = !read_only && disk.can_discard();
         let slot = OnceLock::new();
         let _ = slot.set(disk);
         Self {
             path: path.to_path_buf(),
             read_only,
             capacity,
+            can_discard,
             disk: slot,
             opening: Mutex::new(()),
             log: log.clone(),
@@ -105,7 +108,7 @@ impl BackingDisk {
     /// Learn the size and close the store again. [`Self::attach`] opens
     /// it for the guest.
     ///
-    /// The probe holds the store for one open and one fstat, at VMM
+    /// The probe holds the store for one open and capability checks, at VMM
     /// start. The last increment comes later, at the gate. It opens in
     /// the mode the attach uses, so a store this process cannot write
     /// fails here, before the source gives the guest up.
@@ -116,7 +119,8 @@ impl BackingDisk {
     ) -> io::Result<Self> {
         // open_disk also refuses a writable block node, which would
         // fail at the attach.
-        let probe = open_disk(path, read_only)?;
+        let probe = Arc::new(open_disk(path, read_only)?);
+        let can_discard = !read_only && super::discard::probe(&probe).is_some();
         let capacity = store_len(&probe)?;
         drop(probe);
         slog::info!(log, "disk opens after the migration commits";
@@ -125,6 +129,7 @@ impl BackingDisk {
             path: path.to_path_buf(),
             read_only,
             capacity,
+            can_discard,
             disk: OnceLock::new(),
             opening: Mutex::new(()),
             log: log.clone(),
@@ -137,6 +142,11 @@ impl BackingDisk {
 
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Available before a deferred open, just like capacity.
+    pub fn can_discard(&self) -> bool {
+        self.can_discard
     }
 
     pub fn is_attached(&self) -> bool {
@@ -192,7 +202,14 @@ impl BackingDisk {
                 format!("{now} bytes; the guest has {} bytes", self.capacity),
             ));
         }
-        DiskSync::new(Arc::new(file), self.read_only, &self.log)
+        let disk = DiskSync::new(Arc::new(file), self.read_only, &self.log)?;
+        if self.can_discard && !disk.can_discard() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "disk lost discard support",
+            ));
+        }
+        Ok(disk)
     }
 
     fn named(&self, e: io::Error) -> io::Error {
