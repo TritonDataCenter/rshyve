@@ -31,6 +31,12 @@ feature, or a security fix.
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
 
+### Security
+
+- The VMM workspace and both standalone guest tools now require
+  `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## 0.9.0 - 2026-12-01
 
 ### Added
