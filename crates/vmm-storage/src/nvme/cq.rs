@@ -12,12 +12,14 @@
 //! lock raises them once it is released.
 
 use std::io;
+use std::sync::atomic::{fence, Ordering};
 
 use vmm_core::mem::MemCtx;
 use vmm_devices::pci::msix::MsixTable;
 
 use super::bits::*;
-use super::queues::{CompQueue, NvmeState};
+use super::dbbuf::Pointer;
+use super::queues::{io_queue_id, CompQueue, NvmeState};
 use super::MsiPolicy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,16 +77,25 @@ impl CompQueue {
             ));
         };
 
-        let mut entry = [0u8; CQE_SIZE];
-        entry[CQE_DW0..CQE_DW0 + 4].copy_from_slice(&cqe.cdw0.to_le_bytes());
-        entry[CQE_SQHD..CQE_SQHD + 2].copy_from_slice(&sq_head.to_le_bytes());
-        entry[CQE_SQID..CQE_SQID + 2].copy_from_slice(&cqe.sqid.to_le_bytes());
-        entry[CQE_CID..CQE_CID + 2].copy_from_slice(&cqe.cid.to_le_bytes());
+        let mut body = [0u8; CQE_STATUS];
+        body[CQE_DW0..CQE_DW0 + 4].copy_from_slice(&cqe.cdw0.to_le_bytes());
+        body[CQE_SQHD..CQE_SQHD + 2].copy_from_slice(&sq_head.to_le_bytes());
+        body[CQE_SQID..CQE_SQID + 2].copy_from_slice(&cqe.sqid.to_le_bytes());
+        body[CQE_CID..CQE_CID + 2].copy_from_slice(&cqe.cid.to_le_bytes());
         // Status bits 15:1, phase tag bit 0.
         let status = (cqe.status << 1) | u16::from(self.phase);
-        entry[CQE_STATUS..CQE_STATUS + 2]
-            .copy_from_slice(&status.to_le_bytes());
-        mem.write(gpa, &entry)?;
+
+        let outside = || {
+            io::Error::new(io::ErrorKind::InvalidInput, "CQ entry is unmapped")
+        };
+        let slot = mem.lookup(gpa, CQE_SIZE).ok_or_else(outside)?;
+        slot.write_bytes(&body)?;
+        // A driver that sees the phase bit turn takes the whole entry
+        // as written, so the status word goes last and in one store.
+        fence(Ordering::Release);
+        slot.subregion(CQE_STATUS, 2)
+            .ok_or_else(outside)?
+            .write(&status.to_le())?;
 
         self.tail += 1;
         if self.tail >= self.size {
@@ -154,6 +165,102 @@ pub(super) fn post_or_hold(
 }
 
 impl NvmeState {
+    /// [`post_or_hold`] for I/O CQ `idx`. `None` when the queue is
+    /// gone.
+    ///
+    /// A driver with shadow doorbells reports its head without a
+    /// doorbell write, so a queue that looks full is looked at again
+    /// first, and a completion that has to wait asks for the write.
+    pub(super) fn post_io(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+        cqe: Cqe,
+        sq_head: u16,
+        tag: Option<u16>,
+    ) -> Option<io::Result<Posted>> {
+        let qid = io_queue_id(idx);
+        let shadowed = self.dbbuf.is_some();
+        if shadowed && !self.io_cqs.get(idx)?.as_ref()?.has_room() {
+            if let Err(error) = self.io_cq_head(mem, idx, None) {
+                return Some(Err(error));
+            }
+        }
+        let cq = self.io_cqs.get_mut(idx)?.as_mut()?;
+        let posted =
+            post_or_hold(mem, &mut self.irqs, qid, cq, cqe, sq_head, tag);
+        if shadowed && matches!(posted, Ok(Posted::Held)) {
+            if let Err(error) = self.drain_held(mem, idx) {
+                return Some(Err(error));
+            }
+        }
+        Some(posted)
+    }
+
+    /// Take the head of I/O CQ `idx` from the driver's shadow copy.
+    /// A doorbell write only says to look: its value may be older than
+    /// what was already read there. `rung` is the value of one, which
+    /// is the head only for a driver that has put nothing in its copy
+    /// yet.
+    pub(super) fn io_cq_head(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+        rung: Option<u16>,
+    ) -> io::Result<()> {
+        let which = Pointer::CqHead(io_queue_id(idx));
+        let Self { io_cqs, dbbuf, .. } = self;
+        let (Some(bufs), Some(cq)) =
+            (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
+        else {
+            return Ok(());
+        };
+        let moved = match (bufs.driver(which), rung) {
+            (Some(head), _) => cq.advance_head(head),
+            (None, Some(head)) if bufs.by_register(which) => {
+                let moved = cq.advance_head(head);
+                if moved {
+                    bufs.rang(which, head)?;
+                }
+                moved
+            }
+            (None, _) => false,
+        };
+        if !moved {
+            return Ok(());
+        }
+        self.drain_held(mem, idx)
+    }
+
+    /// Write what I/O CQ `idx` holds into the space it has. While
+    /// anything is still held, the driver is asked to write the
+    /// doorbell when it next moves the head: it sends none otherwise,
+    /// and nothing else would find the space.
+    pub(super) fn drain_held(
+        &mut self,
+        mem: &MemCtx,
+        idx: usize,
+    ) -> io::Result<()> {
+        loop {
+            self.flush_held(mem, Some(idx))?;
+            let Self { io_cqs, dbbuf, .. } = self;
+            let (Some(bufs), Some(cq)) =
+                (dbbuf.as_mut(), io_cqs.get_mut(idx).and_then(Option::as_mut))
+            else {
+                return Ok(());
+            };
+            if cq.held.is_empty() {
+                return Ok(());
+            }
+            let moved = bufs
+                .arm(Pointer::CqHead(io_queue_id(idx)), cq.head)
+                .is_some_and(|head| cq.advance_head(head));
+            if !moved {
+                return Ok(());
+            }
+        }
+    }
+
     /// Write what CQ `idx` holds while it has space, `None` being the
     /// admin CQ, and give back the tags of what was written.
     pub(super) fn flush_held(
@@ -165,7 +272,7 @@ impl NvmeState {
         for (sqid, head) in heads.iter_mut().enumerate() {
             *head = self.sq_head(sqid as u16);
         }
-        let qid = idx.map_or(ADMIN_QUEUE_ID, |idx| idx as u16 + 1);
+        let qid = idx.map_or(ADMIN_QUEUE_ID, io_queue_id);
         let cq = match idx {
             None => self.admin_cq.as_mut(),
             Some(idx) => self.io_cqs.get_mut(idx).and_then(Option::as_mut),

@@ -322,6 +322,57 @@ fn a_delete_that_times_out_posts_no_completion() {
     assert_ne!(csts & CSTS_CFS, 0, "the controller is not fatal");
 }
 
+/// A backend may keep a finished request back to report with later
+/// ones, and those can wait on the store for another queue. A Delete
+/// Queue takes what was kept, so it waits only for its own transfers.
+#[test]
+fn a_delete_takes_what_the_backend_finished_and_kept_back() {
+    let manual = Manual::new(IO_QDEPTH);
+    let mut h = Harness::manual(&manual);
+    h.enable();
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+
+    let mut tail = 0;
+    io_submit(&mut h, &mut tail, Sqe::read(0, 8, 0x50000, 0), 0x57);
+    manual.finish_and_keep();
+
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_DELETE_IO_SQ,
+        cdw10: 1,
+        ..Sqe::default()
+    });
+    assert_eq!(cqe.status(), Status::SUCCESS);
+    assert_eq!(h.csts() & CSTS_CFS, 0, "the delete missed its fence");
+    assert_eq!(manual.at_once_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(manual.at_once.load(Ordering::SeqCst), 0);
+}
+
+/// A drain that finishes what the backend kept back raises the
+/// interrupt before it is found done: a migration reads the device
+/// state under the same hold of the lock.
+#[test]
+fn a_drain_owes_no_interrupt_for_what_it_took_from_the_backend() {
+    let manual = Manual::new(IO_QDEPTH);
+    let mut h = Harness::manual(&manual);
+    h.enable();
+    h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+
+    let mut tail = 0;
+    io_submit(&mut h, &mut tail, Sqe::read(0, 8, 0x50000, 0), 0x58);
+    manual.finish_and_keep();
+    let before = h.msi_count();
+
+    let (mut st, drained) =
+        h.ctrl.drain_all(h.ctrl.lock(), FENCE_BUDGETS.reset);
+    let sent = h.msi_count();
+    h.ctrl.reopen(&mut st);
+    drop(st);
+    assert!(drained);
+    assert_eq!(sent, before + 1, "the drain ended with an interrupt owed");
+    let read = h.wait_cqe(CQ1, 0, true);
+    assert_eq!((read.cid, read.status()), (0x58, Status::SUCCESS));
+}
+
 /// After a missed fence the admin queue stops with the I/O queues.
 #[test]
 fn a_failed_fence_stops_the_admin_queue() {

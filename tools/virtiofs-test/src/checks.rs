@@ -253,9 +253,25 @@ fn vsock_bulk(port: u32) -> Check {
 
 /// Open a stream to the host on `port`.
 fn vsock_connect(port: u32) -> Result<OwnedFd, String> {
+    connect_host(port).map_err(|e| format!("connect to host:{port}: {e}"))
+}
+
+/// The locked VMM must reset guest-initiated connections, even when a
+/// host echo server is waiting on the port.
+pub fn guest_connect_refused() -> Check {
+    match connect_host(VSOCK_ECHO_PORT) {
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+            Ok("guest connection reset".to_string())
+        }
+        Err(e) => Err(format!("expected a connection reset, got {e}")),
+        Ok(_) => Err("guest connected to host".to_string()),
+    }
+}
+
+fn connect_host(port: u32) -> std::io::Result<OwnedFd> {
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return Err(format!("socket(AF_VSOCK): {}", last_err()));
+        return Err(std::io::Error::last_os_error());
     }
     let sock = OwnedFd(fd);
     let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
@@ -270,7 +286,7 @@ fn vsock_connect(port: u32) -> Result<OwnedFd, String> {
         )
     };
     if rc != 0 {
-        return Err(format!("connect to host:{port}: {}", last_err()));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(sock)
 }

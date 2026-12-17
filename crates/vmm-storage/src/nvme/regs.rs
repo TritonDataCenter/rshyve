@@ -201,6 +201,7 @@ impl NvmeController {
     fn enable(&self, new_cc: u32) {
         let mut st = self.lock();
         st.cc = new_cc;
+        st.dbbuf = None;
 
         // A fence deadline has already passed on this controller, so a
         // worker can still be inside a transfer on pages the driver has

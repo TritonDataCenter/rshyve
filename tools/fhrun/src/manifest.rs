@@ -576,6 +576,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_metadata_survives_the_guest_spec_json_round_trip() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+                "name":"x", "bin":"/b", "kernel":"/k", "init":"/i",
+                "guest_metadata":{"jobs":[{"id":9007199254740993,"args":["a\"b","\u03bb"]},null]}
+            }"#,
+        )
+        .expect("parse manifest");
+        let bytes = serde_json::to_vec_pretty(&manifest.to_guest_spec("/app"))
+            .expect("serialize guest spec");
+        let spec: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("parse guest spec");
+        assert_eq!(
+            spec["metadata"],
+            serde_json::json!({"jobs":[{"id":9007199254740993_u64,"args":["a\"b","λ"]},null]})
+        );
+    }
+
+    #[test]
     fn guest_spec_carries_no_host_only_fields() {
         let files = TestFiles::new();
         let mut m = manifest(&files);

@@ -517,6 +517,11 @@ impl SubMapping {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Whether a write through this mapping is allowed.
+    pub fn is_writable(&self) -> bool {
+        self.prot.contains(Prot::WRITE)
+    }
 }
 
 /// A guest range a device resolves once and then reads and writes

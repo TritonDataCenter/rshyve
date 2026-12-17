@@ -1,0 +1,224 @@
+# Testing rshyve and firehyve on SmartOS
+
+Use this checklist for a feature branch. Start with the build and both Linux
+guest checks. Measure performance only after correctness passes. Keep host
+addresses, keys, guest images, transcripts and site-specific scripts outside
+the repository and PR. [General testing](docs/testing.md) covers local tests,
+manual boot and other devices.
+
+## Build an identifiable pair
+
+Fetch the base and feature refs. Record their full object IDs. Use the same
+toolchain, build flags and guest images for both. On an illumos builder with
+the [build prerequisites](docs/testing.md#build), use a **fresh checkout per
+revision**. Run these commands in each checkout, with Bash.
+
+```bash
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:/opt/tools/bin:/opt/local/bin:$PATH"
+git submodule update --init third_party/libtpms
+test -z "$(git status --porcelain --ignore-submodules=none)"
+git rev-parse HEAD
+git submodule status third_party/libtpms
+rustc -V
+cargo -V
+eval "$(tools/build-stamp.sh)"
+cargo build --locked --release -j 10 -p rshyve -p firehyve
+tools/check-needed.sh target/release/{rshyve,firehyve}
+for binary in target/release/{rshyve,firehyve}; do
+    "$binary" --version
+    digest -a sha256 "$binary"
+done
+cargo test --locked --release -j 10 -p vmm_storage --lib nvme
+```
+
+Run `cargo test --workspace --locked --no-fail-fast -j 10` on the feature
+revision as well. Record the exit status and totals, including ignored tests.
+Run `cargo audit` separately and keep existing exceptions visible.
+
+For a builder without Git access, export each revision from a trusted
+checkout. The root archive omits the contents of the submodule. The following
+commands prepare one revision locally, with `rev` set to its full commit ID.
+
+```bash
+set -euo pipefail
+stage=$(mktemp -d)
+git archive "$rev" | tar xf - -C "$stage"
+tpm=$(git rev-parse "${rev}:third_party/libtpms")
+git -C third_party/libtpms archive "$tpm" | tar xf - -C "$stage/third_party/libtpms"
+source tools/build-rev.sh
+build_stamp_exports "$PWD" "$rev" > "$stage/stamp.env"
+```
+
+Transfer only that tree to a new, empty directory on the builder. Source
+`./stamp.env` there instead of running the Git and stamp commands above.
+Never reuse a target directory across source copies with preserved timestamps.
+
+Copy just the two release binaries per revision into separate directories on
+the test node. Compare SHA-256 and `--version` on both machines. Stop on a
+mismatch, a dirty stamp or an unstamped executable. Leave installed VMMs
+alone. Record `uname -a`, UTC start time and a unique run ID.
+
+## Boot firehyve
+
+Use a private staging directory and a unique VM name for each run. Check that
+the name is absent from `/dev/vmm` first. The runner cleans up that exact name.
+The test node needs `socat`. The staging machine needs the Rust musl target,
+cpio, Python 3 and rsync. Set `VMM_FIREHYVE_HOST`, `VMM_FIREHYVE_KEY`,
+`VMM_FIREHYVE_DIR` and `VMM_FIREHYVE_BIN` in the local environment. The
+last variable points to the local copy of the illumos executable.
+
+Use a Linux kernel with RNG and vsock. To build one with
+Docker and stage the fixture from the repository root, run
+
+```bash
+(cd kernel && KERNEL_EXTRA_CONFIG="rng.config vsock.config" \
+    KERNEL_OUT_SUFFIX=-guest ./build.sh)
+export VMM_FIREHYVE_KERNEL_SRC="$PWD/kernel/vmlinux-fastboot-guest"
+rustup target add x86_64-unknown-linux-musl
+tools/virtiofs-stage.sh
+```
+
+On the node, in that staging directory, run
+
+```bash
+export VMM_FIREHYVE_VM="fh-$(uuid -v4 | cut -c1-12)"
+test ! -e "/dev/vmm/$VMM_FIREHYVE_VM" || exit 1
+bash virtiofs-run.sh devices || exit 1
+test ! -e "/dev/vmm/$VMM_FIREHYVE_VM"
+```
+
+Require `VFSTEST: DONE pass=4 fail=0 result=OK`, the host echo transcript
+and `VIRTIOFS-TEST: PASS`. Save `run-devices.log` before reusing a directory.
+The four checks cover RNG binding, RNG data, refusal of guest-initiated
+vsock connects and host-initiated echo. The runner stops the VM after the
+verdict, so check guest-initiated shutdown separately.
+
+The privilege lock is mandatory. It rejects virtio-fs at startup even
+with read-only shares. The old default share tests cannot boot this VMM.
+
+## Exercise rshyve NVMe under load
+
+Use the lab's pre-provisioned, offline Linux guest harness. Do not rerun its
+setup script. Reserve the harness, check for other benchmark zones by alias,
+and use a private clone of the prepared boot disk plus private input, output,
+seed and scratch zvols. Copy the seed contents. Use a fresh run directory,
+with the runner's work directory and zvol parent both pointing at this run.
+Use a read-only LOFS mount of the selected binary directory at `/rt` and
+set the zone's `rshyve-path` to `/rt/rshyve`. Check the running process's
+`/proc/<pid>/object/a.out` digest against the staged binary.
+
+| PCI slot | Guest device | Purpose |
+| --- | --- | --- |
+| 4 | virtio-blk | Prepared UEFI Linux boot disk with fio and systemd |
+| 5 | virtio-blk | Input tar, extracted to `/root/in` |
+| 6 | virtio-blk | Output tar of `/root/out` |
+| 7 | virtio-blk | NoCloud seed with per-boot runner |
+| 8 | NVMe | **Disposable 8 GiB disk, overwritten in full** |
+
+Use four vCPUs, 8 GiB RAM and no NIC. The per-boot script prints
+`NVB_BEGIN`, runs `bash /root/in/run.sh`, records its status in
+`/root/out/rc`, writes the output tar, syncs and prints `NVB_END`.
+The shutdown test ends the VM before that last step.
+
+From the checkout, prepare the two input archives outside the tree.
+
+```bash
+set -euo pipefail
+payload=$(mktemp -d)
+cp tools/nvme-guest-test.sh "$payload/run.sh"
+for test in verify shutdown; do
+    mode=erase-nvme-scratch
+    if [[ $test = shutdown ]]; then mode=shutdown; fi
+    echo "$mode" > "$payload/mode"
+    COPYFILE_DISABLE=1 tar --format ustar -cf "$payload/$test.tar" \
+        -C "$payload" run.sh mode
+done
+echo "$payload"
+```
+
+### Run the checks
+
+On the node, copy the payloads into the private run directory. Use a unique
+tag per boot. For the normal verify payload, invoke the lab runner from that
+directory. Set `RSHYVE_DIR` to the absolute directory containing the selected
+binary. Verify the runner uses the private zvol paths **before** starting it.
+
+```bash
+export RSHYVE_DIR="$PWD/$candidate"
+bash nvb_run.sh rshyve nvme "$tag-verify" verify.tar 300
+```
+
+The guest script refuses the wrong controller, size, partition layout, mounts
+or holders. Confirm separately that the disk is disposable. Expect these
+results in the tag's output directory.
+
+1. `random.json` and `sequential.json` show successful CRC32C write and
+   read-back. The four random jobs have separate 512 MiB ranges. The 1 MiB
+   sequential job covers the whole disk. fio 3.39 can prefix the random
+   job's JSON with a multi-writer warning. Preserve the raw output, confirm
+   the 512 MiB offset increment, then parse from the first opening brace.
+   Require both read and write totals of 2 GiB random and 8 GiB sequential.
+2. Ten resets, two seconds apart, overlap 4 KiB reads and a rate-limited
+   verifying writer on disjoint ranges. Require both jobs to finish without
+   errors and the controller to return live. Check `reset.log` for timeouts,
+   aborts, fatal states and I/O errors before interpreting any detach noise.
+3. Each of ten driver unbinds starts after reads progress. The detached
+   reader may fail when the namespace disappears. Its five-second runtime
+   bounds the usual wait when it keeps running. Each bind must bring the
+   disk back live and pass a fresh 64 MiB verification. Require ten
+   `rebind N verified` lines and check all ten `rebind-N.json` files.
+4. Require `NVB_END rc=0`, `out/rc` equal to zero and no unexpected errors in
+   `dmesg.log`, `console.log` or `platform.log`. A host timeout, missing archive,
+   panic, device fence or fatal error is a failed run. Do not count partial
+   cycles as a pass.
+
+Boot `shutdown.tar` separately with a fresh tag. The original lab runner
+waits for `NVB_END` and calls `zoneadm halt`, which cannot prove poweroff.
+In the private runner, replace its completion loop for this payload with
+the following check. Here `U` is the test zone UUID, `C` its console log and
+`msgs` the runner's log decoder. Skip output extraction for this payload.
+
+```bash
+ok=no
+for i in $(seq 1 90); do
+    if [[ $(zoneadm -z "$U" list -p | cut -d: -f3) == installed ]]; then
+        msgs "$C" | grep -Eq 'NVB_SHUTDOWN reads=[1-9][0-9]*' && ok=yes
+        break
+    fi
+    sleep 1
+done
+```
+
+Require `ok=yes` and a clean poweroff in the logs **before** cleanup.
+A forced halt on timeout is cleanup only. Save the logs before uninstalling
+the test zone. Check that its exact UUID has no remaining zone or dataset.
+
+### Performance and follow-up coverage
+
+For a short session, prioritize one complete correctness pass and shutdown.
+If time permits, repeat with `primarycache=metadata` on the private data
+zvol. Record the original value **and source** and restore them on every exit.
+Metadata-only caching still caches metadata. It does not disable drive caches.
+
+For a full comparison, run candidate NVMe, base NVMe, candidate virtio-blk
+and C bhyve virtio-blk, then reverse the order. Repeat for both cache modes.
+Keep the guest, disk preparation, CPU count and RAM identical. Use direct
+io_uring, warm the disk, then run two 15-second samples per workload after
+a two-second ramp. Check every fio JSON job's error field before using its
+numbers. Retain per-run IOPS, MiB/s, p99 completion latency and host counters.
+
+| Workload | Jobs × depth |
+| --- | --- |
+| 4 KiB random reads and writes, separately | 4 × 32 and 1 × 1 |
+| 4 KiB mixed random I/O | 4 × 8 |
+| 1 MiB sequential reads and writes, separately | 1 × 16 |
+
+Report the commits, hashes, run tags, guest kernel, test counts, timeouts,
+retries and untested cases. Repeat apparent regressions on a shared host
+before drawing conclusions. Migration, Windows and alternative storage
+backends require their own fixtures and test windows.
+
+Remove only the disposable volumes and boot clone created for this run.
+Verify the original disks and cache properties are unchanged. Never sweep
+unrelated zones or kernel VM instances by wildcard.

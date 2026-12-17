@@ -152,7 +152,7 @@ use `pkill rshyve` or a pattern that matches other VMs. Do not touch a
 These scripts run a whole test on an illumos node. They run as root in
 the global zone. Use them only on a node that you control.
 
-### virtio-fs, virtio-rnd and virtio-vsock
+### Firehyve RNG and vsock smoke test
 
 `tools/virtiofs-stage.sh` builds the guest init (musl), a fixture
 directory and an initramfs on your machine, and copies them with the
@@ -161,22 +161,32 @@ guest kernel to the node. Set `VMM_FIREHYVE_HOST` (`user@host`) and
 firehyve binary too. Build the guest kernel first:
 
 ```bash
-cd kernel && KERNEL_EXTRA_CONFIG="virtiofs.config container.config rng.config" \
-  KERNEL_OUT_SUFFIX=-container-rng ./build.sh
-cd .. && VMM_FIREHYVE_BIN=target/release/firehyve tools/virtiofs-stage.sh
+(cd kernel && KERNEL_EXTRA_CONFIG="rng.config vsock.config" \
+    KERNEL_OUT_SUFFIX=-devices ./build.sh)
+export VMM_FIREHYVE_KERNEL_SRC="$PWD/kernel/vmlinux-fastboot-devices"
+VMM_FIREHYVE_BIN=target/release/firehyve tools/virtiofs-stage.sh
 ```
 
-Then run the test on the node:
+On the node, change to the staging directory. Use a unique VM name because
+the runner destroys the named instance on cleanup.
 
 ```bash
-/var/tmp/virtiofs-test/virtiofs-run.sh [rw|ro|container|entrypoint|all]
+export VMM_FIREHYVE_VM="fh-$(uuid -v4 | cut -c1-12)"
+test ! -e "/dev/vmm/$VMM_FIREHYVE_VM" || exit 1
+bash virtiofs-run.sh devices
 ```
 
-With no argument, the script boots the VM twice. On the read-write
-share, every mutation must succeed. On the `ro` share, every mutation
-must fail with EROFS. Each check prints one `VFSTEST:` line, and the run
-ends with `VIRTIOFS-TEST: PASS` or `FAIL`. The same boot also tests
-virtio-rnd and a vsock echo in both directions.
+Require `VIRTIOFS-TEST: PASS`. This mode boots without a filesystem share.
+It checks the RNG driver and data, a host-initiated vsock echo and the
+expected rejection of guest-initiated connections. The host checks for the
+echo, the privilege drop and the VMM's explicit refusal in the log.
+
+### Older share-based fixtures
+
+Current firehyve requires the privilege lock and rejects virtio-fs at
+startup, including read-only shares. The runner's default `both`, `rw`,
+`ro`, container and entrypoint modes require a VMM that supports shares.
+They cannot serve as smoke tests for a locked build.
 
 To boot a container image as the guest root filesystem, stage an image
 with `tools/virtiofs-container-stage.sh <image>` and run the `container`

@@ -11,10 +11,12 @@ use vmm_core::mem::MemCtx;
 
 use super::bits::*;
 use super::cq::{post_or_hold, Cqe};
+use super::dbbuf::{DoorbellBuffers, Pointer, Unwritten};
 use super::locked::Locked;
 use super::prp::write_to_prp;
 use super::queues::{
-    io_queue_index, CompQueue, NvmeState, QueueInstance, SubQueue,
+    io_queue_id, io_queue_index, valid_queue_base, CompQueue, NvmeState,
+    QueueInstance, SubQueue,
 };
 use super::NvmeController;
 
@@ -47,11 +49,9 @@ impl NvmeController {
     /// Process admin SQ doorbell: parse and execute admin commands inline.
     pub(super) fn admin_sq_doorbell(&self, new_tail: u16) {
         let mut st = self.lock();
-        match &mut st.admin_sq {
-            Some(sq) if new_tail < sq.size => sq.tail = new_tail,
-            _ => return,
+        if st.admin_doorbell(Pointer::SqTail(ADMIN_QUEUE_ID), new_tail) {
+            drop(self.run_admin(st));
         }
-        drop(self.run_admin(st));
     }
 
     /// Run admin commands until the SQ is empty, or until the admin CQ
@@ -235,6 +235,9 @@ impl NvmeController {
             ADMIN_OPC_GET_LOG_PAGE => {
                 Self::admin_get_log_page(mem, prp1, prp2, cdw10)
             }
+            ADMIN_OPC_DBBUF_CONFIG => {
+                self.admin_dbbuf_config(st, mem, prp1, prp2)
+            }
             // Only reached past the limit: run_admin holds the rest.
             ADMIN_OPC_ASYNC_EVENT_REQUEST => (SC_AER_LIMIT_EXCEEDED, 0),
             _ => (SC_INVALID_OPCODE | (SC_DNR), 0),
@@ -316,6 +319,108 @@ impl NvmeController {
         (SC_SUCCESS, 0)
     }
 
+    /// Doorbell Buffer Config: the driver's shadow doorbell page and
+    /// the EventIdx page.
+    ///
+    /// The driver has rung every queue by register until now, so its
+    /// copy of each pointer starts from the one held here, and the
+    /// EventIdx with it.
+    fn admin_dbbuf_config(
+        &self,
+        st: &mut NvmeState,
+        mem: &MemCtx,
+        shadow: u64,
+        eventidx: u64,
+    ) -> (u16, u32) {
+        let page_ok = |gpa: u64| {
+            valid_queue_base(gpa)
+                && DoorbellBuffers::writable(&self.physmap, gpa)
+        };
+        if shadow == eventidx || !page_ok(shadow) || !page_ok(eventidx) {
+            return (SC_INVALID_FIELD | SC_DNR, 0);
+        }
+        // A driver that names pages a second time has its pointers in
+        // the first ones, ahead of what was last read there.
+        let (mut new_shadow, mut new_eventidx) = (true, true);
+        let mut was = None;
+        if let Some(old) = st.dbbuf.as_mut() {
+            let (was_shadow, was_eventidx) = old.pages();
+            new_shadow = was_shadow != shadow;
+            new_eventidx = was_eventidx != eventidx;
+            for (idx, sq) in st.io_sqs.iter_mut().enumerate() {
+                let which = Pointer::SqTail(io_queue_id(idx));
+                if let (Some(sq), Some(tail)) = (sq, old.driver(which)) {
+                    sq.advance_tail(tail);
+                }
+            }
+            for (idx, cq) in st.io_cqs.iter_mut().enumerate() {
+                let which = Pointer::CqHead(io_queue_id(idx));
+                if let (Some(cq), Some(head)) = (cq, old.driver(which)) {
+                    cq.advance_head(head);
+                }
+            }
+            was = Some(old.unwritten());
+        }
+        // The driver may be moving its pointers in a shadow page it
+        // named before, and a value written back there could be an
+        // older one.
+        if new_shadow || new_eventidx {
+            let pages = DoorbellBuffers::new(
+                Arc::clone(&self.physmap),
+                shadow,
+                eventidx,
+            );
+            if let Err(status) =
+                Self::start_buffers(st, pages, new_shadow, new_eventidx, was)
+            {
+                return (status, 0);
+            }
+        }
+        // What the old pages held is acted on now: the driver sent no
+        // doorbell write for it and may send none.
+        for idx in 0..MAX_IO_QUEUES {
+            let written = st.drain_held(mem, idx);
+            self.held_written(st, written);
+        }
+        self.admit_all(st);
+        (SC_SUCCESS, 0)
+    }
+
+    /// Put every queue's pointers in whichever of the two pages of
+    /// `bufs` is new, and use `bufs` from here on.
+    fn start_buffers(
+        st: &mut NvmeState,
+        mut bufs: DoorbellBuffers,
+        new_shadow: bool,
+        new_eventidx: bool,
+        was: Option<Unwritten>,
+    ) -> Result<(), u16> {
+        for (which, at) in st.sq_tails().chain(st.cq_heads()) {
+            if new_shadow && bufs.set_driver(which, at).is_err() {
+                return Err(SC_INVALID_FIELD | SC_DNR);
+            }
+            if new_eventidx && bufs.set_eventidx(which, at).is_err() {
+                return Err(SC_INVALID_FIELD | SC_DNR);
+            }
+        }
+        if let Some(was) = was {
+            bufs.named_after(&was, !new_shadow);
+        }
+        st.dbbuf = Some(bufs);
+        Ok(())
+    }
+
+    /// Start a new queue's shadow pointer and EventIdx from zero. The
+    /// slot may hold what a deleted queue left there.
+    fn start_shadow(st: &mut NvmeState, which: Pointer) -> bool {
+        let Some(bufs) = st.dbbuf.as_mut() else {
+            return true;
+        };
+        bufs.set_driver(which, 0)
+            .and_then(|()| bufs.set_eventidx(which, 0))
+            .is_ok()
+    }
+
     /// Create I/O Completion Queue.
     pub(super) fn admin_create_io_cq(
         &self,
@@ -351,7 +456,9 @@ impl NvmeController {
         if !self.queue_base_ok(prp1, qsize.into(), CQE_SIZE) {
             return (SC_INVALID_FIELD | SC_DNR, 0);
         }
-
+        if !Self::start_shadow(st, Pointer::CqHead(qid)) {
+            return (SC_INTERNAL_ERROR, 0);
+        }
         let instance = st.next_instance();
         st.set_cq(
             idx,
@@ -408,7 +515,9 @@ impl NvmeController {
         if !self.queue_base_ok(prp1, qsize.into(), SQE_SIZE) {
             return (SC_INVALID_FIELD | SC_DNR, 0);
         }
-
+        if !Self::start_shadow(st, Pointer::SqTail(qid)) {
+            return (SC_INTERNAL_ERROR, 0);
+        }
         let instance = st.next_instance();
         st.set_sq(
             idx,
