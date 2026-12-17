@@ -194,6 +194,43 @@ fn a_reset_does_not_wait_for_the_backing_store() {
     });
 }
 
+#[cfg(target_os = "illumos")]
+#[test]
+#[ignore = "requires TMPDIR on ZFS"]
+fn discard_in_flight_blocks_a_new_driver_until_it_lands() {
+    use std::os::unix::fs::FileExt;
+
+    let mut h = dwz_harness(&DwzCase {
+        rtype: bits::VIRTIO_BLK_T_DISCARD,
+        segs: &[encode_seg(0, 1, 0)],
+        ..Default::default()
+    });
+    assert!(h.block.disk.can_discard());
+    let ctx = &h.block.ctx;
+    let (reached, release) = park_at_backend(ctx);
+    h.block.notify_queue(0, &mut h.queues, &h.physmap);
+    wait_for("discard never reached the disk", || {
+        reached.load(Ordering::Acquire)
+    });
+    VirtioDevice::reset(&h.block);
+    let tag = current_tag(&ctx.access, 0);
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let file = &h.backing;
+        scope.spawn(move || {
+            let _ticket = ctx.backend.admit(&ctx.access, tag, true).unwrap();
+            file.write_all_at(&[0x55; 512], 0).unwrap();
+            tx.send(()).unwrap();
+        });
+        let early = rx.recv_timeout(LONG_ENOUGH);
+        release.store(true, Ordering::Release);
+        assert!(early.is_err());
+        rx.recv_timeout(RESET_BUDGET).unwrap();
+    });
+    assert_eq!(read_backing(&h, 512), vec![0x55; 512]);
+    assert_eq!(h.queues[0].read_used_ring_idx(&h.physmap), 0);
+}
+
 // A device can be dropped while a worker is still inside a syscall,
 // on an unplug or a teardown. The worker must not resume against a
 // bare descriptor number: the host reopens those, and the write would
@@ -487,7 +524,7 @@ fn a_worker_drops_requests_from_a_closed_session() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
-        nodelete: true,
+        can_discard: false,
     };
     thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
@@ -580,7 +617,7 @@ fn a_worker_batch_does_not_span_a_reset() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
-        nodelete: true,
+        can_discard: false,
     };
     thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
@@ -690,7 +727,7 @@ fn an_interrupt_is_raised_outside_the_guest_access_section() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: false,
-        nodelete: true,
+        can_discard: false,
     };
     let worker = thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)

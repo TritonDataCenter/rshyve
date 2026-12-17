@@ -861,7 +861,7 @@ fn a_wake_sends_an_idle_worker_to_the_gate() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
-        nodelete: true,
+        can_discard: false,
     };
     let worker = thread::spawn(move || {
         blk_io_worker(rx, worker_disk(file), limits, ctx)

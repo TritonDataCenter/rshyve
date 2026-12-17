@@ -129,7 +129,7 @@ impl Default for VirtioBlockOpts {
 struct DiskLimits {
     capacity: u64,
     read_only: bool,
-    nodelete: bool,
+    can_discard: bool,
 }
 
 /// A request taken from a ring: its head, header, chain and budget,
@@ -168,8 +168,7 @@ pub struct VirtioBlock {
     capacity: u64,
     sector_size: u32,
     read_only: bool,
-    /// Suppress DISCARD, matching bhyve's `nodelete` block-device option.
-    nodelete: bool,
+    can_discard: bool,
     num_queues: u16,
     /// What GET_ID answers.
     id: Mutex<BlockId>,
@@ -331,7 +330,7 @@ impl VirtioBlock {
         let limits = DiskLimits {
             capacity,
             read_only,
-            nodelete: opts.nodelete,
+            can_discard: !opts.nodelete && disk.can_discard(),
         };
         let workers_per_queue = if num_queues <= 1 { NUM_WORKERS } else { 2 };
         let total_workers = num_queues as usize * workers_per_queue;
@@ -388,7 +387,7 @@ impl VirtioBlock {
             capacity,
             sector_size: opts.sector_size,
             read_only: opts.read_only,
-            nodelete: opts.nodelete,
+            can_discard: limits.can_discard,
             num_queues,
             id: Mutex::new(id),
             features: AtomicU64::new(0),
@@ -816,7 +815,7 @@ impl VirtioDevice for VirtioBlock {
         }
         if !self.read_only {
             f |= bits::VIRTIO_BLK_F_WRITE_ZEROES;
-            if !self.nodelete {
+            if self.can_discard {
                 f |= bits::VIRTIO_BLK_F_DISCARD;
             }
         }
@@ -847,7 +846,7 @@ impl VirtioDevice for VirtioBlock {
         // reads a zero here as "no limit" (drivers/block/virtio_blk.c),
         // so every field a negotiated feature implies must be non-zero.
         if !self.read_only {
-            if !self.nodelete {
+            if self.can_discard {
                 config[0x24..0x28].copy_from_slice(
                     &discard::MAX_DISCARD_SECTORS.to_le_bytes(),
                 );

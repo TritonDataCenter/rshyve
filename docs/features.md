@@ -268,9 +268,11 @@ firehyve -c 2 -m 512M \
   with no message.
 - `ro`: the file is opened read-only, `VIRTIO_BLK_F_RO` is set, a write
   gets an I/O error, and neither DISCARD nor WRITE_ZEROES is offered.
-- A writable disk offers WRITE_ZEROES, which writes zeros, and DISCARD,
-  which the device validates and completes with no I/O. `nodelete`
-  removes DISCARD. A DISCARD request then gets `VIRTIO_BLK_S_UNSUPP`.
+- Writable disks offer WRITE_ZEROES, which always writes zeros. On SmartOS,
+  writable ZFS files and raw zvols with unmap support also offer DISCARD.
+  It frees the specified ranges and reports host failures as I/O errors.
+  With `nodelete` or an unsupported store, DISCARD is hidden and requests
+  return `VIRTIO_BLK_S_UNSUPP`.
 
 The backing store is a plain file: a raw image, a zvol raw node
 (`/dev/zvol/rdsk/...`) or an ISO. A writable block node is refused

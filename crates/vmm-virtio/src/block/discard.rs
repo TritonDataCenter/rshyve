@@ -6,8 +6,8 @@
 //!
 //! The two commands share a payload but not their guarantees. After
 //! WRITE_ZEROES the range MUST read back as zeros, so it writes. After
-//! DISCARD the data is unspecified, so a validated request may complete
-//! without touching the backing store.
+//! DISCARD the data is unspecified. A successful request frees the
+//! named ranges through the backing disk.
 //!
 //! An OK for WRITE_ZEROES without a write corrupts data. ext4 routes
 //! inode-table initialisation and unwritten-extent conversion through
@@ -33,8 +33,7 @@ pub(super) const SEG_SIZE: usize = 16;
 /// `max_discard_seg` and `max_write_zeroes_seg`.
 pub(super) const MAX_SEG: u32 = 8;
 
-/// Sectors per DISCARD segment (2 GiB). DISCARD does no I/O, so this
-/// only bounds how much a guest can name in one segment.
+/// Sectors per DISCARD segment (2 GiB).
 pub(super) const MAX_DISCARD_SECTORS: u32 = 4 * 1024 * 1024;
 
 /// Sectors per WRITE_ZEROES segment (8 MiB). Each segment costs a
@@ -48,19 +47,19 @@ const FLAG_UNMAP: u32 = 1 << 0;
 /// Bytes written per `pwrite` in the zero loop.
 const ZERO_CHUNK: usize = 128 * 1024;
 
-/// Ranges named by one request, held in host memory.
+/// Byte offset and length pairs held in host memory.
 ///
 /// Fixed size so that reading a payload never allocates: the whole of
 /// [`plan`] runs under guest-access permission, and a reset waits for
 /// it.
 pub(super) struct Ranges {
-    ranges: [(u64, u32); MAX_SEG as usize],
+    ranges: [(u64, u64); MAX_SEG as usize],
     len: usize,
 }
 
 impl Ranges {
-    fn iter(&self) -> impl Iterator<Item = &(u64, u32)> {
-        self.ranges[..self.len].iter()
+    pub(super) fn bytes(&self) -> &[(u64, u64)] {
+        &self.ranges[..self.len]
     }
 }
 
@@ -70,6 +69,7 @@ pub(super) enum Plan {
     Settled(u8),
     /// Ranges the request must zero.
     Zero(Ranges),
+    Discard(Ranges),
 }
 
 /// Copy the request payload out of guest memory.
@@ -114,7 +114,7 @@ pub(super) fn plan(
     if limits.read_only {
         return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
     }
-    if !write_zeroes && limits.nodelete {
+    if !write_zeroes && !limits.can_discard {
         return Plan::Settled(bits::VIRTIO_BLK_S_UNSUPP);
     }
     // Header, at least one payload buffer, status byte.
@@ -166,47 +166,33 @@ pub(super) fn plan(
         {
             return Plan::Settled(bits::VIRTIO_BLK_S_IOERR);
         }
-        out.ranges[out.len] = (sector, num_sectors);
+        // Capacity is the backing length divided by SECTOR_SIZE.
+        out.ranges[out.len] = (
+            sector * bits::SECTOR_SIZE,
+            u64::from(num_sectors) * bits::SECTOR_SIZE,
+        );
         out.len += 1;
     }
 
-    // The data in a discarded range is unspecified (VirtIO 1.3, 5.2.6.2),
-    // so a validated DISCARD is complete here. WRITE_ZEROES must read
-    // back as zeros, so it always writes. UNMAP only lets the device
-    // also deallocate. It never relaxes the zero guarantee.
-    if !write_zeroes {
-        return Plan::Settled(bits::VIRTIO_BLK_S_OK);
+    if write_zeroes {
+        // UNMAP never relaxes the readback guarantee.
+        Plan::Zero(out)
+    } else {
+        Plan::Discard(out)
     }
-    Plan::Zero(out)
 }
 
-/// Zero every range the plan named. Reaches the disk, so the caller
-/// must hold no guest-access permission.
+/// Write zeros without holding guest-access permission.
 pub(super) fn zero(file: &File, ranges: &Ranges) -> u8 {
-    for &(sector, num_sectors) in ranges.iter() {
-        if !write_zero_range(file, sector, num_sectors) {
+    for &(offset, len) in ranges.bytes() {
+        if !write_zero_range(file, offset, len) {
             return bits::VIRTIO_BLK_S_IOERR;
         }
     }
     bits::VIRTIO_BLK_S_OK
 }
 
-/// Write zeros over `num_sectors` sectors starting at `sector`.
-///
-/// illumos has no `fallocate(2)`. `fcntl(F_FREESP)` covers regular files
-/// only and a zvol needs a hand-built `DKIOCFREE` list, so the answer
-/// that is correct for both backing stores is a bounded loop of
-/// `pwrite`. The caller has already bounded the range.
-fn write_zero_range(file: &File, sector: u64, num_sectors: u32) -> bool {
-    let Some(mut offset) = sector.checked_mul(bits::SECTOR_SIZE) else {
-        return false;
-    };
-    let Some(mut remaining) =
-        u64::from(num_sectors).checked_mul(bits::SECTOR_SIZE)
-    else {
-        return false;
-    };
-
+fn write_zero_range(file: &File, mut offset: u64, mut remaining: u64) -> bool {
     let zeros = vec![0u8; ZERO_CHUNK];
     while remaining > 0 {
         let chunk = remaining.min(ZERO_CHUNK as u64) as usize;

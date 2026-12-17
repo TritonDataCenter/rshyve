@@ -415,7 +415,7 @@ pub(super) fn run_request(
         bits::VIRTIO_BLK_T_OUT => (bits::VIRTIO_BLK_S_IOERR, 1),
         bits::VIRTIO_BLK_T_FLUSH => flush_request(disk, ctx, req)?,
         bits::VIRTIO_BLK_T_DISCARD | bits::VIRTIO_BLK_T_WRITE_ZEROES => {
-            dwz_request(file, limits, ctx, req)?
+            dwz_request(disk, limits, ctx, req)?
         }
         _ => (bits::VIRTIO_BLK_S_UNSUPP, 1),
     };
@@ -556,7 +556,7 @@ fn flush_request(
 }
 
 fn dwz_request(
-    file: &File,
+    disk: &DiskSync,
     limits: &DiskLimits,
     ctx: &WorkerCtx,
     req: &BlkIoRequest,
@@ -569,7 +569,17 @@ fn dwz_request(
         discard::Plan::Settled(status) => Some((status, 1)),
         discard::Plan::Zero(ranges) => {
             let _ticket = ctx.backend.admit(&ctx.access, req.tag, true)?;
-            Some((discard::zero(file, &ranges), 1))
+            Some((discard::zero(disk.file(), &ranges), 1))
+        }
+        discard::Plan::Discard(ranges) => {
+            let _ticket = ctx.backend.admit(&ctx.access, req.tag, true)?;
+            #[cfg(test)]
+            run_park(&ctx.parks.at_backend);
+            let status = match disk.discard(ranges.bytes()) {
+                Ok(()) => bits::VIRTIO_BLK_S_OK,
+                Err(_) => bits::VIRTIO_BLK_S_IOERR,
+            };
+            Some((status, 1))
         }
     }
 }

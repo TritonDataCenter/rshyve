@@ -90,7 +90,7 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
         capacity: 0,
         sector_size: 512,
         read_only: true,
-        nodelete: false,
+        can_discard: false,
         num_queues: 0,
         id: Mutex::new(BlockId::bhyve(None, std::path::Path::new(""))),
         features: AtomicU64::new(0),
@@ -399,10 +399,10 @@ fn device_features_includes_expected_bits() {
 }
 
 #[test]
-fn device_features_includes_discard_write_zeroes() {
+fn device_features_match_disk_support() {
     let blk = make_test_block(512 * 1024);
     let f = blk.device_features();
-    assert_ne!(f & bits::VIRTIO_BLK_F_DISCARD, 0, "DISCARD not set");
+    assert_eq!(f & bits::VIRTIO_BLK_F_DISCARD != 0, blk.disk.can_discard());
     assert_ne!(
         f & bits::VIRTIO_BLK_F_WRITE_ZEROES,
         0,
@@ -889,10 +889,16 @@ fn write_zeroes_rejects_a_sector_count_that_overflows() {
 fn discard_rejects_a_sector_past_capacity() {
     let mut h = dwz_harness(&DwzCase {
         rtype: bits::VIRTIO_BLK_T_DISCARD,
-        segs: &[encode_seg(8, 1, 0)],
+        segs: &[encode_seg(0, 1, 0), encode_seg(8, 1, 0)],
         ..Default::default()
     });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_IOERR);
+    let status = if h.block.disk.can_discard() {
+        bits::VIRTIO_BLK_S_IOERR
+    } else {
+        bits::VIRTIO_BLK_S_UNSUPP
+    };
+    assert_eq!(dwz_run(&mut h), status);
+    assert_eq!(read_backing(&h, 8 * 512), vec![0xAB; 8 * 512]);
 }
 
 #[test]
@@ -946,16 +952,24 @@ fn write_zeroes_rejects_a_device_writable_payload() {
 }
 
 #[test]
-fn discard_is_a_validated_no_op() {
-    // VirtIO 1.3 sec 5.2.6.2 leaves the data unspecified after DISCARD,
-    // so leaving the backing store alone is legal.
+fn discard_frees_only_the_requested_sectors_when_supported() {
     let mut h = dwz_harness(&DwzCase {
         rtype: bits::VIRTIO_BLK_T_DISCARD,
-        segs: &[encode_seg(0, 8, 0)],
+        segs: &[
+            encode_seg(1, 3, 0),
+            encode_seg(3, 2, 0),
+            encode_seg(6, 0, 0),
+        ],
         ..Default::default()
     });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_OK);
-    assert!(read_backing(&h, 8 * 512).iter().all(|&b| b == 0xAB));
+    let mut expected = vec![0xAB; 8 * 512];
+    if h.block.disk.can_discard() {
+        assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_OK);
+        expected[512..5 * 512].fill(0);
+    } else {
+        assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_UNSUPP);
+    }
+    assert_eq!(read_backing(&h, expected.len()), expected);
 }
 
 #[test]
@@ -1017,9 +1031,13 @@ fn cfg_read_publishes_the_advertised_discard_limits() {
     assert_ne!(discard::MAX_SEG, 0);
 
     // VirtIO 1.3 sec 5.2.4 field offsets.
-    assert_eq!(blk.cfg_read(0x24, 4), discard::MAX_DISCARD_SECTORS);
-    assert_eq!(blk.cfg_read(0x28, 4), discard::MAX_SEG);
-    assert_eq!(blk.cfg_read(0x2C, 4), 1);
+    let enabled = u32::from(blk.disk.can_discard());
+    assert_eq!(
+        blk.cfg_read(0x24, 4),
+        enabled * discard::MAX_DISCARD_SECTORS
+    );
+    assert_eq!(blk.cfg_read(0x28, 4), enabled * discard::MAX_SEG);
+    assert_eq!(blk.cfg_read(0x2C, 4), enabled);
     assert_eq!(blk.cfg_read(0x30, 4), discard::MAX_WRITE_ZEROES_SECTORS);
     assert_eq!(blk.cfg_read(0x34, 4), discard::MAX_SEG);
     // The device writes zeros and does not deallocate.
@@ -1039,7 +1057,7 @@ fn cfg_read_discard_alignment_tracks_sector_size() {
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
         .expect("create VirtioBlock");
     // discard_sector_alignment is counted in 512-byte sectors.
-    assert_eq!(blk.cfg_read(0x2C, 4), 8);
+    assert_eq!(blk.cfg_read(0x2C, 4), 8 * u32::from(blk.disk.can_discard()));
 }
 
 #[test]
