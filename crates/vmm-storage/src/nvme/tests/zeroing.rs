@@ -7,6 +7,10 @@
 
 use super::*;
 
+fn bytes(offset: u64, len: u64) -> ByteRange {
+    ByteRange::new(offset, len).unwrap()
+}
+
 const E512: NvmeConfig = NvmeConfig {
     lba_size: LbaSize::B512,
     volatile_write_cache: false,
@@ -70,7 +74,10 @@ fn deallocate_reaches_the_backend_as_byte_ranges() {
     let req = manual.take().pop().expect("one request");
     assert_eq!(req.op(), BlockOp::Deallocate);
     // The empty range is dropped.
-    assert_eq!(req.zero_ranges(), &[(512, 7 * 512), (64 * 512, 1024 * 512)]);
+    assert_eq!(
+        req.ranges(),
+        &[bytes(512, 7 * 512), bytes(64 * 512, 1024 * 512)]
+    );
     assert_eq!(req.data().len(), 0);
     assert_eq!((req.lba(), req.blocks()), (0, 0));
     let status = manual.run(&req);
@@ -103,7 +110,7 @@ fn write_zeroes_names_its_range_and_deallocate_bit() {
             fua: false
         }
     );
-    assert_eq!(reqs[0].zero_ranges(), &[(9 * 512, 3 * 512)]);
+    assert_eq!(reqs[0].ranges(), &[bytes(9 * 512, 3 * 512)]);
     assert_eq!(
         reqs[1].op(),
         BlockOp::WriteZeroes {
@@ -111,7 +118,7 @@ fn write_zeroes_names_its_range_and_deallocate_bit() {
             fua: false
         }
     );
-    assert_eq!(reqs[1].zero_ranges(), &[(16 * 512, 8 * 512)]);
+    assert_eq!(reqs[1].ranges(), &[bytes(16 * 512, 8 * 512)]);
 }
 
 #[test]
@@ -189,7 +196,7 @@ fn discard_only_does_not_offer_write_zeroes_or_promise_readback() {
     put_ranges(&h, &[(1, 3), (2, 2)]);
     submit_on(&h, 1, SQ1, &mut tail, dsm(2, true), 2);
     let req = manual.take().pop().expect("DSM request");
-    assert_eq!(req.zero_ranges(), &[(512, 1536), (1024, 1024)]);
+    assert_eq!(req.ranges(), &[bytes(512, 1536), bytes(1024, 1024)]);
     manual.sink().complete(&[(req.id(), BlockStatus::Success)]);
     assert_eq!(h.wait_cqe(CQ1, 1, true).status(), Status::SUCCESS);
 }

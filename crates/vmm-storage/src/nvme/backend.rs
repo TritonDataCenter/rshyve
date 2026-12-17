@@ -13,6 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use vmm_core::mem::{GuestIoVec, MemCtx};
+use vmm_devices::blkdev::ByteRange;
 use vmm_devices::lifecycle::{BackingAttach, NvmeMigrateBackend};
 use vmm_devices::{FlushError, FlushIntent};
 
@@ -64,7 +65,7 @@ pub enum BlockOp {
 
 impl BlockOp {
     /// True for a range operation that moves no data.
-    pub fn is_zeroing(self) -> bool {
+    pub fn is_range_op(self) -> bool {
         matches!(self, Self::Deallocate | Self::WriteZeroes { .. })
     }
 }
@@ -113,7 +114,7 @@ pub struct BlockRequest {
     pub(super) byte_offset: u64,
     pub(super) data: GuestData,
     /// For a range op: the byte ranges, as offset and length.
-    pub(super) zero: Vec<(u64, u64)>,
+    pub(super) ranges: Vec<ByteRange>,
 }
 
 impl BlockRequest {
@@ -144,10 +145,10 @@ impl BlockRequest {
         &self.data
     }
 
-    /// The byte ranges a range op names, each inside the namespace and
-    /// not empty; none for any other op.
-    pub fn zero_ranges(&self) -> &[(u64, u64)] {
-        &self.zero
+    /// Nonempty byte ranges for deallocate and write zeroes. Other
+    /// operations return an empty slice.
+    pub fn ranges(&self) -> &[ByteRange] {
+        &self.ranges
     }
 }
 

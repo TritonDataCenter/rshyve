@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use vmm_core::common::{RWOp, ReadOp, WriteOp, PAGE_SIZE};
 use vmm_core::mem::{MemCtx, PhysMap};
 use vmm_core::mmio::MmioBus;
-use vmm_devices::blkdev::DiskSync;
+use vmm_devices::blkdev::{ByteRange, DiskSync};
 use vmm_devices::lifecycle::NvmeMigrateBackend;
 use vmm_devices::pci::device::PciDevice;
 use vmm_devices::pci::msix::MsiSink;
@@ -304,7 +304,7 @@ impl super::io::IoBackend for TestBackend {
         done
     }
 
-    fn discard(&self, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+    fn discard(&self, ranges: &[ByteRange]) -> std::io::Result<()> {
         self.enter();
         let done = self.disk.discard(ranges);
         self.leave();
@@ -429,8 +429,8 @@ impl Manual {
             }
             BlockOp::Flush => Ok(()),
             BlockOp::Deallocate | BlockOp::WriteZeroes { .. } => {
-                for &(off, len) in req.zero_ranges() {
-                    disk[off as usize..(off + len) as usize].fill(0);
+                for range in req.ranges() {
+                    disk[range.offset() as usize..range.end() as usize].fill(0);
                 }
                 Ok(())
             }

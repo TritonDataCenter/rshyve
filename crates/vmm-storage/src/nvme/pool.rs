@@ -874,7 +874,7 @@ fn run(req: &BlockRequest, io: &dyn IoBackend) -> BlockStatus {
             Ok(()) => BlockStatus::Success,
             Err(_) => BlockStatus::Internal,
         },
-        BlockOp::Deallocate => match io.discard(req.zero_ranges()) {
+        BlockOp::Deallocate => match io.discard(req.ranges()) {
             Ok(()) => BlockStatus::Success,
             Err(_) => BlockStatus::Internal,
         },

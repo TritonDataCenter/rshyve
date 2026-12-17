@@ -21,8 +21,10 @@ use std::sync::Arc;
 
 mod backing;
 mod discard;
+mod range;
 pub use backing::BackingDisk;
 use discard::DiscardMode;
+pub use range::ByteRange;
 
 /// Access policy shared by file and zvol devices.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

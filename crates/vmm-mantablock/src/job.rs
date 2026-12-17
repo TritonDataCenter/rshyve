@@ -13,6 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use manta_block_ring::Status;
+use vmm_devices::blkdev::ByteRange;
 use vmm_storage::nvme::backend::{
     BlockOp, BlockRequest, BlockStatus, CompletionSink, RequestId, Segments,
 };
@@ -46,8 +47,8 @@ pub trait Job: Send + 'static {
     fn pages(&self) -> io::Result<Self::Pages>;
     /// The byte ranges of a deallocate or write zeroes, as offset and
     /// length.
-    fn zero_ranges(&self) -> Vec<(u64, u64)> {
-        Vec::new()
+    fn ranges(&self) -> impl Iterator<Item = ByteRange> {
+        std::iter::empty()
     }
     /// Copies `dst.len()` bytes of a write out of guest memory, from `at`
     /// bytes into the transfer.
@@ -105,8 +106,8 @@ impl Job for BlockRequest {
         self.data().segments()
     }
 
-    fn zero_ranges(&self) -> Vec<(u64, u64)> {
-        BlockRequest::zero_ranges(self).to_vec()
+    fn ranges(&self) -> impl Iterator<Item = ByteRange> {
+        BlockRequest::ranges(self).iter().copied()
     }
 
     fn copy_from_guest(

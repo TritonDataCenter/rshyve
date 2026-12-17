@@ -291,3 +291,9 @@ command because the driver can disable it at runtime. The disk layer checks
 the entire list of byte ranges before freeing any, skips empty ranges,
 and never rounds out to ZFS block boundaries. A host error can leave
 earlier ranges freed. Repeating a discard is safe before any new writes.
+
+Virtio and NVMe convert guest blocks to `ByteRange` with a checked
+exclusive end. Test an extent ending exactly at capacity, one crossing
+it, and multiplication overflow. NVMe DSM deallocation permits
+unspecified readback on discard-only disks. Only WRITE ZEROES or a
+namespace promising zero readback requires a zero-filled result.

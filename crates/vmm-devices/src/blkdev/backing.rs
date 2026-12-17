@@ -346,7 +346,10 @@ mod tests {
             let store = disk.get().unwrap();
             assert!(!store.can_discard());
             assert_eq!(
-                store.discard(&[(0, 512)]).unwrap_err().kind(),
+                store
+                    .discard(&[crate::blkdev::ByteRange::new(0, 512).unwrap()])
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::Unsupported
             );
         }

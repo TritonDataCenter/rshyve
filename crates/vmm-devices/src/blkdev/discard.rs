@@ -4,9 +4,9 @@
 
 //! Reclaim complete guest sectors without changing adjacent data.
 
-use super::DiskSync;
 #[cfg(any(target_os = "illumos", test))]
 use super::{unsupported, DiskOps, DiskOptions, StoreKind};
+use super::{ByteRange, DiskSync};
 use std::io;
 
 #[cfg(target_os = "illumos")]
@@ -56,9 +56,9 @@ impl DiskSync {
         self.discard != DiscardMode::Disabled
     }
 
-    /// Free (byte offset, byte length) pairs. A backend failure can leave
+    /// Free the named byte ranges. A backend failure can leave
     /// preceding ranges freed. Invalid input changes nothing.
-    pub fn discard(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+    pub fn discard(&self, ranges: &[ByteRange]) -> io::Result<()> {
         #[cfg(target_os = "illumos")]
         {
             let free = match self.discard {
@@ -90,23 +90,20 @@ impl DiskSync {
 
 #[cfg(any(target_os = "illumos", test))]
 fn apply(
-    ranges: &[(u64, u64)],
+    ranges: &[ByteRange],
     capacity: u64,
     mut free: impl FnMut(u64, u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    for &(start, len) in ranges {
-        if !(start | len).is_multiple_of(512)
-            || start
-                .checked_add(len)
-                .is_none_or(|end| end > capacity || end > i64::MAX as u64)
-        {
+    let limit = capacity.min(i64::MAX as u64);
+    for range in ranges {
+        if !range.is_aligned(512) || range.end() > limit {
             return Err(io::ErrorKind::InvalidInput.into());
         }
     }
-    for &(start, len) in ranges {
+    for range in ranges {
         // A zero length in F_FREESP truncates the file at start.
-        if len != 0 {
-            free(start, len)?;
+        if !range.is_empty() {
+            free(range.offset(), range.len())?;
         }
     }
     Ok(())
@@ -116,19 +113,19 @@ fn apply(
 mod tests {
     use super::*;
 
+    fn bytes(offset: u64, len: u64) -> ByteRange {
+        ByteRange::new(offset, len).unwrap()
+    }
+
     #[test]
     fn invalid_tail_never_frees_the_head() {
-        for bad in [
-            (1, 512),
-            (512, 1),
-            (512, 1024),
-            (u64::MAX - 511, 512),
-            (1 << 63, 512),
-        ] {
+        for bad in [(1, 512), (512, 1), (512, 1024), (1 << 63, 512)] {
             let capacity = if bad.0 > 1024 { u64::MAX } else { 1024 };
-            let err = apply(&[(0, 512), bad], capacity, |_, _| {
-                panic!("premature free")
-            })
+            let err = apply(
+                &[bytes(0, 512), bytes(bad.0, bad.1)],
+                capacity,
+                |_, _| panic!("premature free"),
+            )
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
@@ -138,7 +135,12 @@ mod tests {
     fn overlap_keeps_exact_bounds_and_empty_ranges_are_skipped() {
         let mut seen = vec![];
         apply(
-            &[(512, 1024), (512, 0), (1024, 1024), (2048, 0)],
+            &[
+                bytes(512, 1024),
+                bytes(512, 0),
+                bytes(1024, 1024),
+                bytes(2048, 0),
+            ],
             2048,
             |s, l| {
                 seen.push((s, l));
@@ -151,7 +153,7 @@ mod tests {
 
     #[test]
     fn backend_error_stops_the_list() {
-        let err = apply(&[(0, 512), (512, 512)], 1024, |s, _| {
+        let err = apply(&[bytes(0, 512), bytes(512, 512)], 1024, |s, _| {
             assert_eq!(s, 0);
             Err(io::ErrorKind::PermissionDenied.into())
         })
@@ -175,7 +177,7 @@ mod tests {
         .unwrap();
         assert!(!disk.can_discard());
         assert_eq!(
-            disk.discard(&[(0, 512)]).unwrap_err().kind(),
+            disk.discard(&[bytes(0, 512)]).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
     }

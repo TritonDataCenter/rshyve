@@ -21,6 +21,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use vmm_core::mem::PhysMap;
+use vmm_devices::blkdev::ByteRange;
 
 use super::DiskLimits;
 use crate::bits;
@@ -49,12 +50,12 @@ const ZERO_CHUNK: usize = 128 * 1024;
 /// [`plan`] runs under guest-access permission, and a reset waits for
 /// it.
 pub(super) struct Ranges {
-    ranges: [(u64, u64); MAX_SEG as usize],
+    ranges: [ByteRange; MAX_SEG as usize],
     len: usize,
 }
 
 impl Ranges {
-    pub(super) fn bytes(&self) -> &[(u64, u64)] {
+    pub(super) fn bytes(&self) -> &[ByteRange] {
         &self.ranges[..self.len]
     }
 }
@@ -120,7 +121,7 @@ pub(super) fn plan(
     // The length check above leaves no remainder.
     let (segments, _) = payload.as_chunks::<SEG_SIZE>();
     let mut out = Ranges {
-        ranges: [(0, 0); MAX_SEG as usize],
+        ranges: [ByteRange::default(); MAX_SEG as usize],
         len: 0,
     };
     for raw in segments {
@@ -141,17 +142,13 @@ pub(super) fn plan(
         if num_sectors > MAX_RANGE_SECTORS {
             return Err(bits::VIRTIO_BLK_S_IOERR);
         }
-        if sector
-            .checked_add(u64::from(num_sectors))
-            .is_none_or(|end| end > limits.capacity)
-        {
-            return Err(bits::VIRTIO_BLK_S_IOERR);
-        }
-        // Capacity is the backing length divided by SECTOR_SIZE.
-        out.ranges[out.len] = (
-            sector * bits::SECTOR_SIZE,
-            u64::from(num_sectors) * bits::SECTOR_SIZE,
-        );
+        out.ranges[out.len] = ByteRange::from_blocks(
+            sector,
+            u64::from(num_sectors),
+            bits::SECTOR_SIZE,
+            limits.capacity,
+        )
+        .ok_or(bits::VIRTIO_BLK_S_IOERR)?;
         out.len += 1;
     }
 
@@ -160,8 +157,8 @@ pub(super) fn plan(
 
 /// Write zeros without holding guest-access permission.
 pub(super) fn zero(file: &File, ranges: &Ranges) -> u8 {
-    for &(offset, len) in ranges.bytes() {
-        if !write_zero_range(file, offset, len) {
+    for range in ranges.bytes() {
+        if !write_zero_range(file, range.offset(), range.len()) {
             return bits::VIRTIO_BLK_S_IOERR;
         }
     }
