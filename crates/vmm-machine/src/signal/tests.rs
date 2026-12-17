@@ -21,6 +21,34 @@ use std::sync::Mutex;
 
 use super::*;
 
+/// Isolate both the process-wide signal disposition and a regression
+/// that would otherwise terminate the entire test harness.
+#[test]
+fn repeated_sigterm_keeps_the_handler_installed() {
+    const CHILD: &str = "VMM_TEST_REPEAT_SIGTERM";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        )
+        .args([
+            "--exact",
+            "signal::tests::repeated_sigterm_keeps_the_handler_installed",
+        ])
+        .env(CHILD, "1")
+        .status()
+        .expect("run the isolated signal test");
+        assert!(status.success(), "{status}");
+        return;
+    }
+    install_stop_handler().expect("install signal handler");
+    for _ in 0..2 {
+        // SAFETY: this child has installed the handler and raises the
+        // signal synchronously on its own thread.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(SIGTERM_RECEIVED.swap(false, Ordering::Relaxed));
+    }
+}
+
 /// One test owns the whole flag, because a second test that wrote it
 /// would race this one.
 #[test]

@@ -381,24 +381,37 @@ pub fn install_sigterm_handler(machine: &Machine, log: &Logger) {
     )
 }
 
+// illumos signal(3C) sets SA_RESETHAND. A second SIGTERM would then
+// kill the VMM while the guest is flushing or teardown is running.
+fn install_stop_handler() -> io::Result<()> {
+    // SAFETY: sigaction is a C record whose spare fields can be zeroed.
+    // The handler has the one-argument ABI and only stores an atomic.
+    // sigemptyset initializes the mask before the kernel reads it.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction =
+            sigterm_handler as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut())
+                != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// The same install over a caller-supplied stop.
 pub fn install_sigterm_handler_with(stop: Arc<dyn GuestStop>, log: &Logger) {
     let log_sig = log.clone();
-    // SAFETY: the handler only stores an atomic, which is
-    // async-signal-safe, and the cast is the one `signal` takes.
-    let installed = unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            sigterm_handler as *const () as libc::sighandler_t,
-        )
-    };
-    if installed == libc::SIG_ERR {
+    if let Err(e) = install_stop_handler() {
         // SIGTERM keeps its default action, so `vmadm stop` kills the
         // VMM outright: no teardown, no device halt, and the instance
         // is left to autodestruct.
         error!(log, "SIGTERM handler not installed; a stop will kill the \
             VMM with no teardown";
-            "error" => %io::Error::last_os_error());
+            "error" => %e);
     }
     thread::Builder::new()
         .name("shutdown-watchdog".into())

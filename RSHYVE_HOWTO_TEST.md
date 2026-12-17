@@ -114,7 +114,9 @@ Use a fresh marker and a different log for each boot.
 3. Configure the guest to ignore the power button. Request shutdown
    twice, a few seconds apart. Check for a single timeout and forced
    halt about 30 seconds after the first request. Check the logs and
-   confirm the process and VM instance are gone.
+   confirm the process and VM instance are gone. Repeat with two
+   SIGTERMs to the verified VMM PID. The second signal must neither
+   terminate the process early nor restart the grace period.
 4. On separate boots test `stop` during the grace period and `shutdown`
    while paused. Both must stop promptly without waiting for S5.
 
