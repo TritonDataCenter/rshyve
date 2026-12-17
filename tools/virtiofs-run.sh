@@ -7,6 +7,7 @@
 # next to everything it needs.
 #
 #   virtiofs-run.sh            both share modes
+#   virtiofs-run.sh devices   RNG and vsock without a filesystem share
 #   virtiofs-run.sh rw         read-write share only
 #   virtiofs-run.sh ro         read-only share only
 #   virtiofs-run.sh container  boot an image and run the harness checks
@@ -134,6 +135,14 @@ run_mode() {
         fsopts="$fsopts,ro"
     fi
 
+    local role=checks
+    local devices=(-s "$RNG_SLOT,virtio-rnd")
+    if [ "$mode" = devices ]; then
+        role=devices
+    else
+        devices+=(-s "$SLOT,virtio-fs,$fsopts")
+    fi
+
     cleanup_vm
     start_vsock_echo
     dial_guest
@@ -151,9 +160,8 @@ run_mode() {
         -c "$VCPUS" -m 1024M \
         --kernel "$KERNEL" \
         --initrd "$INITRD" \
-        --cmdline "root=/dev/ram0 init=/init rdinit=/init panic=30 tsc=reliable no_timer_check noapictimer console=ttyS0 $EXTRA_CMDLINE virtiofs.tag=$TAG virtiofs.mode=$mode" \
-        -s "$SLOT,virtio-fs,$fsopts" \
-        -s "$RNG_SLOT,virtio-rnd" \
+        --cmdline "root=/dev/ram0 init=/init rdinit=/init panic=30 tsc=reliable no_timer_check noapictimer console=ttyS0 $EXTRA_CMDLINE virtiofs.tag=$TAG virtiofs.mode=$mode virtiofs.role=$role" \
+        "${devices[@]}" \
         -s "$VSOCK_SLOT,virtio-vsock,$VSOCK_SOCK,cid=$VSOCK_CID" \
         -l com1,stdio \
         "$VM" > "$log" 2>&1 &
@@ -178,6 +186,14 @@ run_mode() {
     # same exchange, so a one-sided pass cannot hide a broken direction.
     if [ -s "$DIR/vsock-h2g.out" ]; then
         echo "host dial transcript: $(tr '\n' ' ' < "$DIR/vsock-h2g.out")"
+    fi
+    if [ "$mode" = devices ]; then
+        if ! grep -q "host-to-guest-probe" "$DIR/vsock-h2g.out" ||
+            ! grep -q "refuses guest connects under the privilege lock" "$log" ||
+            ! grep -q "privilege drop: on" "$log"; then
+            echo "=== missing host echo or privilege lock evidence ==="
+            return 1
+        fi
     fi
     if grep -q "VFSTEST: DONE .*result=OK" "$log" 2>/dev/null; then
         echo "=== mode=$mode: OK ==="
@@ -286,6 +302,7 @@ run_container() {
 
 rc=0
 case "${1:-both}" in
+    devices) run_mode devices || rc=1 ;;
     rw) run_mode rw || rc=1 ;;
     ro) run_mode ro || rc=1 ;;
     container) run_container checks || rc=1 ;;
@@ -303,7 +320,7 @@ case "${1:-both}" in
         # image running until the timeout is correct, not a failure.
         ;;
     *)
-        echo "usage: $0 [rw|ro|both|container|entrypoint|all]"
+        echo "usage: $0 [devices|rw|ro|both|container|entrypoint|all]"
         exit 2
         ;;
 esac

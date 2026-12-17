@@ -17,7 +17,7 @@
 //! |---|---|---|
 //! | `virtiofs.tag=` | `testfs` | mount tag the device advertises |
 //! | `virtiofs.mode=` | `rw` | `ro` asserts every mutation gets EROFS |
-//! | `virtiofs.role=` | `checks` | `container` boots the share as a rootfs, `hotplug` checks hot-added resources |
+//! | `virtiofs.role=` | `checks` | `devices` checks RNG and vsock without a share, `container` boots the share as a rootfs, `hotplug` checks hot-added resources |
 //! | `virtiofs.entry=` | none | run this script instead of the image's entrypoint |
 
 use std::ffi::CString;
@@ -67,6 +67,10 @@ fn run(rep: &mut Report) -> Result<(), String> {
         .unwrap_or_else(|| DEFAULT_TAG.to_string());
     let role = param(&cmdline, "virtiofs.role")
         .unwrap_or_else(|| "checks".to_string());
+    if role == "devices" {
+        run_devices(rep, true);
+        return Ok(());
+    }
     if role == "hotplug" {
         // No share and no tag: this role checks what the host adds to a
         // running VM, and its kernel has no virtio-fs driver.
@@ -92,7 +96,7 @@ fn run(rep: &mut Report) -> Result<(), String> {
     }
     if role != "checks" {
         return Err(format!(
-            "virtiofs.role={role}, want checks, container or hotplug"
+            "virtiofs.role={role}, want checks, devices, container or hotplug"
         ));
     }
     let mode =
@@ -124,23 +128,9 @@ fn run(rep: &mut Report) -> Result<(), String> {
         }
     }
 
-    // Started first so the host has the whole run to connect. Joined
-    // after the other checks.
-    let listener = checks::spawn_vsock_listener(checks::VSOCK_LISTEN_PORT);
-
-    checks::run_rng_checks(rep);
-    checks::run_vsock_checks(rep, checks::VSOCK_ECHO_PORT);
+    run_devices(rep, false);
     checks::run_read_checks(rep, mnt);
     checks::run_write_checks(rep, mnt, read_only);
-
-    rep.record(
-        "vsock_host_to_guest",
-        match listener.join() {
-            Ok(Ok(detail)) => report::Outcome::Pass(detail),
-            Ok(Err(why)) => report::Outcome::Fail(why),
-            Err(_) => report::Outcome::Fail("listener panicked".to_string()),
-        },
-    );
 
     // Reported after the checks so the counts cover the whole workload.
     // The lines also name the interrupt path: PCI-MSIX when the guest
@@ -161,6 +151,27 @@ fn run(rep: &mut Report) -> Result<(), String> {
         Ok("share unmounted".to_string())
     });
     Ok(())
+}
+
+fn run_devices(rep: &mut Report, locked: bool) {
+    // Listen before starting the outbound probes.
+    let listener = checks::spawn_vsock_listener(checks::VSOCK_LISTEN_PORT);
+
+    checks::run_rng_checks(rep);
+    if locked {
+        rep.run("vsock_guest_connect_refused", checks::guest_connect_refused);
+    } else {
+        checks::run_vsock_checks(rep, checks::VSOCK_ECHO_PORT);
+    }
+
+    rep.record(
+        "vsock_host_to_guest",
+        match listener.join() {
+            Ok(Ok(detail)) => report::Outcome::Pass(detail),
+            Ok(Err(why)) => report::Outcome::Fail(why),
+            Err(_) => report::Outcome::Fail("listener panicked".to_string()),
+        },
+    );
 }
 
 fn is_mounted(mnt: &Path) -> bool {
