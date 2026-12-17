@@ -655,10 +655,17 @@ pub(crate) struct AcpiStop {
 impl GuestStop for AcpiStop {
     fn request_poweroff(&self) -> io::Result<()> {
         if let Some(ctrl) = &self.ctrl {
-            match ctrl.run.begin_shutdown() {
+            match ctrl.run.begin_shutdown(None) {
                 Ok(()) => {}
-                // A parked guest cannot service an SCI. Keep the existing
-                // suspend-before-release ordering, also during migration.
+                // Leave an operator pause intact. The watchdog retries
+                // after resume, or follows teardown if stop wins first.
+                Err(
+                    StopFailure::WrongState(VmRunState::Paused)
+                    | StopFailure::Busy,
+                ) => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                // Keep suspend-before-release ordering during migration.
                 Err(StopFailure::WrongState(_)) => {
                     return ctrl.stop_for_signal(SuspendHow::PowerOff);
                 }
@@ -667,6 +674,10 @@ impl GuestStop for AcpiStop {
         }
         self.pm.press_power_button();
         Ok(())
+    }
+
+    fn poweroff_deadline(&self, _started: Instant) -> Option<Instant> {
+        self.ctrl.as_ref()?.run.shutdown_deadline()
     }
 
     fn halt(&self) -> io::Result<()> {

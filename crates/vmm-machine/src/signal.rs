@@ -26,7 +26,7 @@ static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 /// How often the poller reads the flag the handler writes.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How long the guest gets to act on the stop request.
+/// How long an immediate suspend gets to reach teardown.
 const GRACEFUL_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long the hard stop gets before the process is ended.
@@ -67,8 +67,15 @@ static TEARDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 /// through it. Only the control plane knows whether an operator has
 /// the VM paused.
 pub trait GuestStop: Send + Sync + 'static {
-    /// Ask the guest to power off.
+    /// Ask the guest to power off. Return `WouldBlock` to defer
+    /// delivery until the next poll while an ACPI guest is paused.
     fn request_poweroff(&self) -> io::Result<()>;
+
+    /// When to force a halt. ACPI guests can wait for the operator
+    /// indefinitely, or acquire a deadline from a later socket request.
+    fn poweroff_deadline(&self, started: Instant) -> Option<Instant> {
+        Some(started + GRACEFUL_BUDGET)
+    }
 
     /// Stop the VM whether the guest agreed or not.
     fn halt(&self) -> io::Result<()>;
@@ -233,20 +240,42 @@ fn shutdown_sequence(
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    // A running rshyve guest gets the grace period to answer the ACPI
-    // button. An immediate suspend uses it to reach teardown.
-    if let Err(e) = vm.request_poweroff() {
-        warn!(log, "the stop request did not reach the VM"; "error" => %e);
+    loop {
+        let untimed = vm.poweroff_deadline(now()).is_none();
+        match vm.request_poweroff() {
+            Ok(()) => break,
+            Err(e) if untimed && e.kind() == io::ErrorKind::WouldBlock => {
+                wait(POLL_INTERVAL);
+                if let Some(deadline) = deadline_of() {
+                    return watch_teardown(
+                        &wait,
+                        &now,
+                        &deadline_of,
+                        deadline,
+                        give_up,
+                        log,
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(log, "the stop request did not reach the VM"; "error" => %e);
+                break;
+            }
+        }
     }
-    let mut armed = wait_for_teardown(&wait, &deadline_of, GRACEFUL_BUDGET);
+    let started = now();
+    let mut armed = wait_for_teardown(&wait, &now, &deadline_of, || {
+        vm.poweroff_deadline(started)
+    });
 
     if armed.is_none() {
         warn!(log, "the guest did not stop in time; halting it";
-            "waited_secs" => GRACEFUL_BUDGET.as_secs());
+            "waited_secs" => now().saturating_duration_since(started).as_secs());
         if let Err(e) = vm.halt() {
             warn!(log, "the halt did not reach the VM"; "error" => %e);
         }
-        armed = wait_for_teardown(&wait, &deadline_of, HARD_BUDGET);
+        let hard = now() + HARD_BUDGET;
+        armed = wait_for_teardown(&wait, &now, &deadline_of, || Some(hard));
     }
 
     match armed {
@@ -257,26 +286,25 @@ fn shutdown_sequence(
     }
 }
 
-/// Wait for `budget`, stopping early once teardown arms its clock.
-///
-/// The wait is sliced so that a teardown starting near the end of a
-/// budget is watched, and not cut off by the step that follows it.
+/// Give an armed teardown priority over a simultaneous halt deadline.
+/// Check again each poll since an operator can add a timeout later.
 fn wait_for_teardown(
     wait: &impl Fn(Duration),
+    now: &impl Fn() -> Instant,
     deadline_of: &impl Fn() -> Option<Instant>,
-    budget: Duration,
+    force_at: impl Fn() -> Option<Instant>,
 ) -> Option<Instant> {
-    let mut left = budget;
     loop {
         if let Some(deadline) = deadline_of() {
             return Some(deadline);
         }
-        if left.is_zero() {
+        let slice = force_at().map_or(POLL_INTERVAL, |end| {
+            end.saturating_duration_since(now()).min(POLL_INTERVAL)
+        });
+        if slice.is_zero() {
             return None;
         }
-        let slice = left.min(POLL_INTERVAL);
         wait(slice);
-        left -= slice;
     }
 }
 

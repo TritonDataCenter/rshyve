@@ -23,7 +23,9 @@ pub(super) enum Command {
         force: bool,
     },
     #[serde(rename = "shutdown")]
-    Shutdown,
+    Shutdown {
+        timeout_secs: Option<std::num::NonZeroU32>,
+    },
     #[serde(rename = "reset")]
     Reset,
     #[serde(rename = "stop")]
@@ -108,7 +110,7 @@ impl Command {
             Self::Status => "status",
             Self::Pause => "pause",
             Self::Resume { .. } => "resume",
-            Self::Shutdown => "shutdown",
+            Self::Shutdown { .. } => "shutdown",
             Self::Reset => "reset",
             Self::Stop => "stop",
             Self::MigrateSource { .. } => "migrate-source",
@@ -236,7 +238,18 @@ mod tests {
     fn command_deserialize_shutdown() {
         let cmd: Command =
             serde_json::from_str(r#"{"command":"shutdown"}"#).unwrap();
-        assert!(matches!(cmd, Command::Shutdown));
+        assert!(matches!(cmd, Command::Shutdown { timeout_secs: None }));
+        let cmd: Command =
+            serde_json::from_str(r#"{"command":"shutdown","timeout_secs":45}"#)
+                .unwrap();
+        assert!(
+            matches!(cmd, Command::Shutdown { timeout_secs: Some(t) } if t.get() == 45)
+        );
+        for value in ["0", "-1", "1.5", "4294967296"] {
+            let request =
+                format!(r#"{{"command":"shutdown","timeout_secs":{value}}}"#);
+            assert!(serde_json::from_str::<Command>(&request).is_err());
+        }
     }
 
     #[test]

@@ -99,9 +99,8 @@ with read-only shares. The old default share tests cannot boot this VMM.
 
 ## Check ACPI shutdown
 
-Use a disposable UEFI Linux guest with a private boot disk. Give
-`vmadm stop` a timeout longer than the VMM's 30-second grace period.
-Use a fresh marker and a different log for each boot.
+Use a disposable UEFI Linux guest with a private boot disk, a fresh
+marker and a different log for each boot.
 
 1. Check that Linux sees the ACPI power button and the guest is set
    to power off on a press. Start a service whose stop hook writes the
@@ -111,14 +110,22 @@ Use a fresh marker and a different log for each boot.
    boot with `--control-socket` and send `{"command":"shutdown"}`.
    Confirm the guest runs the hook and enters S5 without escalation.
    Boot the same disk after each stop and check the marker and checksum.
-3. Configure the guest to ignore the power button. Request shutdown
-   twice, a few seconds apart. Check for a single timeout and forced
-   halt about 30 seconds after the first request. Check the logs and
-   confirm the process and VM instance are gone. Repeat with two
-   SIGTERMs to the verified VMM PID. The second signal must neither
-   terminate the process early nor restart the grace period.
-4. On separate boots test `stop` during the grace period and `shutdown`
-   while paused. Both must stop promptly without waiting for S5.
+3. Configure the guest to ignore the button. Send two SIGTERMs to the
+   verified VMM PID a few seconds apart and an untimed socket `shutdown`.
+   After 35 seconds check that the same process is alive, the socket
+   reports `stopping` and the log shows no forced halt. Send `stop`
+   and verify prompt exit. On another boot, run `vmadm stop "$uuid" -t 40`
+   and check that the guest outlasts 30 seconds and `vmadm` enforces its
+   timeout. Verify the VM instance and process are gone.
+4. With the button still ignored, send an untimed `shutdown`, then
+   `{"command":"shutdown","timeout_secs":5}`. Repeat with 30 seconds
+   after two seconds. Expect a single forced halt about five seconds
+   after the first timed request.
+5. Restore normal guest button handling. Pause the VM and request
+   `shutdown` with a two-second timeout. Check for an error naming
+   `resume` and `stop` and confirm it remains paused past the timeout.
+   Send SIGTERM, confirm the pause holds, then resume and check for
+   the shutdown hook and S5 without sending another request.
 
 ## Exercise rshyve NVMe under load
 

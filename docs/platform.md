@@ -73,18 +73,23 @@ no base64 decode.
 
 ### Stopping a VM
 
-For a running rshyve VM, `vmadm stop` (SIGTERM) and control-socket
-`shutdown` request one fixed ACPI power-button event. Configure the
-guest to power off on that event. It has 30 seconds to shut down its
-services, flush storage and enter S5. The watchdog logs a timeout and
-halts the VM if teardown has not started. Repeating a request never
-extends the deadline. An orderly poweroff exits 1 and a halt exits 2.
+For a running rshyve VM, SIGTERM and control-socket `shutdown` request
+one fixed ACPI power-button event. Configure the guest to power off on
+that event. `vmadm stop` owns escalation for a managed VM. Use its
+`-t` option to set the timeout. A bare SIGTERM has no rshyve timeout.
 
-The socket reports `stopping` while the guest shuts down. Use `stop`
-to halt immediately. A paused VM cannot answer the button, so shutdown
-powers it off before releasing its pause. Resume it first for a clean
-shutdown. During migration, socket `shutdown` is refused and SIGTERM
-keeps the existing [migration stop ordering](migration.md).
+Socket `shutdown` reports `stopping` while the guest shuts down. By
+default it waits indefinitely. Supply [`timeout_secs`](cli.md) to force
+a halt if teardown has not started by the deadline. Use `stop` to halt
+immediately. Once teardown starts, its own watchdog covers device
+flushes and VM destruction. An orderly poweroff exits 1 and a halt exits 2.
+
+A paused VM cannot service the button. Socket `shutdown` refuses the
+request. Use `resume` before retrying, or `stop` to halt immediately.
+SIGTERM leaves the pause intact and defers the button until resume.
+The external `vmadm` timeout still applies. During migration, socket
+`shutdown` is refused and SIGTERM keeps the existing
+[migration stop ordering](migration.md).
 
 ### Metadata
 
@@ -197,4 +202,4 @@ fixed time ([features.md](features.md#known-caveats)).
 | CPUID masking | No | Yes (`--cpu-baseline`) |
 | Built-in metadata agent | No | Yes |
 | Control socket | No | Yes (JSON over a Unix socket) |
-| SIGTERM | ACPI power button | ACPI power button on a running VM, forced halt after 30 seconds |
+| SIGTERM | ACPI power button | ACPI power button on a running VM, escalation by `vmadm` |

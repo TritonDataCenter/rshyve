@@ -73,7 +73,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
 
         Command::Resume { force } => resume(ctrl, force),
 
-        Command::Shutdown => shutdown(ctrl),
+        Command::Shutdown { timeout_secs } => shutdown(ctrl, timeout_secs),
 
         Command::Reset => latch_stop(
             ctrl,
@@ -299,33 +299,30 @@ fn resume(ctrl: &VmController, force: bool) -> Response {
     }
 }
 
-/// Give a running guest the same deadline as SIGTERM. A paused VM
-/// cannot answer the button and must stay parked until suspend latches.
-fn shutdown(ctrl: &Arc<VmController>) -> Response {
-    match ctrl.run.begin_shutdown() {
+/// Reserve the running VM before waking the shared watchdog.
+fn shutdown(
+    ctrl: &VmController,
+    timeout_secs: Option<std::num::NonZeroU32>,
+) -> Response {
+    match ctrl.run.begin_shutdown(timeout_secs) {
         Ok(()) => {
             vmm_machine::signal::request_shutdown();
             let mut r = Response::ok();
             r.state = Some(VmRunState::PoweringOff);
             r
         }
-        Err(StopFailure::WrongState(VmRunState::Paused)) => latch_stop(
-            ctrl,
-            SuspendHow::PowerOff,
-            "shutdown",
-            |state| state == VmRunState::Paused,
-            "VM is no longer paused",
+        Err(StopFailure::WrongState(VmRunState::Paused)) => Response::err(
+            "VM is paused. Use resume before shutdown or stop to halt immediately",
         ),
         Err(StopFailure::Busy) => Response::err(CHANGE_IN_PROGRESS),
-        Err(_) => Response::err("VM is not running or paused"),
+        Err(_) => Response::err("VM is not running"),
     }
 }
 
 /// Latch a stop and report what happened.
 ///
-/// One helper for `shutdown`, `reset` and `stop`. They differ only in
-/// the `SuspendHow` they latch, and one copy keeps them all on the
-/// ordering that [`VmController::latch_stop`] documents.
+/// Both `reset` and `stop` follow the ordering documented by
+/// [`VmController::latch_stop`].
 fn latch_stop(
     ctrl: &Arc<VmController>,
     how: SuspendHow,

@@ -229,7 +229,7 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 |---------|--------|--------|
 | `status` | | VM state, name, vCPU count, memory, uptime |
 | `pause`, `resume` | | Pause or resume the devices and the vCPUs |
-| `shutdown` | | ACPI power button when running, immediate poweroff when paused |
+| `shutdown` | optional `timeout_secs` | ACPI power button when running, refused when paused |
 | `reset` | | `VM_SUSPEND_RESET` |
 | `stop` | | `VM_SUSPEND_HALT` |
 | `metrics` | | Counters as JSON |
@@ -242,8 +242,13 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 | `cpu-list`, `cpu-add`, `cpu-remove` | `id` | CPU hotplug |
 | `mem-list`, `mem-add`, `mem-remove` | `bytes` | Memory hotplug |
 
-A successful `shutdown` reports `stopping`. The guest has 30 seconds
-before a forced halt. Repeated requests share the same deadline.
+A successful `shutdown` reports `stopping`. By default the guest can
+take as long as it needs. Send `{"command":"shutdown","timeout_secs":60}`
+to force a halt if teardown has not begun within 60 seconds. The first
+explicit timeout (a positive integer in seconds, up to 4294967295)
+starts when accepted, even after an earlier untimed request. Repeating
+the request cannot change that deadline or send another button press.
+Resume a paused VM before requesting shutdown.
 See [stopping a VM](platform.md#stopping-a-vm). `reset` and `stop`
 act immediately. `migrate-source` and `migrate-dest` refuse a
 loopback address, the wildcard address and port 0.

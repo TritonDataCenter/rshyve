@@ -91,6 +91,8 @@ fn an_armed_deadline_only_moves_outward() {
 struct RecordingStop {
     steps: Mutex<Vec<String>>,
     poweroff_refused: bool,
+    paused: AtomicBool,
+    budget: Mutex<Option<Duration>>,
     halt_refused: bool,
 }
 
@@ -99,6 +101,8 @@ impl RecordingStop {
         Self {
             steps: Mutex::new(Vec::new()),
             poweroff_refused: false,
+            paused: AtomicBool::new(false),
+            budget: Mutex::new(Some(GRACEFUL_BUDGET)),
             halt_refused: false,
         }
     }
@@ -121,11 +125,18 @@ fn refused() -> io::Result<()> {
 
 impl GuestStop for RecordingStop {
     fn request_poweroff(&self) -> io::Result<()> {
+        if self.paused.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.push("poweroff");
         if self.poweroff_refused {
             return refused();
         }
         Ok(())
+    }
+
+    fn poweroff_deadline(&self, started: Instant) -> Option<Instant> {
+        self.budget.lock().unwrap().map(|budget| started + budget)
     }
 
     fn halt(&self) -> io::Result<()> {
@@ -289,6 +300,39 @@ fn a_stop_asks_before_it_forces() {
     assert_eq!(run.steps, ["poweroff".to_string(), "halt".to_string()]);
     assert_eq!(run.waited, GRACEFUL_BUDGET + HARD_BUDGET);
     assert!(run.ended, "a VMM that outlived its own shutdown must end");
+}
+
+#[test]
+fn deferred_button_waits_for_resume_and_still_watches_teardown() {
+    let stop = RecordingStop::new();
+    *stop.budget.lock().unwrap() = None;
+    stop.paused.store(true, Ordering::Relaxed);
+    let run = drive_with(&stop, |clock, deadline| {
+        if clock.elapsed() == POLL_INTERVAL {
+            assert!(stop.steps().is_empty());
+            stop.paused.store(false, Ordering::Relaxed);
+        }
+        if clock.elapsed() >= Duration::from_secs(60) {
+            arm_once(clock, deadline, Duration::from_secs(5));
+        }
+    });
+    assert_eq!(run.steps, ["poweroff"]);
+    assert_eq!(run.waited, Duration::from_secs(65));
+    assert!(run.ended);
+}
+
+#[test]
+fn a_later_timeout_can_bound_an_untimed_request() {
+    let stop = RecordingStop::new();
+    *stop.budget.lock().unwrap() = None;
+    let run = drive_with(&stop, |clock, _| {
+        if clock.elapsed() == Duration::from_secs(40) {
+            *stop.budget.lock().unwrap() = Some(Duration::from_secs(45));
+        }
+        assert!(clock.elapsed() <= Duration::from_secs(45) + HARD_BUDGET);
+    });
+    assert_eq!(run.steps, ["poweroff", "halt"]);
+    assert_eq!(run.waited, Duration::from_secs(45) + HARD_BUDGET);
 }
 
 #[test]

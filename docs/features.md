@@ -967,9 +967,10 @@ These parse and have no effect:
 ## Known caveats
 
 **SIGTERM depends on the guest and VM state.** A running rshyve guest
-gets an [ACPI power-button event](platform.md#stopping-a-vm) and up to
-30 seconds before a forced halt. A paused guest and firehyve get
-immediate poweroff without a guest flush window.
+gets an [ACPI power-button event](platform.md#stopping-a-vm).
+An operator pause defers delivery until resume. A guest that ignores
+the button can keep running until `vmadm` or the operator intervenes.
+Firehyve requests immediate poweroff without a guest flush window.
 
 **Live migration is experimental, and its stream has no authentication
 and no encryption** (OSF-1). Guest RAM, all vCPU registers and MSRs, and
