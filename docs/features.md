@@ -745,8 +745,8 @@ There are 23 commands (`bin/rshyve/src/control/protocol.rs`); see
   timeout, the devices resume, the state goes back to running, and the
   error names the stuck devices.
 - `shutdown` requests an [ACPI shutdown](platform.md#stopping-a-vm)
-  on a running guest. `reset` and `stop` immediately request reset and
-  halt respectively.
+  on a running guest. During shutdown, `reset` is refused and `stop`
+  still requests an immediate halt.
 
 ## Live migration (rshyve)
 

@@ -79,14 +79,21 @@ that event. Requests coalesce while the event is pending. Guests may
 clear the event during boot. If that happens, repeat the request after
 the guest has started its power-button handler.
 
-`vmadm stop` owns escalation for a managed VM. Use its
-`-t` option to set the timeout. A bare SIGTERM has no rshyve timeout.
+`vmadm stop` sends SIGTERM. If the timeout expires, SmartOS halts the
+zone. This can interrupt guest writes and bypass rshyve's device flush
+and explicit VM destruction. The kernel reclaims the VM when its handle
+closes. Use `vmadm stop -t` with enough time for both guest shutdown
+and VMM cleanup. A bare SIGTERM has no rshyve timeout.
 
 Socket `shutdown` reports `stopping` while the guest shuts down. By
 default it waits indefinitely. Supply [`timeout_secs`](cli.md) to force
 a halt if teardown has not started by the deadline. Use `stop` to halt
-immediately. Once teardown starts, its own watchdog covers device
-flushes and VM destruction. An orderly poweroff exits 1 and a halt exits 2.
+immediately. Socket `reset` is refused during shutdown.
+
+A socket timeout or `stop` cuts short guest work. Both still let rshyve
+attempt to flush the backing devices and destroy the VM. Once teardown
+starts, its own watchdog covers that work. An orderly poweroff exits 1
+and a halt exits 2.
 
 A paused VM cannot service the button. Socket `shutdown` refuses the
 request. Use `resume` before retrying, or `stop` to halt immediately.

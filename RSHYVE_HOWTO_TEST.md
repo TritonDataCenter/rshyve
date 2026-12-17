@@ -113,14 +113,18 @@ marker and a different log for each boot.
 3. Configure the guest to ignore the button. Send two SIGTERMs to the
    verified VMM PID a few seconds apart and an untimed socket `shutdown`.
    After 35 seconds check that the same process is alive, the socket
-   reports `stopping` and the log shows no forced halt. Send `stop`
-   and verify prompt exit. On another boot, run `vmadm stop "$uuid" -t 40`
-   and check that the guest outlasts 30 seconds and `vmadm` enforces its
-   timeout. Verify the VM instance and process are gone.
+   reports `stopping` with `shutdown_phase` set to `guest` and the log
+   shows no forced halt. Check that `reset` is refused and the same VM
+   is still running. Send `stop` and verify prompt exit. On another boot,
+   run `vmadm stop "$uuid" -t 40` and check that the guest outlasts
+   30 seconds and `vmadm` enforces its timeout. Verify the VM instance
+   and process are gone.
 4. With the button still ignored, send an untimed `shutdown`, then
    `{"command":"shutdown","timeout_secs":5}`. Repeat with 30 seconds
    after two seconds. Expect a single forced halt about five seconds
-   after the first timed request.
+   after the first timed request. Check for the timeout warning and
+   `VM shutdown complete`. A zone halt on the external `vmadm` timeout
+   can bypass that cleanup. Record which component forced the stop.
 5. Restore normal guest button handling. Pause the VM and request
    `shutdown` with a two-second timeout. Check for an error naming
    `resume` and `stop` and confirm it remains paused past the timeout.
@@ -131,6 +135,20 @@ marker and a different log for each boot.
    the request. If boot continues, wait for the guest service and fio,
    then send SIGTERM to the verified VMM PID. Check for the shutdown
    hook and S5. Repeat with SIGTERM first and socket shutdown second.
+
+### Qualify other guest operating systems
+
+Repeat the managed and socket shutdown tests on each guest OS. Record
+the OS version, image and power-button policy before changing settings.
+Use a separate disposable I/O file and verify the synced payload and
+shutdown marker after every clean poweroff.
+
+- **Windows Server** — Run DiskSpd during shutdown. Check the System
+  event log for orderly shutdown, unexpected power loss and storage
+  resets. Confirm the default power-button action for the image.
+- **illumos** — Check the guest's power-button handling and service
+  shutdown logs. Run verified fio writes and use an SMF stop method
+  to record the marker. Confirm the guest entered S5 in the VMM log.
 
 ## Exercise rshyve NVMe under load
 

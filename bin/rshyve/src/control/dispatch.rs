@@ -75,7 +75,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
             ctrl,
             SuspendHow::Reset,
             "reset",
-            |state| matches!(state, VmRunState::Running | VmRunState::Paused),
+            VmRunState::allows_reset,
             "VM is not running or paused",
         ),
 
@@ -83,7 +83,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
             ctrl,
             SuspendHow::Halt,
             "stop",
-            |state| stop_refusal(state, ctrl.migrated_away()).is_none(),
+            |state| state.allows_stop(ctrl.migrated_away()),
             "VM is already stopped",
         ),
 
@@ -370,22 +370,6 @@ fn status_response(
     response
 }
 
-/// Why `stop` cannot run now, or `None` when it can.
-///
-/// A source whose guest moved to another host is left paused and
-/// holding the whole guest memory, and no other command reaches that
-/// state. `stop` is what releases it. A stop on `Stopping` retries a
-/// release an earlier one could not make.
-fn stop_refusal(
-    state: VmRunState,
-    migrated_away: bool,
-) -> Option<&'static str> {
-    match state {
-        VmRunState::Stopped if !migrated_away => Some("VM is already stopped"),
-        _ => None,
-    }
-}
-
 /// Why a hot-add cannot run in this state.
 ///
 /// Only a running VM may grow. A paused VM cannot enter the new vCPU
@@ -555,8 +539,8 @@ mod tests {
     use super::{
         added, cpu_added, cpu_list, device_list, hot_add_blocked,
         hotplug_disabled, mem_added, mem_list, removing, resume_from,
-        status_response, stop_refusal, window_json, MemWindowReport,
-        CPU_HOTPLUG_OFF, MEM_HOTPLUG_OFF, NO_CPU_REMOVE, NO_MEM_REMOVE,
+        status_response, window_json, MemWindowReport, CPU_HOTPLUG_OFF,
+        MEM_HOTPLUG_OFF, NO_CPU_REMOVE, NO_MEM_REMOVE,
     };
 
     /// A stand-in CPU set. Every step of a real add is an ioctl, so a
@@ -926,6 +910,7 @@ mod tests {
         for state in [
             VmRunState::Paused,
             VmRunState::Migrating,
+            VmRunState::PoweringOff,
             VmRunState::Stopping,
             VmRunState::Stopped,
             VmRunState::Faulted,
@@ -977,12 +962,12 @@ mod tests {
         // A migrated-away source is left paused and holding its memory.
         // `stop` is the only command that can reach it, so refusing it
         // leaves a zombie no operator can clear.
-        assert_eq!(stop_refusal(VmRunState::Stopped, true), None);
+        assert!(VmRunState::Stopped.allows_stop(true));
     }
 
     #[test]
     fn stop_refuses_a_vm_that_is_already_done() {
-        assert!(stop_refusal(VmRunState::Stopped, false).is_some());
+        assert!(!VmRunState::Stopped.allows_stop(false));
     }
 
     #[test]
@@ -993,11 +978,12 @@ mod tests {
             VmRunState::Running,
             VmRunState::Paused,
             VmRunState::Migrating,
+            VmRunState::PoweringOff,
             VmRunState::Stopping,
             VmRunState::Faulted,
         ] {
-            assert_eq!(stop_refusal(state, false), None, "{state:?}");
-            assert_eq!(stop_refusal(state, true), None, "{state:?}");
+            assert!(state.allows_stop(false), "{state:?}");
+            assert!(state.allows_stop(true), "{state:?}");
         }
     }
 
@@ -1038,7 +1024,7 @@ mod tests {
                 Ok(VmRunState::ImportCommitted)
             );
         }
-        assert_eq!(stop_refusal(VmRunState::ImportCommitted, false), None);
+        assert!(VmRunState::ImportCommitted.allows_stop(false));
     }
 
     #[test]

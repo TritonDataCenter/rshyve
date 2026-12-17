@@ -876,21 +876,25 @@ fn a_released_lease_leaves_the_state_alone() {
 }
 
 #[test]
-fn shutdown_does_not_take_a_migrating_vm() {
-    // The check runs under `changing`, so a migration claimed after a
-    // look at the state still refuses it.
-    let run = parked_source();
-    let calls = Calls::default();
-    let refused = run.stop_from(
-        STOP_WAIT,
-        |state| matches!(state, Running | Paused),
-        || calls.note("hold"),
-        || calls.note("latch"),
-        || calls.note("release"),
-    );
-    assert_eq!(refused, Err(StopFailure::WrongState(Migrating)));
-    assert_eq!(calls.counts(), (0, 0, 0));
-    assert_eq!(run.get(), Migrating);
+fn reset_cannot_interrupt_shutdown_or_migration() {
+    assert!(Running.allows_reset());
+    assert!(Paused.allows_reset());
+    let shutting_down = RunControl::new(Running);
+    shutting_down.begin_shutdown(None, Duration::ZERO).unwrap();
+    for run in [shutting_down, parked_source()] {
+        let state = run.get();
+        let calls = Calls::default();
+        let refused = run.stop_from(
+            STOP_WAIT,
+            VmRunState::allows_reset,
+            || calls.note("hold"),
+            || calls.note("latch"),
+            || calls.note("release"),
+        );
+        assert_eq!(refused, Err(StopFailure::WrongState(state)));
+        assert_eq!(calls.counts(), (0, 0, 0));
+        assert_eq!(run.get(), state);
+    }
 }
 
 #[test]

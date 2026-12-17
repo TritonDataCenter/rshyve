@@ -127,6 +127,16 @@ pub enum VmRunState {
 }
 
 impl VmRunState {
+    fn allows_reset(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+
+    // A migrated source still holds the guest memory. A second stop
+    // can also retry a pause release after a suspend has latched.
+    fn allows_stop(self, migrated_away: bool) -> bool {
+        self != Self::Stopped || migrated_away
+    }
+
     fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Running,
@@ -523,7 +533,7 @@ impl VmController {
         reap::reap(
             reap::CADENCE,
             || self.run.must_reap(),
-            || self.release_migrated_source(),
+            || self.force_suspend(SuspendHow::Halt),
             |stuck| self.release_stuck.store(stuck, Ordering::Release),
             vmm_machine::terminate_wedged,
             &self.log,
@@ -538,14 +548,6 @@ impl VmController {
         // not wait for it.
         self.release_stuck.load(Ordering::Acquire)
             && self.run.try_must_reap().unwrap_or(true)
-    }
-
-    /// End a VM whose guest now runs on another host, or give back a
-    /// pause a stop left held.
-    pub(super) fn release_migrated_source(&self) -> io::Result<()> {
-        self.latch_stop(SuspendHow::Halt, |_| true)
-            .map(drop)
-            .map_err(Into::into)
     }
 
     /// Latch `how` on a VM in a state `allowed` takes, and report the
@@ -569,8 +571,8 @@ impl VmController {
             .map(|()| VmRunState::Stopping)
     }
 
-    /// Latch `how` from a signal handler's stop.
-    fn stop_for_signal(&self, how: SuspendHow) -> io::Result<()> {
+    /// Internal stops and pause-release retries accept every state.
+    fn force_suspend(&self, how: SuspendHow) -> io::Result<()> {
         self.latch_stop(how, |_| true).map(drop).map_err(Into::into)
     }
 
@@ -666,7 +668,7 @@ impl GuestStop for AcpiStop {
                 }
                 // Keep suspend-before-release ordering during migration.
                 Err(ShutdownError::WrongState(_)) => {
-                    ctrl.stop_for_signal(SuspendHow::PowerOff)?;
+                    ctrl.force_suspend(SuspendHow::PowerOff)?;
                     return Ok(ShutdownDelivery::Suspended);
                 }
             }
@@ -681,7 +683,7 @@ impl GuestStop for AcpiStop {
 
     fn halt(&self) -> io::Result<()> {
         match &self.ctrl {
-            Some(ctrl) => ctrl.stop_for_signal(SuspendHow::Halt),
+            Some(ctrl) => ctrl.force_suspend(SuspendHow::Halt),
             None => self.fallback.halt(),
         }
     }
