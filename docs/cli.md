@@ -403,6 +403,9 @@ rshyve -H -A \
 
 ### Kernel CPU counters on SmartOS
 
+The LP64 layouts for `VM_STATS_IOC` and `VM_STAT_DESC` are checked in
+`bhyve_api_sys` alongside their Rust definitions.
+
 The control socket samples kernel counters on each metrics request, including
 hot-added CPUs. The JSON field `kernel` maps decimal vCPU IDs to counters.
 Prometheus uses `vmm_kernel_vcpu_<name>_total{vcpu="0"}`. Names are

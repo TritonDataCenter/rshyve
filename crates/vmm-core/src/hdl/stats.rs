@@ -77,10 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stat_layout_and_descriptions() {
-        assert_eq!(size_of::<vm_stats>(), 544);
-        assert_eq!(std::mem::offset_of!(vm_stats, statbuf), 32);
-        assert_eq!(size_of::<vm_stat_desc>(), 132);
+    fn stat_descriptions() {
         assert_eq!(metric(b"total number of vm exits"), Some("exits"));
         assert_eq!(
             metric(b"Number of vpid invalidations done"),
