@@ -729,3 +729,19 @@ mod tests {
         assert_eq!(size_of::<vm_munmap>(), 16);
     }
 }
+
+/// LP64 layout from sys/vmm_dev.h. The timestamp is two signed longs.
+#[repr(C)]
+pub struct vm_stats {
+    pub cpuid: i32,
+    pub index: i32,
+    pub num_entries: i32,
+    pub tv: [i64; 2],
+    pub statbuf: [u64; 64],
+}
+
+#[repr(C)]
+pub struct vm_stat_desc {
+    pub index: i32,
+    pub desc: [u8; 128],
+}

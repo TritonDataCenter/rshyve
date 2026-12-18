@@ -29,6 +29,7 @@ use crate::rings::{RingGate, RingsStopped};
 
 mod fpu;
 mod shared;
+mod stats;
 mod types;
 mod vcpu;
 

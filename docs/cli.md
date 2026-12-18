@@ -397,3 +397,15 @@ rshyve -H -A \
   -l com2,socket,/tmp/vm.ttyb \
   SYSbhyve-$ZONENAME
 ```
+
+### Kernel CPU counters on SmartOS
+
+The control socket samples kernel counters on each metrics request, including
+hot-added CPUs. The JSON field `kernel` maps decimal vCPU IDs to counters.
+Prometheus uses `vmm_kernel_vcpu_<name>_total{vcpu="0"}`. Names are
+`exits`, `migrations`, `invvpid_done`, `invvpid_saved`, `ipi_sent`,
+`ipi_received`, `hlt`, `rdmsr` and `wrmsr`. Missing counters or failed
+samples are omitted. Existing `vcpus` exit counts cover returns to userspace.
+Kernel exits include events handled internally. Take two samples in the
+same VM and divide each difference by the elapsed time. The migration
+counter includes first entry and forced resets of the last CPU.
