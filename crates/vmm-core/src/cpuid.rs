@@ -148,6 +148,7 @@ const XCR0_AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
 const XCR0_AMX: u64 = (1 << 17) | (1 << 18);
 
 // Leaf 7 bits.
+pub const INVPCID: u32 = 1 << 10;
 const LEAF7_EBX_BMI1: u32 = 1 << 3;
 const LEAF7_EBX_AVX2: u32 = 1 << 5;
 const LEAF7_EBX_BMI2: u32 = 1 << 8;
@@ -658,7 +659,7 @@ fn table_or_kernel(
 /// The host's key feature bits, as a guest on `baseline` sees them.
 ///
 /// Returns (leaf1_ecx, leaf1_edx, leaf7_ebx, leaf7_ecx, leaf7_edx,
-/// xcr0). This is what a migration preamble compares.
+/// xcr0). Used by legacy migration peers and snapshots.
 pub fn query_masked_features(
     baseline: CpuBaseline,
 ) -> (u32, u32, u32, u32, u32, u32) {

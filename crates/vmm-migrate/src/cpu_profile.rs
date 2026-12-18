@@ -9,7 +9,7 @@ use crate::protocol::{at_least, PROTOCOL_RON_V16};
 use vmm_core::cpuid::{CpuBaseline, CpuidTable};
 
 const X2APIC: u32 = 1 << 21;
-const INVPCID: u32 = 1 << 10;
+use vmm_core::cpuid::INVPCID;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuProfile {
@@ -23,6 +23,10 @@ impl CpuProfile {
             baseline,
             guest: table.map(guest_features),
         }
+    }
+
+    pub fn invpcid(&self) -> bool {
+        self.guest.is_some_and(|f| f.leaf7_ebx & INVPCID != 0)
     }
 
     pub(crate) fn for_peer(

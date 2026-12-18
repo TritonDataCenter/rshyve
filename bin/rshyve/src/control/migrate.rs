@@ -968,6 +968,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
 
 pub(super) fn migrate_config(ctrl: &Arc<VmController>) -> Response {
     let config = DestinationConfig {
+        invpcid: ctrl.cpu_profile.invpcid(),
         vm_name: &ctrl.vm_name,
         uuid: ctrl.uuid.as_deref(),
         num_cpus: ctrl.num_cpus,
@@ -983,6 +984,7 @@ pub(super) fn migrate_config(ctrl: &Arc<VmController>) -> Response {
 /// What `migrate-config` reports a destination is started with.
 #[derive(serde::Serialize)]
 struct DestinationConfig<'a> {
+    invpcid: bool,
     vm_name: &'a str,
     /// `-U`, from which the destination builds its disk identities.
     #[serde(skip_serializing_if = "Option::is_none")]

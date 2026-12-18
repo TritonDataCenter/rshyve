@@ -787,6 +787,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
             max_cpus,
             boot_cpus: num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: cli.invpcid,
             cpuid: cpuid.clone(),
         },
         &fleet,

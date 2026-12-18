@@ -118,6 +118,7 @@ fn build_info() -> vmm_machine::build_info::BuildInfo {
 /// logged, because a refusal means an unmodified brand can never start
 /// this binary. An option that changes guest behaviour is still refused.
 fn validate_cli(cli: &Cli, log: &slog::Logger) -> anyhow::Result<()> {
+    anyhow::ensure!(!cli.invpcid, "--invpcid requires SmartOS rshyve");
     anyhow::ensure!(
         cli.migrate_listen.is_none(),
         "firehyve does not support --migrate-listen; live migration is rshyve only"

@@ -725,6 +725,7 @@ fn a_running_vm_cannot_import_a_ring_disk() {
 fn migrate_config_gives_the_destination_the_vm_uuid() {
     let config = |uuid| {
         serde_json::to_value(DestinationConfig {
+            invpcid: true,
             vm_name: "SYSbhyve-7",
             uuid,
             num_cpus: 2,
@@ -736,5 +737,6 @@ fn migrate_config_gives_the_destination_the_vm_uuid() {
     };
     let uuid = "8a7c2d14-3e5b-4f60-9a1b-2c3d4e5f6a7b";
     assert_eq!(config(Some(uuid))["uuid"], uuid);
+    assert_eq!(config(None)["invpcid"], true);
     assert!(config(None).get("uuid").is_none(), "no -U, no uuid");
 }

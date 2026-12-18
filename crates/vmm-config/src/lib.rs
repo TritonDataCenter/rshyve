@@ -357,6 +357,10 @@ pub struct Cli {
     #[arg(long, default_value = "host")]
     pub cpu_baseline: String,
 
+    /// Require hardware INVPCID on every vCPU (SmartOS rshyve).
+    #[arg(long)]
+    pub invpcid: bool,
+
     /// Enable Microsoft Hyper-V enlightenments (Tier 1: CPUID
     /// identification, hypercall stub, reference TSC, VP_INDEX,
     /// reset and crash MSRs). Required for good Windows guest
@@ -752,6 +756,12 @@ mod tests {
         // An unknown key is refused too, so a typo is not a silent default.
         let typo = cli_from(&["rshyve", "-c", "cpu=4", "guest"]);
         assert!(typo.num_cpus().is_err());
+    }
+
+    #[test]
+    fn invpcid_is_opt_in() {
+        assert!(!cli_from(&["rshyve", "guest"]).invpcid);
+        assert!(cli_from(&["rshyve", "--invpcid", "guest"]).invpcid);
     }
 
     #[test]
