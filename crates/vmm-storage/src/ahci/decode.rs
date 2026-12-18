@@ -77,6 +77,14 @@ pub enum PrdtError {
 }
 
 pub fn parse_prdt(raw: &[u8], prdtl: u16) -> Result<Vec<Prd>, PrdtError> {
+    parse_prdt_limit(raw, prdtl, MAX_XFER_BYTES)
+}
+
+pub(super) fn parse_prdt_limit(
+    raw: &[u8],
+    prdtl: u16,
+    limit: u64,
+) -> Result<Vec<Prd>, PrdtError> {
     let mut prds = Vec::with_capacity(usize::from(prdtl));
     let mut total = 0u64;
     let entries = match raw.get(CMD_TBL_PRDT_OFF..) {
@@ -112,7 +120,7 @@ pub fn parse_prdt(raw: &[u8], prdtl: u16) -> Result<Vec<Prd>, PrdtError> {
         total = total
             .checked_add(u64::from(len))
             .ok_or(PrdtError::TotalTooLarge)?;
-        if total > MAX_XFER_BYTES {
+        if total > limit {
             return Err(PrdtError::TotalTooLarge);
         }
         prds.push(Prd { dba, len });

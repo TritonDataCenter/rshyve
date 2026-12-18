@@ -197,3 +197,20 @@ commands and config-space writes. The release profile is
 `panic = "abort"`, so any panic reachable from guest input is a denial
 of service. `SECURITY.md` states the boundaries; `docs/features.md`
 records per-device limits.
+
+## AHCI disk I/O
+
+Each AHCI PCI function has one port. The controller handles MMIO,
+command headers, DMA descriptors, received FIS memory and INTx. An
+ATAPI port serves an ISO. An ATA port has one worker and admits one
+command at a time. The controller snapshots the command and validates
+the full descriptor list before dispatch. The worker copies data in
+chunks of at most 128 KiB. Only guest transfers take the port lock.
+Host reads, writes and flushes run with the lock released.
+
+A port stop or reset revokes the active command's access to guest
+memory. A host syscall already in progress can finish. Its completion
+cannot touch the new command list, and no replacement command reaches
+the disk until the worker returns. A pause closes admission and waits
+for that same worker to drain. Lifecycle flushes use the shared disk
+flush policy and a separate drain claim so a concurrent pause survives.

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Read-only AHCI ATAPI CD-ROM controller.
+//! One AHCI port with a read-only ATAPI CD-ROM or a SATA disk.
 //!
 //! It differs from C bhyve's `pci_ahci.c` on purpose:
 //!
@@ -17,6 +17,7 @@
 //! `pci_ahci_ioreq_init`. Checked READ(12) sizing avoids the `u32` wrap in
 //! bhyve's `atapi_read`. A zero-length read completes once, not twice.
 
+mod ata;
 pub mod atapi;
 pub mod bits;
 pub mod decode;
@@ -37,11 +38,16 @@ use vmm_devices::{Lifecycle, Migrator};
 use bits::*;
 use media::IsoMedia;
 
-/// Single-port AHCI controller for a read-only ATAPI CD-ROM.
+enum Media {
+    Cd(Arc<IsoMedia>),
+    Disk(Box<ata::Disk>),
+}
+
+/// Single-port AHCI controller. Each PCI function owns its own port.
 pub struct AhciCtrl {
     pci_state: Mutex<DeviceState>,
     state: Mutex<AhciState>,
-    media: Arc<IsoMedia>,
+    media: Media,
     physmap: Arc<PhysMap>,
     bus_mmio: Arc<MmioBus>,
     registered_abar: Mutex<Option<u64>>,
@@ -57,6 +63,9 @@ pub struct AhciCtrl {
 pub(crate) struct AhciState {
     pub hba: HbaRegs,
     pub port: PortRegs,
+    transfer: ata::Transfer,
+    cache: bool,
+    mode: u8,
 }
 
 pub(crate) struct HbaRegs {
@@ -135,24 +144,35 @@ impl PortRegs {
 }
 
 impl AhciState {
-    fn new() -> Self {
+    fn new(media: &Media) -> Self {
         let mut state = Self {
             hba: HbaRegs::new(),
             port: PortRegs::new(),
+            transfer: ata::Transfer::Idle,
+            cache: true,
+            mode: 0x46,
         };
-        reset_port_state(&mut state);
+        reset_port_state(&mut state, media);
         state
     }
 }
 
 fn port_stop(st: &mut AhciState) {
+    if st.transfer != ata::Transfer::Idle {
+        st.transfer = ata::Transfer::Cancelled;
+        st.port.tfd = TFD_OK;
+    }
     st.port.cmd &= !(PXCMD_CR | PXCMD_CCS_MASK);
     st.port.ci = 0;
     st.port.sact = 0;
     st.port.wait_for_clear = false;
 }
 
-fn reset_port_state(st: &mut AhciState) {
+fn reset_port_state(st: &mut AhciState, media: &Media) {
+    if st.transfer != ata::Transfer::Idle {
+        st.transfer = ata::Transfer::Cancelled;
+    }
+    st.mode = 0x46;
     st.port.serr = 0;
     st.port.sact = 0;
     // A reset must not leave phantom commands for the dispatch loop.
@@ -165,14 +185,26 @@ fn reset_port_state(st: &mut AhciState) {
     } else {
         PXSSTS_RESET
     };
-    st.port.tfd = PXTFD_RESET_ATAPI;
-    st.port.sig = PXSIG_ATAPI;
+    (st.port.tfd, st.port.sig) = match media {
+        Media::Cd(_) => (PXTFD_RESET_ATAPI, PXSIG_ATAPI),
+        Media::Disk(_) => (0x100 | TFD_OK, PXSIG_ATA),
+    };
 }
 
 impl AhciCtrl {
     /// Create an AHCI controller backed by read-only ISO media.
     pub fn new(
         media: Arc<IsoMedia>,
+        physmap: Arc<PhysMap>,
+        bus_mmio: Arc<MmioBus>,
+        intr_pin: Option<Arc<dyn IntrPin>>,
+        log: slog::Logger,
+    ) -> Arc<Self> {
+        Self::controller(Media::Cd(media), physmap, bus_mmio, intr_pin, log)
+    }
+
+    fn controller(
+        media: Media,
         physmap: Arc<PhysMap>,
         bus_mmio: Arc<MmioBus>,
         intr_pin: Option<Arc<dyn IntrPin>>,
@@ -195,7 +227,7 @@ impl AhciCtrl {
 
         let ctrl = Arc::new(Self {
             pci_state: Mutex::new(pci_state),
-            state: Mutex::new(AhciState::new()),
+            state: Mutex::new(AhciState::new(&media)),
             media,
             physmap,
             bus_mmio,
@@ -358,6 +390,11 @@ impl AhciCtrl {
                 }
             } else if offset < AHCI_OFFSET + AHCI_STEP {
                 match offset - AHCI_OFFSET {
+                    PX_CLB | PX_CLBU | PX_FB | PX_FBU
+                        if st.transfer == ata::Transfer::Active =>
+                    {
+                        false
+                    }
                     PX_CLB => {
                         st.port.clb = val & !0x3FF;
                         false
@@ -514,7 +551,61 @@ impl PciDevice for AhciCtrl {
 
 impl Lifecycle for AhciCtrl {
     fn type_name(&self) -> &'static str {
-        "ahci-cd"
+        match self.media {
+            Media::Cd(_) => "ahci-cd",
+            Media::Disk(_) => "ahci-hd",
+        }
+    }
+
+    fn pause(&self) {
+        if let Media::Disk(d) = &self.media {
+            d.gate.pause();
+        }
+    }
+
+    fn is_quiesced(&self) -> bool {
+        matches!(self.media, Media::Cd(_)) || self.disk_idle()
+    }
+
+    fn resume(&self) {
+        if let Media::Disk(d) = &self.media {
+            d.gate.resume();
+            self.kick_disk();
+        }
+    }
+
+    fn reset(&self) {
+        let mut st = self.state.lock().expect("ahci: state lock");
+        self.hba_reset(&mut st);
+        drop(st);
+        self.refresh_intr();
+    }
+
+    fn halt(&self) {
+        if let Media::Disk(d) = &self.media {
+            d.gate.pause();
+            let mut st = self.state.lock().expect("ahci: state lock");
+            port_stop(&mut st);
+            d.stop();
+        }
+    }
+
+    fn flush_backing(
+        &self,
+        intent: vmm_devices::FlushIntent,
+    ) -> Result<(), vmm_devices::FlushError> {
+        let Media::Disk(d) = &self.media else {
+            return Ok(());
+        };
+        let result = vmm_devices::quiesce::flush_file_when(
+            &d.gate,
+            &d.store,
+            intent,
+            "ahci-hd",
+            || self.disk_idle(),
+        );
+        self.kick_disk();
+        result
     }
 
     fn migrate(&'_ self) -> Migrator<'_> {

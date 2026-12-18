@@ -93,6 +93,7 @@ pub const PXIE_WMASK: u32 = 0xFDC0_00FF;
 /// DRDY is clear because packet commands report ATAPI readiness. BSY or DRQ
 /// at reset makes storahci wait through its recovery timeout.
 pub const PXTFD_RESET_ATAPI: u32 = 0x0000_0130;
+pub const PXSIG_ATA: u32 = 0x0000_0101;
 pub const PXSIG_ATAPI: u32 = 0xEB14_0101;
 pub const PXSSTS_RESET: u32 = 0x0000_0133;
 pub const PXSCTL_SPD_MASK: u32 = 0x0000_00F0;
