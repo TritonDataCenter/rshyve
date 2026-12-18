@@ -165,7 +165,7 @@ fn run_migration_destination(
     num_cpus: u32,
     mem_size: usize,
     registry: &DeviceRegistry,
-    cpu_baseline: vmm_core::cpuid::CpuBaseline,
+    cpu_profile: vmm_migrate::cpu_profile::CpuProfile,
     hyperv: Option<Arc<vmm_hyperv::HyperV>>,
     log: &Logger,
 ) -> anyhow::Result<Option<control::ControlListener>> {
@@ -189,7 +189,7 @@ fn run_migration_destination(
     let config = vmm_migrate::destination::DestConfig {
         num_cpus,
         mem_size: mem_size as u64,
-        cpu_baseline,
+        cpu_profile,
         devices: devices.iter().map(|(ident, _)| ident.clone()).collect(),
         platform: platform.iter().map(|(ident, _)| ident.clone()).collect(),
         deadlines: vmm_migrate::wire::Deadlines::default(),
@@ -370,7 +370,7 @@ fn spawn_control_socket(
     num_cpus: u32,
     max_cpus: u32,
     mem_size: usize,
-    cpu_baseline: vmm_core::cpuid::CpuBaseline,
+    cpu_profile: vmm_migrate::cpu_profile::CpuProfile,
     vcpu_metrics: &[Arc<vmm_core::metrics::VcpuMetrics>],
     registry: Arc<DeviceRegistry>,
     hotplug: HotplugEngines,
@@ -392,7 +392,7 @@ fn spawn_control_socket(
         hotplug,
         cli.pci_slot.clone(),
         cli.lpc.clone(),
-        cpu_baseline,
+        cpu_profile,
         migration,
         log.clone(),
     );
@@ -571,7 +571,18 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         cpu_baseline,
         host_local_state,
     } = creation;
+    let cpu_profile =
+        vmm_migrate::cpu_profile::CpuProfile::new(cpu_baseline, cpuid.as_ref());
     let max_cpus = vm_opts.max_cpus;
+    let vcpu_home = match cli.vcpu_locality {
+        Some(mode) => vmm_machine::locality::choose(
+            mode,
+            machine.physmap(),
+            max_cpus,
+            log,
+        )?,
+        None => None,
+    };
 
     // Phase 2: Initialize chipset and kernel-emulated devices
     let chipset_devs = vmm_machine::init_chipset(&machine, log)?;
@@ -682,7 +693,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
             num_cpus,
             mem_size,
             &registry,
-            cpu_baseline,
+            cpu_profile,
             hyperv.clone(),
             log,
         )?;
@@ -737,6 +748,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         num_cpus,
         api_version,
         hyperv.clone().map(|hv| hv as Arc<dyn MsrHandler>),
+        vcpu_home,
         log,
     )
     .context("failed to start the boot vCPU threads")?;
@@ -785,6 +797,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
             max_cpus,
             boot_cpus: num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: cli.invpcid,
             cpuid: cpuid.clone(),
         },
         &fleet,
@@ -810,7 +823,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         num_cpus,
         max_cpus,
         mem_size,
-        cpu_baseline,
+        cpu_profile,
         &vcpu_metrics,
         Arc::clone(&registry),
         hotplug.clone(),

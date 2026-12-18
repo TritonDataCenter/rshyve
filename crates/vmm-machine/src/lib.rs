@@ -23,6 +23,7 @@ pub mod entry;
 pub mod firmware;
 pub mod hotplug;
 pub mod inventory;
+pub mod locality;
 pub mod opts;
 pub mod outside;
 pub mod parse;

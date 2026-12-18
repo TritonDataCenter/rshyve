@@ -42,6 +42,7 @@ libdladm.so.1
 libdlpi.so.1
 libgcc_s.so.1
 libkstat.so.1
+liblgrp.so.1
 libm.so.2
 libmd.so.1
 libmp.so.2

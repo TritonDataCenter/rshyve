@@ -361,7 +361,7 @@ pub(super) fn migrate_source(
     let config = vmm_migrate::source::SourceConfig {
         num_cpus: ctrl.num_cpus,
         mem_size: ctrl.mem_size as u64,
-        cpu_baseline: ctrl.cpu_baseline,
+        cpu_profile: ctrl.cpu_profile,
         devices: ctrl.migrate_identities(),
         platform: crate::platform::identities(&ctrl.registry),
         deadlines: vmm_migrate::wire::Deadlines::default(),
@@ -703,7 +703,7 @@ pub(super) fn migrate_dest(
     let config = vmm_migrate::destination::DestConfig {
         num_cpus: ctrl.num_cpus,
         mem_size: ctrl.mem_size as u64,
-        cpu_baseline: ctrl.cpu_baseline,
+        cpu_profile: ctrl.cpu_profile,
         devices: ctrl.migrate_identities(),
         platform: crate::platform::identities(&ctrl.registry),
         deadlines: vmm_migrate::wire::Deadlines::default(),
@@ -968,6 +968,9 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
 
 pub(super) fn migrate_config(ctrl: &Arc<VmController>) -> Response {
     let config = DestinationConfig {
+        cpu_baseline: ctrl.cpu_profile.baseline_name(),
+        x2apic: ctrl.cpu_profile.x2apic(),
+        invpcid: ctrl.cpu_profile.invpcid(),
         vm_name: &ctrl.vm_name,
         uuid: ctrl.uuid.as_deref(),
         num_cpus: ctrl.num_cpus,
@@ -983,6 +986,9 @@ pub(super) fn migrate_config(ctrl: &Arc<VmController>) -> Response {
 /// What `migrate-config` reports a destination is started with.
 #[derive(serde::Serialize)]
 struct DestinationConfig<'a> {
+    cpu_baseline: &'static str,
+    x2apic: bool,
+    invpcid: bool,
     vm_name: &'a str,
     /// `-U`, from which the destination builds its disk identities.
     #[serde(skip_serializing_if = "Option::is_none")]

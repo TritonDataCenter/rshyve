@@ -29,6 +29,7 @@ use crate::rings::{RingGate, RingsStopped};
 
 mod fpu;
 mod shared;
+mod stats;
 mod types;
 mod vcpu;
 
@@ -392,6 +393,27 @@ impl VmmHdl {
         unsafe {
             self.inner.ioctl(ioctls::VM_SET_TOPOLOGY, topo.as_mut_ptr())
         }?;
+        Ok(())
+    }
+
+    /// Enable INVPCID before sampling the kernel CPUID template.
+    /// The same check runs on a late CPU before activation.
+    pub fn enable_invpcid(&self, cpuid: i32) -> Result<()> {
+        let mut cap = vm_capability {
+            cpuid,
+            captype: vm_cap_type::VM_CAP_ENABLE_INVPCID as i32,
+            capval: 1,
+            allcpus: 0,
+        };
+        // SAFETY: VM_SET_CAPABILITY reads one initialized vm_capability.
+        unsafe { self.inner.ioctl(ioctls::VM_SET_CAPABILITY, &mut cap) }?;
+        let (_, ebx, _, _) = self.legacy_cpuid(cpuid, 7, 0)?;
+        if ebx & crate::cpuid::INVPCID == 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "kernel CPUID omitted INVPCID after enable",
+            ));
+        }
         Ok(())
     }
 

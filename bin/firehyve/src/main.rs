@@ -119,6 +119,12 @@ fn build_info() -> vmm_machine::build_info::BuildInfo {
 /// this binary. An option that changes guest behaviour is still refused.
 fn validate_cli(cli: &Cli, log: &slog::Logger) -> anyhow::Result<()> {
     anyhow::ensure!(
+        cli.vcpu_locality.is_none(),
+        "--vcpu-locality requires SmartOS rshyve"
+    );
+    anyhow::ensure!(!cli.x2apic, "--x2apic requires SmartOS rshyve");
+    anyhow::ensure!(!cli.invpcid, "--invpcid requires SmartOS rshyve");
+    anyhow::ensure!(
         cli.migrate_listen.is_none(),
         "firehyve does not support --migrate-listen; live migration is rshyve only"
     );
@@ -414,6 +420,7 @@ fn run(
         machine.hdl(),
         num_cpus,
         baseline,
+        false,
         &[],
         log,
     )
@@ -568,6 +575,7 @@ fn run(
         num_cpus,
         build.api_version,
         None,
+        None,
         log,
     )
     .map_err(|e| {
@@ -579,6 +587,7 @@ fn run(
             max_cpus,
             boot_cpus: num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: false,
             cpuid: cpuid.clone(),
         },
         &fleet,
@@ -759,6 +768,7 @@ mod tests {
             max_cpus: opts.max_cpus,
             boot_cpus: opts.num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: false,
             cpuid: None,
         };
         assert_eq!(setup.max_cpus, hotplug.max_cpus);
@@ -889,6 +899,18 @@ mod tests {
         let cli = cli_from(&["firehyve", "guest"]);
         let err = validate_cli(&cli, &quiet()).expect_err("no --kernel");
         assert!(err.to_string().contains("--kernel"), "got: {err}");
+    }
+
+    #[test]
+    fn rshyve_cpu_options_are_rejected() {
+        for option in ["--invpcid", "--x2apic", "--vcpu-locality=mem"] {
+            let cli =
+                cli_from(&["firehyve", "--kernel", "linux", option, "guest"]);
+            let err = validate_cli(&cli, &quiet()).expect_err("rshyve only");
+            assert!(err
+                .to_string()
+                .contains(option.split('=').next().unwrap()));
+        }
     }
 
     #[test]

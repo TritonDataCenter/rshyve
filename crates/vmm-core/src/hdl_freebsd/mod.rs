@@ -546,6 +546,13 @@ impl VmmHdl {
         unsafe { self.ioctl(sys::VM_SET_CAPABILITY, &mut cap) }
     }
 
+    pub fn enable_invpcid(&self, _cpuid: i32) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "--invpcid requires SmartOS",
+        ))
+    }
+
     /// Hold every vCPU out of the guest. FreeBSD's kernel timers keep
     /// running; illumos stops them too.
     ///

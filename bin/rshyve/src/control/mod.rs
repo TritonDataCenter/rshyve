@@ -42,6 +42,7 @@ mod dispatch;
 mod handover;
 mod import_status;
 mod listener;
+mod metrics;
 mod migrate;
 mod protocol;
 mod reap;
@@ -71,7 +72,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use slog::{error, info, warn, Logger};
 
-use vmm_core::cpuid::CpuBaseline;
 use vmm_core::hdl::{SuspendHow, VmmHdl};
 use vmm_core::mem::PhysMap;
 use vmm_devices::lifecycle::{
@@ -80,6 +80,7 @@ use vmm_devices::lifecycle::{
 use vmm_devices::quiesce::NamedDevice;
 use vmm_machine::signal::{GuestStop, ShutdownDelivery};
 use vmm_machine::{DeviceRegistry, HotplugEngines, SUSPEND_SOURCE_VMM};
+use vmm_migrate::cpu_profile::CpuProfile;
 
 use crate::host_state::HostLocalState;
 
@@ -195,8 +196,8 @@ pub struct VmController {
     cli_lpc: Vec<String>,
     /// `-U`, canonical, for `migrate-config`.
     uuid: Option<String>,
-    /// CPU baseline for migration feature masking.
-    cpu_baseline: CpuBaseline,
+    /// Guest CPU features and legacy migration baseline.
+    cpu_profile: CpuProfile,
     /// The Hyper-V enlightenment, for a VM started with `--hyperv`.
     /// Only migration uses it here, to move its MSR state.
     hyperv: Option<Arc<vmm_hyperv::HyperV>>,
@@ -245,7 +246,7 @@ impl VmController {
         hotplug: HotplugEngines,
         cli_pci_slots: Vec<String>,
         cli_lpc: Vec<String>,
-        cpu_baseline: CpuBaseline,
+        cpu_profile: CpuProfile,
         migration: MigrationInputs,
         log: Logger,
     ) -> Arc<Self> {
@@ -273,7 +274,7 @@ impl VmController {
             hotplug,
             cli_pci_slots,
             cli_lpc,
-            cpu_baseline,
+            cpu_profile,
             hyperv: migration.hyperv,
             host_local_state: migration.host_local_state,
             uuid: migration.uuid,

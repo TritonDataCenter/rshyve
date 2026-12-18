@@ -34,7 +34,7 @@ fn config(
     DestConfig {
         num_cpus: 1,
         mem_size: 4096,
-        cpu_baseline: CpuBaseline::Sse42,
+        cpu_profile: CpuProfile::new(vmm_core::cpuid::CpuBaseline::Sse42, None),
         devices,
         platform,
         deadlines: Deadlines::default(),

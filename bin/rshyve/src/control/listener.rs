@@ -329,43 +329,14 @@ fn handle_connection(
             Ok(cmd) => {
                 info!(log, "control command"; "command" => cmd.name());
 
-                // The metrics commands answer with raw text, not a
-                // serialized `Response`.
-                let raw = match &cmd {
+                let mut out = match cmd {
                     Command::Metrics => {
-                        let uptime = ctrl.start_time.elapsed().as_secs();
-                        let vcpus: Vec<String> = ctrl
-                            .vcpu_metrics
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| v.to_json(i as i32))
-                            .collect();
-                        Some(format!(
-                            r#"{{"success":true,"uptime_secs":{},"vcpus":[{}]}}"#,
-                            uptime,
-                            vcpus.join(","),
-                        ))
+                        super::metrics::response(ctrl, false, log)?
                     }
                     Command::MetricsPrometheus => {
-                        let mut out = format!(
-                            "# HELP vmm_uptime_seconds VMM uptime\n\
-                             # TYPE vmm_uptime_seconds gauge\n\
-                             vmm_uptime_seconds {}\n",
-                            ctrl.start_time.elapsed().as_secs(),
-                        );
-                        for (i, v) in ctrl.vcpu_metrics.iter().enumerate() {
-                            out.push_str(&v.to_prometheus(i as i32));
-                        }
-                        Some(out)
+                        super::metrics::response(ctrl, true, log)?
                     }
-                    _ => None,
-                };
-
-                let mut out = if let Some(raw) = raw {
-                    raw.into_bytes()
-                } else {
-                    let response = dispatch(ctrl, cmd);
-                    serde_json::to_vec(&response)?
+                    other => serde_json::to_vec(&dispatch(ctrl, other))?,
                 };
                 out.push(b'\n');
                 write_response(stream, &out, WRITE_TIMEOUT)?;

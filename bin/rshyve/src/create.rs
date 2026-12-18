@@ -137,6 +137,15 @@ pub fn create_machine(
         info!(log, "applying CPU baseline"; "baseline" => &cli.cpu_baseline);
     }
 
+    if cli.invpcid {
+        for vcpu in machine.vcpus() {
+            machine.hdl().enable_invpcid(vcpu.id()).with_context(|| {
+                format!("cannot enable INVPCID on vCPU {}", vcpu.id())
+            })?;
+        }
+        info!(log, "INVPCID enabled"; "vcpus" => num_cpus);
+    }
+
     // Both branches keep the table because a vCPU brought online later
     // replays it.
     let (hyperv, cpuid) = if cli.hyperv {
@@ -168,6 +177,7 @@ pub fn create_machine(
             machine.hdl(),
             num_cpus,
             cpu_baseline,
+            cli.x2apic,
             &extra,
             log,
         )
@@ -178,6 +188,7 @@ pub fn create_machine(
             machine.hdl(),
             num_cpus,
             cpu_baseline,
+            cli.x2apic,
             &[],
             log,
         )

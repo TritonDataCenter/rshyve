@@ -51,6 +51,8 @@ use crate::rings::RingsStopped;
 mod ctx;
 mod devmem;
 mod io;
+#[cfg(any(test, target_os = "illumos"))]
+mod locality;
 mod mapping;
 mod segid;
 

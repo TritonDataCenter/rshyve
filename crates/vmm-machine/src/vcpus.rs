@@ -165,6 +165,8 @@ pub struct VcpuSetup {
     pub boot_cpus: u32,
     /// Whether the boot path set `VM_CAP_HALT_EXIT`.
     pub vmexit_on_hlt: bool,
+    /// Every new vCPU needs the same VMX control as the boot set.
+    pub invpcid: bool,
     /// The table `apply_cpuid_table` programmed at boot, or `None`
     /// where the boot vCPUs were left on the kernel's own CPUID.
     pub cpuid: Option<CpuidTable>,
@@ -417,8 +419,8 @@ impl VcpuRegistry {
     /// Replay every per-vCPU step the boot path took.
     ///
     /// A missed step gives a CPU that behaves differently from its
-    /// siblings, which is worse than one that fails to start. Both steps
-    /// run before activation: neither ioctl asks whether the vCPU is
+    /// siblings, which is worse than one that fails to start. All steps
+    /// run before activation: no ioctl asks whether the vCPU is
     /// active (`vm_set_cpuid` in `vmm_cpuid.c`, `vm_set_capability` in
     /// `vmm.c`).
     fn replay_boot_setup(
@@ -427,6 +429,15 @@ impl VcpuRegistry {
         vcpu_id: i32,
         vcpu: &Vcpu,
     ) -> Result<(), VcpuError> {
+        if self.setup.invpcid {
+            self.ctx.hdl.enable_invpcid(vcpu_id).map_err(|error| {
+                VcpuError::Setup {
+                    id,
+                    step: "INVPCID",
+                    error: error.to_string(),
+                }
+            })?;
+        }
         if let Some(table) = &self.setup.cpuid {
             table.apply_to(&self.ctx.hdl, vcpu_id).map_err(|error| {
                 VcpuError::Setup {

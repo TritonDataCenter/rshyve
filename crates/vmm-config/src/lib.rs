@@ -18,6 +18,40 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Nonnegative SmartOS lgroup ID. Host visibility is checked at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LgroupId(i32);
+
+impl LgroupId {
+    pub fn get(self) -> i32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcpuLocality {
+    Observe,
+    Memory,
+    Group(LgroupId),
+}
+
+impl std::str::FromStr for VcpuLocality {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "observe" => Ok(Self::Observe),
+            "mem" => Ok(Self::Memory),
+            _ => raw
+                .parse::<i32>()
+                .ok()
+                .filter(|&id| id >= 0)
+                .map(|id| Self::Group(LgroupId(id)))
+                .ok_or("expected observe, mem or a nonnegative lgroup ID"),
+        }
+    }
+}
+
 /// Most vCPUs a bhyve VM can have, matching the kernel's VM_MAXCPU.
 /// Repeated here because this crate does not link bhyve_api. vmm_machine
 /// checks at compile time that the two agree.
@@ -356,6 +390,18 @@ pub struct Cli {
     /// Alias: "no-avx512" = "avx2".
     #[arg(long, default_value = "host")]
     pub cpu_baseline: String,
+
+    /// Require hardware INVPCID on every vCPU (SmartOS rshyve).
+    #[arg(long)]
+    pub invpcid: bool,
+
+    /// Allow guests to switch to x2APIC (SmartOS VMM interface 21+).
+    #[arg(long)]
+    pub x2apic: bool,
+
+    /// SmartOS rshyve experimental vCPU placement (observe, mem, or lgroup ID).
+    #[arg(long)]
+    pub vcpu_locality: Option<VcpuLocality>,
 
     /// Enable Microsoft Hyper-V enlightenments (Tier 1: CPUID
     /// identification, hypercall stub, reference TSC, VP_INDEX,
@@ -752,6 +798,38 @@ mod tests {
         // An unknown key is refused too, so a typo is not a silent default.
         let typo = cli_from(&["rshyve", "-c", "cpu=4", "guest"]);
         assert!(typo.num_cpus().is_err());
+    }
+
+    #[test]
+    fn x2apic_is_independent_of_invpcid() {
+        let cli = cli_from(&["rshyve", "--x2apic", "guest"]);
+        assert!(cli.x2apic && !cli.invpcid);
+        assert!(!cli_from(&["rshyve", "--invpcid", "guest"]).x2apic);
+    }
+
+    #[test]
+    fn locality_is_validated_during_argument_parsing() {
+        assert_eq!(cli_from(&["rshyve", "guest"]).vcpu_locality, None);
+        for (arg, mode) in [
+            ("observe", VcpuLocality::Observe),
+            ("mem", VcpuLocality::Memory),
+            ("0", VcpuLocality::Group(LgroupId(0))),
+            ("42", VcpuLocality::Group(LgroupId(42))),
+        ] {
+            let cli = cli_from(&["rshyve", "--vcpu-locality", arg, "guest"]);
+            assert_eq!(cli.vcpu_locality, Some(mode));
+        }
+        for bad in ["", "-1", "typo", "2147483648"] {
+            let flag = format!("--vcpu-locality={bad}");
+            assert!(Cli::try_parse_named("rshyve", ["rshyve", &flag, "guest"])
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn invpcid_is_opt_in() {
+        assert!(!cli_from(&["rshyve", "guest"]).invpcid);
+        assert!(cli_from(&["rshyve", "--invpcid", "guest"]).invpcid);
     }
 
     #[test]

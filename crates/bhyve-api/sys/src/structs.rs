@@ -719,10 +719,35 @@ pub const PCI_ADDR_IO: u32 = 1;
 pub const PCI_ADDR_MEM32: u32 = 2;
 pub const PCI_ADDR_MEM64: u32 = 3;
 
+/// LP64 layout from sys/vmm_dev.h. The timestamp is two signed longs.
+#[repr(C)]
+pub struct vm_stats {
+    pub cpuid: i32,
+    pub index: i32,
+    pub num_entries: i32,
+    pub tv: [i64; 2],
+    pub statbuf: [u64; 64],
+}
+
+#[repr(C)]
+pub struct vm_stat_desc {
+    pub index: i32,
+    pub desc: [u8; 128],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::size_of;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn vm_stats_lp64_layout() {
+        assert_eq!(size_of::<vm_stats>(), 544);
+        assert_eq!(offset_of!(vm_stats, tv), 16);
+        assert_eq!(offset_of!(vm_stats, statbuf), 32);
+        assert_eq!(size_of::<vm_stat_desc>(), 132);
+        assert_eq!(offset_of!(vm_stat_desc, desc), 4);
+    }
 
     #[test]
     fn vm_munmap_layout() {
