@@ -47,6 +47,7 @@ These are the flags that the zone brand's `boot.c` builds.
 | `--control-socket <PATH>` | Unix socket for [control commands](#control-socket-commands) |
 | `--migrate-listen <ADDR>` | Start as a migration destination. `host:port` binds TCP and accepts one connection, with no address check. A path that starts with `/` or ends in `.sock` is a Unix socket that the VMM connects to |
 | `--no-track-dirty` | Turn off dirty-page tracking. It is on otherwise, and migration needs it |
+| `--x2apic` | Experimental, off by default. Advertise x2APIC to the guest on SmartOS VMM interface 21 or newer. The guest selects the mode. Use the same setting on v16 migration peers. |
 | `--invpcid` | Experimental, off by default. Require INVPCID on each SmartOS rshyve vCPU, including hot-add. Refuses unsupported hosts. Use the same option at both ends of migration (v16 or newer). |
 | `--cpu-baseline <PROFILE>` | CPU feature mask: `host` (default) or `native`, `avx2` or `no-avx512`, `sse42` or `sse4.2` or `westmere` |
 | `--migrate-protocols` | Print the migration stream versions that this build sends and accepts, one per line, newest first, then exit. It must be the only argument |

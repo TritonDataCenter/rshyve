@@ -101,6 +101,7 @@ const LEAF1_ECX_EST: u32 = 1 << 7;
 const LEAF1_ECX_TM2: u32 = 1 << 8;
 const LEAF1_ECX_FMA: u32 = 1 << 12;
 const LEAF1_ECX_PDCM: u32 = 1 << 15;
+pub const X2APIC: u32 = 1 << 21;
 const LEAF1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const LEAF1_ECX_AVX: u32 = 1 << 28;
 const LEAF1_ECX_F16C: u32 = 1 << 29;
@@ -576,6 +577,22 @@ impl CpuidTable {
         entries
     }
 
+    /// With explicit CPUID, the guest changes its own LAPIC mode via
+    /// IA32_APIC_BASE. Interface 20 added switching, 21 fixed routing.
+    fn allow_x2apic(&mut self, api_version: u32) -> std::io::Result<()> {
+        if api_version < 21 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+                format!("--x2apic needs SmartOS VMM interface 21 or newer (found {api_version})")));
+        }
+        let leaf = self
+            .entries
+            .iter_mut()
+            .find(|e| e.vce_function == 1 && e.vce_index == 0)
+            .ok_or_else(|| std::io::Error::other("missing CPUID leaf 1"))?;
+        leaf.vce_ecx |= X2APIC;
+        Ok(())
+    }
+
     /// Program the table into one vCPU.
     ///
     /// `vm_set_cpuid` in `vmm_cpuid.c` does not need the vCPU to be
@@ -603,11 +620,18 @@ pub fn apply_cpuid_table(
     hdl: &VmmHdl,
     num_cpus: u32,
     baseline: CpuBaseline,
+    x2apic: bool,
     extra: &[vcpu_cpuid_entry],
     log: &slog::Logger,
 ) -> std::io::Result<Option<CpuidTable>> {
     let built = CpuidTable::build(hdl, baseline, extra, num_cpus);
-    let Some(table) = table_or_kernel(built, baseline, extra)? else {
+    let Some(mut table) = table_or_kernel(built, baseline, extra)? else {
+        if x2apic {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "--x2apic requires an explicit CPUID table",
+            ));
+        }
         slog::info!(
             log,
             "the kernel answers CPUID; this backend takes no table"
@@ -615,7 +639,11 @@ pub fn apply_cpuid_table(
         return Ok(None);
     };
 
+    if x2apic {
+        table.allow_x2apic(hdl.api_version()?)?;
+    }
     slog::info!(log, "applying CPUID";
+        "x2apic" => x2apic,
         "baseline" => ?baseline,
         "entries" => table.len(),
         "extra" => extra.len(),
@@ -787,6 +815,23 @@ mod tests {
             .into_iter()
             .find(|e| e.vce_function == func && e.vce_index == idx)
             .unwrap_or_else(|| panic!("no entry for {func:#x}.{idx}"))
+    }
+
+    #[test]
+    fn x2apic_requires_fixed_routing_and_survives_hot_add() {
+        let mut host = FakeHost::intel();
+        host.leaves.get_mut(&(1, 0)).unwrap().2 &= !X2APIC;
+        let mut table =
+            CpuidTable::build_from(&host, CpuBaseline::Host, &[], 2).unwrap();
+        for version in [19, 20] {
+            assert!(table.allow_x2apic(version).is_err());
+            assert_eq!(find(&table, 1, 0).vce_ecx & X2APIC, 0);
+        }
+        table.allow_x2apic(21).unwrap();
+        for id in [0, 1, 3] {
+            assert_eq!(find_for(&table, id, 1, 0).vce_ecx & X2APIC, X2APIC);
+            assert_eq!(find_for(&table, id, 1, 0).vce_ebx >> 24, id);
+        }
     }
 
     #[test]

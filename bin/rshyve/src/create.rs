@@ -177,6 +177,7 @@ pub fn create_machine(
             machine.hdl(),
             num_cpus,
             cpu_baseline,
+            cli.x2apic,
             &extra,
             log,
         )
@@ -187,6 +188,7 @@ pub fn create_machine(
             machine.hdl(),
             num_cpus,
             cpu_baseline,
+            cli.x2apic,
             &[],
             log,
         )

@@ -6,10 +6,7 @@
 use crate::codec::MigrateError;
 use crate::cpu::{local_features, CpuFeatures};
 use crate::protocol::{at_least, PROTOCOL_RON_V16};
-use vmm_core::cpuid::{CpuBaseline, CpuidTable};
-
-const X2APIC: u32 = 1 << 21;
-use vmm_core::cpuid::INVPCID;
+use vmm_core::cpuid::{CpuBaseline, CpuidTable, INVPCID, X2APIC};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuProfile {
@@ -23,6 +20,10 @@ impl CpuProfile {
             baseline,
             guest: table.map(guest_features),
         }
+    }
+
+    pub fn x2apic(&self) -> bool {
+        self.guest.is_some_and(|f| f.leaf1_ecx & X2APIC != 0)
     }
 
     pub fn invpcid(&self) -> bool {

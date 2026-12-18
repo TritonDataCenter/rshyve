@@ -361,6 +361,10 @@ pub struct Cli {
     #[arg(long)]
     pub invpcid: bool,
 
+    /// Allow guests to switch to x2APIC (SmartOS VMM interface 21+).
+    #[arg(long)]
+    pub x2apic: bool,
+
     /// Enable Microsoft Hyper-V enlightenments (Tier 1: CPUID
     /// identification, hypercall stub, reference TSC, VP_INDEX,
     /// reset and crash MSRs). Required for good Windows guest
@@ -756,6 +760,13 @@ mod tests {
         // An unknown key is refused too, so a typo is not a silent default.
         let typo = cli_from(&["rshyve", "-c", "cpu=4", "guest"]);
         assert!(typo.num_cpus().is_err());
+    }
+
+    #[test]
+    fn x2apic_is_independent_of_invpcid() {
+        let cli = cli_from(&["rshyve", "--x2apic", "guest"]);
+        assert!(cli.x2apic && !cli.invpcid);
+        assert!(!cli_from(&["rshyve", "--invpcid", "guest"]).x2apic);
     }
 
     #[test]
