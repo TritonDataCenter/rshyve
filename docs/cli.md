@@ -418,11 +418,13 @@ counter includes first entry and forced resets of the last CPU.
 
 ### vCPU locality
 
-`--vcpu-locality observe` logs the home lgroups of guest RAM sampled every
-2 MiB at startup. `mem` also gives each vCPU thread a weak preference for
+`--vcpu-locality observe` logs the home lgroups of guest RAM at startup.
+Up to 4 GiB it samples every 2 MiB. Larger guests use at most 2,048
+samples spread across all RAM regions, so the result estimates placement.
+`mem` also gives each vCPU thread a weak preference for
 the group containing a strict majority of samples, provided its CPU count
 in the caller's processor set covers all configured slots. Otherwise the
-scheduler chooses freely. A numeric lgroup ID requests a specific group
+scheduler chooses freely. A numeric lgroup ID skips the RAM scan, requests that group
 and fails startup if there are too few visible CPUs. Thread-level affinity
 errors are logged and leave scheduling to the OS.
 

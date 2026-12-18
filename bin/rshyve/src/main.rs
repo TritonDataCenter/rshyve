@@ -574,7 +574,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     let cpu_profile =
         vmm_migrate::cpu_profile::CpuProfile::new(cpu_baseline, cpuid.as_ref());
     let max_cpus = vm_opts.max_cpus;
-    let vcpu_home = match cli.vcpu_locality.as_deref() {
+    let vcpu_home = match cli.vcpu_locality {
         Some(mode) => vmm_machine::locality::choose(
             mode,
             machine.physmap(),

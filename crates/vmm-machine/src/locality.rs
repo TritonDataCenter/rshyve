@@ -5,31 +5,26 @@
 //! Optional placement for vCPU threads only. The kernel can still
 //! move a thread to another CPU, including one outside its home.
 use slog::Logger;
+use vmm_config::VcpuLocality;
 use vmm_core::mem::PhysMap;
 
 #[cfg(any(test, target_os = "illumos"))]
 fn select(
-    mode: &str,
+    mode: VcpuLocality,
     counts: &std::collections::BTreeMap<i32, usize>,
     total: usize,
     slots: u32,
     cpus: impl Fn(i32) -> i32,
 ) -> anyhow::Result<Option<i32>> {
-    let fits = |id| cpus(id) >= slots as i32;
+    let fits = |id| u32::try_from(cpus(id)).is_ok_and(|n| n >= slots);
     match mode {
-        "observe" => Ok(None),
-        "mem" => Ok(counts
+        VcpuLocality::Observe => Ok(None),
+        VcpuLocality::Memory => Ok(counts
             .iter()
             .find(|&(&id, &n)| n > total / 2 && fits(id))
             .map(|(&id, _)| id)),
-        _ => {
-            let id = mode.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(
-                || {
-                    anyhow::anyhow!(
-                        "--vcpu-locality expects observe, mem or an lgroup ID"
-                    )
-                },
-            )?;
+        VcpuLocality::Group(group) => {
+            let id = group.get();
             anyhow::ensure!(
                 fits(id),
                 "lgroup {id} lacks {slots} available CPUs"
@@ -41,12 +36,19 @@ fn select(
 
 #[cfg(target_os = "illumos")]
 pub fn choose(
-    mode: &str,
+    mode: VcpuLocality,
     ram: &PhysMap,
     slots: u32,
     log: &Logger,
 ) -> anyhow::Result<Option<i32>> {
-    let (counts, total) = ram.ram_lgroups()?;
+    let (counts, total) = match mode {
+        VcpuLocality::Group(_) => Default::default(),
+        VcpuLocality::Observe | VcpuLocality::Memory => ram.ram_lgroups()?,
+    };
+    if mode == VcpuLocality::Observe {
+        slog::info!(log, "guest RAM placement"; "samples" => total, "groups" => ?counts);
+        return Ok(None);
+    }
     // SAFETY: a caller view limits candidates to this processor set.
     let cookie = unsafe { libc::lgrp_init(libc::LGRP_VIEW_CALLER) };
     if cookie == libc::LGRP_COOKIE_NONE {
@@ -68,13 +70,14 @@ pub fn choose(
     // SAFETY: release the one snapshot taken above, including on error.
     unsafe { libc::lgrp_fini(cookie) };
     let home = home?;
-    slog::info!(log,"guest RAM placement"; "samples"=>total, "groups"=>?counts,"vcpu_home"=>?home);
+    slog::info!(log, "guest RAM placement";
+        "samples" => total, "groups" => ?counts, "vcpu_home" => ?home);
     Ok(home)
 }
 
 #[cfg(not(target_os = "illumos"))]
 pub fn choose(
-    _: &str,
+    _: VcpuLocality,
     _: &PhysMap,
     _: u32,
     _: &Logger,
@@ -106,8 +109,8 @@ mod tests {
     #[test]
     fn needs_a_majority_and_enough_cpus_for_hotplug() {
         let counts = [(1, 7), (2, 3)].into_iter().collect();
-        let plan = |mode, n, slots| {
-            select(mode, &counts, n, slots, |id| match id {
+        let plan = |mode: &str, n, slots| {
+            select(mode.parse().unwrap(), &counts, n, slots, |id| match id {
                 1 => 4,
                 2 => 8,
                 _ => -1,
@@ -118,7 +121,7 @@ mod tests {
         assert_eq!(plan("mem", 10, 5).unwrap(), None);
         assert_eq!(plan("observe", 10, 4).unwrap(), None);
         assert_eq!(plan("2", 10, 6).unwrap(), Some(2));
-        for bad in ["-1", "typo", "3", "1"] {
+        for bad in ["3", "1"] {
             assert!(plan(bad, 10, 8).is_err());
         }
     }

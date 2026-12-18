@@ -903,11 +903,13 @@ mod tests {
 
     #[test]
     fn rshyve_cpu_options_are_rejected() {
-        for option in ["--invpcid", "--x2apic"] {
+        for option in ["--invpcid", "--x2apic", "--vcpu-locality=mem"] {
             let cli =
                 cli_from(&["firehyve", "--kernel", "linux", option, "guest"]);
             let err = validate_cli(&cli, &quiet()).expect_err("rshyve only");
-            assert!(err.to_string().contains(option));
+            assert!(err
+                .to_string()
+                .contains(option.split('=').next().unwrap()));
         }
     }
 
