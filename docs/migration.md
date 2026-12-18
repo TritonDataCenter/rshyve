@@ -363,6 +363,13 @@ the missing bits whenever the override is used.
 
 ### CPU Baseline Profiles
 
+When starting the destination, pass the `cpu_baseline` field from
+`migrate-config` to `--cpu-baseline`. The source reports the canonical
+name, so `westmere` becomes `sse42`. Set `--invpcid` and `--x2apic` when
+the corresponding fields are true. Locality group IDs are host-specific
+and stay out of this configuration. Older sources may omit the baseline,
+so keep their original launch settings available.
+
 Use `--cpu-baseline` to limit guest CPU features for migration
 compatibility between different CPU generations:
 

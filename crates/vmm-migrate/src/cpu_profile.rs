@@ -22,6 +22,15 @@ impl CpuProfile {
         }
     }
 
+    /// Canonical CLI spelling to recreate this mask on a destination.
+    pub fn baseline_name(&self) -> &'static str {
+        match self.baseline {
+            CpuBaseline::Host => "host",
+            CpuBaseline::Avx2 => "avx2",
+            CpuBaseline::Sse42 => "sse42",
+        }
+    }
+
     pub fn x2apic(&self) -> bool {
         self.guest.is_some_and(|f| f.leaf1_ecx & X2APIC != 0)
     }
@@ -88,6 +97,20 @@ mod tests {
     use super::*;
     use crate::protocol::PROTOCOL_RON_V15;
     use vmm_core::cpuid::CpuidSource;
+
+    #[test]
+    fn baseline_aliases_round_trip_through_migrate_config() {
+        for (alias, canonical) in [
+            ("native", "host"),
+            ("no-avx512", "avx2"),
+            ("westmere", "sse42"),
+        ] {
+            let baseline = alias.parse::<CpuBaseline>().unwrap();
+            let profile = CpuProfile::new(baseline, None);
+            assert_eq!(profile.baseline_name(), canonical);
+            assert_eq!(canonical.parse::<CpuBaseline>().unwrap(), baseline);
+        }
+    }
 
     struct Recorded(u32, u32);
     impl CpuidSource for Recorded {
