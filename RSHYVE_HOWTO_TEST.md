@@ -275,3 +275,127 @@ backends require their own fixtures and test windows.
 Remove only the disposable volumes and boot clone created for this run.
 Verify the original disks and cache properties are unchanged. Never sweep
 unrelated zones or kernel VM instances by wildcard.
+
+## Verify guest TRIM on SmartOS
+
+Use the offline Linux harness above with fresh private disks. Keep slots
+4 through 7 for the harness. **The fill stage formats slots 8 through 11.**
+Use this exact scratch layout, with no partitions, mounts or holders.
+The last two disks are unformatted controls.
+
+| PCI slot (decimal) | Size (MiB) | Model | Backing |
+| --- | ---: | --- | --- |
+| 8 | 512 | virtio-blk | sparse zvol |
+| 9 | 576 | NVMe | sparse zvol |
+| 10 | 640 | virtio-blk | sparse ZFS file |
+| 11 | 704 | NVMe | sparse ZFS file |
+| 12 | 768 | virtio-blk | sparse ZFS file with `nodelete` |
+| 13 | 832 | NVMe | sparse ZFS file with `nodelete` |
+
+Create d8 and d9 with `zfs create -s -b 8K -V <size>M` under a private
+dataset. Pass the raw character devices to the zone. Create d10 through
+d13 with `mkfile -n <size>m` in a dedicated ZFS directory and mount it
+read-write at `/scratch` in the test zone. Set the zone's
+`bhyve-extra-opts` to the following single line.
+
+```text
+-s 10,virtio-blk,/scratch/d10 -s 11,nvme,/scratch/d11 -s 12,virtio-blk,/scratch/d12,nodelete -s 13,nvme,/scratch/d13,nodelete
+```
+
+Use a Linux guest with fio, e2fsprogs, util-linux and coreutils. From
+the checkout, make a separate input archive for each boot.
+
+```bash
+set -euo pipefail
+payload=$(mktemp -d)
+cp tools/trim-guest-test.sh "$payload/run.sh"
+for mode in fill-empty-trim-scratch trim verify stress; do
+    echo "$mode" > "$payload/mode"
+    COPYFILE_DISABLE=1 tar --format ustar -cf "$payload/$mode.tar" \
+        -C "$payload" run.sh mode
+done
+```
+
+Boot once per archive in that order, retaining all six scratch disks.
+After each stage require `NVB_END`, a zero guest return code and the
+expected VMM digest. Save the output directory for each boot. Inspect
+`run.log` and `dmesg.log` for errors. Slots 8 through 11 must report
+an 8 MiB discard limit (8388608 bytes) and both controls must report
+zero. On Linux with NVMe command-set Identify support, also check
+`queue/max_discard_segments` under each active disk in `/sys/class/block`.
+Expect eight segments. The NVMe controller page (Identify CNS 06h, CSI
+0) reports DMRL 8, DMRSL 16384 and DMSL 131072 for a 512-byte LBA.
+For 4096-byte LBAs expect 8, 2048 and 16384. Run the controller tests
+to check the exact boundary and rejection of the entire command if
+any range exceeds the limit.
+
+```sh
+cargo test --locked -p vmm_storage --lib nvme::tests::zeroing
+```
+
+1. The fill stage uses ext4 with discard disabled, writes and verifies a
+   256 MiB fio file with CRC32C, and records SHA-256 for two other files
+   per disk. Check every fio log for `err= 0`. Record host allocation.
+2. The trim stage verifies the survivors, deletes the fio file, syncs,
+   runs `fstrim`, syncs again and checks both survivors. Measure again.
+3. The verify stage checks that the deleted file is absent and validates
+   the survivors after a fresh boot. Compare the eight SHA-256 values
+   from each boot against those saved on the host after fill.
+4. The stress stage frees a fresh 16 MiB file ten times per disk while
+   fio writes and verifies a separate file. Require successful pressure
+   jobs, positive `trims_during_fio`, and unchanged checksums. Compare
+   `trim_us` per slot between builds, using fresh disks for each run.
+   The timings include the guest command overhead. Check for an 8 MiB
+   discard limit on virtio disks in the candidate.
+
+For host measurements, set `P` to the private dataset and `D` to the
+host directory containing d10 through d13. Wait for ZFS accounting to
+settle and repeat until readings are stable.
+
+```sh
+zfs list -Hp -o name,usedbydataset,usedbysnapshots,refreservation,volblocksize "$P/d8" "$P/d9"
+du -k "$D/d10" "$D/d11" "$D/d12" "$D/d13"
+```
+
+The zvol values are bytes and `du -k` reports KiB. Expect roughly
+256 MiB released on each active disk. Metadata and partially occupied
+ZFS blocks affect the exact result. Require stable controls and a drop
+on **each** active backing store. Guest `fstrim` counts include space
+that was already free. Snapshots can retain blocks and reservations
+can hide changes in pool availability. Use fresh disks without either.
+
+The in-flight virtio pause and reset tests require the illumos ZFS
+file discard path. CI checks that both names appear in the illumos
+test inventory via `tools/test-parity.expected`. To run them, set
+`TMPDIR` to a writable ZFS directory on illumos and require two passes.
+
+```sh
+cargo test --locked -p vmm_virtio --lib discard_in_flight -- --ignored
+```
+
+After saving results, remove the test zone, private clone and scratch
+storage. Check that no test VM or zone remains.
+
+## Measure foreground I/O during discard
+
+Use the isolated TRIM fixture above with fresh, unmounted scratch zvols
+in slots 8 and 9. This test overwrites their contents. Use four vCPUs
+and run each disk separately with the zone CPU cap set to 200 and 300.
+Check the effective cap and the running VMM digest for each boot.
+
+- Prewrite the first 128 MiB. Run fio there with direct io_uring, one
+  job at depth 16, 4 KiB random I/O and 70% reads. Keep the seed fixed.
+- Compare foreground alone with eight background writers on the same
+  disk. Give each writer a separate 8 MiB region starting at 256 MiB.
+  Each writes 8 KiB at its own start every 4 ms. Compare writes alone,
+  writes followed by an 8 KiB discard, and writes followed by an 8 MiB
+  discard. The larger range is sparse. Both cases free the same amount
+  of freshly written data. Count completed cycles to check the load.
+- Run the workloads in both orders. Record per-run IOPS, read and write
+  p99 completion latencies, and zone CPU from the change in user and
+  system CPU time over each steady interval. Check fio errors and
+  verify a checksum outside both regions before accepting results.
+
+The write-only control isolates the added cost of discard. These
+measurements include guest scheduling and backend work. They cannot
+attribute a latency change to admission accounting alone.

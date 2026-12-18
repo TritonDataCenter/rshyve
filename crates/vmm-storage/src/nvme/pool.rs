@@ -874,10 +874,11 @@ fn run(req: &BlockRequest, io: &dyn IoBackend) -> BlockStatus {
             Ok(()) => BlockStatus::Success,
             Err(_) => BlockStatus::Internal,
         },
-        // The controller offers these only to a backend that takes them.
-        BlockOp::Deallocate | BlockOp::WriteZeroes { .. } => {
-            BlockStatus::Unsupported
-        }
+        BlockOp::Deallocate => match io.discard(req.ranges()) {
+            Ok(()) => BlockStatus::Success,
+            Err(_) => BlockStatus::Internal,
+        },
+        BlockOp::WriteZeroes { .. } => BlockStatus::Unsupported,
     }
 }
 #[cfg(test)]

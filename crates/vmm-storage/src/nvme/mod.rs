@@ -44,7 +44,7 @@ use vmm_core::hdl::VmmHdl;
 use vmm_core::mem::PhysMap;
 use vmm_core::mmio::MmioBus;
 
-use vmm_devices::blkdev::{BackingDisk, DiskSync};
+use vmm_devices::blkdev::{BackingDisk, DiskOptions, DiskSync};
 use vmm_devices::lifecycle::{
     BackingAttach, DeviceStateError, Indicator, NvmeMigrateBackend,
 };
@@ -55,7 +55,7 @@ use vmm_devices::pci::BarN;
 use vmm_devices::{DeviceMigrateState, FlushError, FlushIntent, Lifecycle};
 
 pub use bits::NsHints;
-pub use config::{LbaSize, MsiPolicy, NvmeConfig};
+pub use config::{Deallocation, LbaSize, MsiPolicy, NvmeConfig};
 pub use identity::NvmeIdentity;
 
 use admitter::Admitter;
@@ -210,16 +210,16 @@ impl NvmeController {
     ) -> anyhow::Result<Arc<Self>> {
         // Turns a zvol's write cache on before any I/O, so first writes
         // already hit the fast path.
-        let disk = Arc::new(DiskSync::new(Arc::new(file), read_only, &log)?);
-        let backend = WorkerPool::factory(
-            Arc::clone(&disk),
-            disk as Arc<dyn IoBackend>,
-            log.clone(),
+        let disk = DiskSync::new(
+            Arc::new(file),
+            DiskOptions {
+                read_only,
+                ..Default::default()
+            },
+            &log,
         )?;
-        Self::with_backend(
-            backend,
-            NvmeConfig::default(),
-            read_only,
+        Self::with_disk(
+            BackingDisk::from_disk(Arc::new(disk), &log)?,
             identity,
             physmap,
             hdl,
@@ -240,6 +240,14 @@ impl NvmeController {
         log: slog::Logger,
     ) -> anyhow::Result<Arc<Self>> {
         let read_only = disk.read_only();
+        let config = NvmeConfig {
+            deallocation: if disk.can_discard() {
+                Deallocation::Discard
+            } else {
+                Deallocation::Disabled
+            },
+            ..NvmeConfig::default()
+        };
         let backend = match disk.get().cloned() {
             Some(open) => WorkerPool::factory(
                 Arc::clone(&open),
@@ -249,14 +257,7 @@ impl NvmeController {
             None => late::LateFile::factory(disk, log.clone()),
         };
         Self::with_backend(
-            backend,
-            NvmeConfig::default(),
-            read_only,
-            identity,
-            physmap,
-            hdl,
-            bus_mmio,
-            log,
+            backend, config, read_only, identity, physmap, hdl, bus_mmio, log,
         )
     }
 
@@ -436,18 +437,14 @@ fn initial_state(
         MDTS_LOG2_PAGES,
         identity.cntlid,
         config.volatile_write_cache,
-        if config.deallocate {
-            ONCS_DSM | ONCS_WRITE_ZEROES
-        } else {
-            0
-        },
+        config.deallocation.oncs(),
     );
     let ns_ident = build_identify_namespace(
         geometry.total_blocks,
         geometry.block_size,
         read_only,
         config.hints,
-        config.deallocate,
+        config.deallocation == Deallocation::Zeroing,
         identity.nguid,
         identity.eui64,
     );

@@ -92,7 +92,7 @@ fn writable_disk(capacity: u64) -> DiskLimits {
     DiskLimits {
         capacity,
         read_only: false,
-        nodelete: false,
+        can_discard: true,
     }
 }
 

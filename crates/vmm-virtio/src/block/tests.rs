@@ -43,7 +43,7 @@ fn disk(file: File) -> Arc<DiskSync> {
     Arc::new(
         DiskSync::new(
             Arc::new(file),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify backing file"),
@@ -53,7 +53,7 @@ fn disk(file: File) -> Arc<DiskSync> {
 /// The store a worker serves, open from the start.
 fn worker_disk(disk: Arc<DiskSync>) -> Arc<BackingDisk> {
     let log = slog::Logger::root(slog::Discard, slog::o!());
-    Arc::new(BackingDisk::from_disk(disk, false, &log).expect("an open disk"))
+    Arc::new(BackingDisk::from_disk(disk, &log).expect("an open disk"))
 }
 
 /// A worker context wired to `physmap`, with a fresh session.
@@ -90,7 +90,7 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
         capacity: 0,
         sector_size: 512,
         read_only: true,
-        nodelete: false,
+        can_discard: false,
         num_queues: 0,
         id: Mutex::new(BlockId::bhyve(None, std::path::Path::new(""))),
         features: AtomicU64::new(0),
@@ -116,8 +116,8 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
 #[test]
 fn default_opts() {
     let opts = VirtioBlockOpts::default();
-    assert!(!opts.read_only);
-    assert!(!opts.nodelete);
+    assert!(!opts.disk.read_only);
+    assert!(!opts.disk.nodelete);
     assert_eq!(opts.sector_size, 512);
 }
 
@@ -399,10 +399,10 @@ fn device_features_includes_expected_bits() {
 }
 
 #[test]
-fn device_features_includes_discard_write_zeroes() {
+fn device_features_match_disk_support() {
     let blk = make_test_block(512 * 1024);
     let f = blk.device_features();
-    assert_ne!(f & bits::VIRTIO_BLK_F_DISCARD, 0, "DISCARD not set");
+    assert_eq!(f & bits::VIRTIO_BLK_F_DISCARD != 0, blk.disk.can_discard());
     assert_ne!(
         f & bits::VIRTIO_BLK_F_WRITE_ZEROES,
         0,
@@ -448,7 +448,10 @@ fn device_features_includes_ro_for_readonly() {
     tmpfile.flush().expect("flush");
     let physmap = Arc::new(PhysMap::new());
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(tmpfile, &opts, physmap, 1).unwrap();
@@ -740,8 +743,10 @@ fn dwz_harness(case: &DwzCase<'_>) -> DwzHarness {
     let backing = file.try_clone().expect("clone backing file");
 
     let opts = VirtioBlockOpts {
-        read_only: case.read_only,
-        nodelete: case.nodelete,
+        disk: DiskOptions {
+            read_only: case.read_only,
+            nodelete: case.nodelete,
+        },
         ..Default::default()
     };
     let block = VirtioBlock::new(file, &opts, Arc::clone(&physmap), 1)
@@ -889,23 +894,38 @@ fn write_zeroes_rejects_a_sector_count_that_overflows() {
 fn discard_rejects_a_sector_past_capacity() {
     let mut h = dwz_harness(&DwzCase {
         rtype: bits::VIRTIO_BLK_T_DISCARD,
-        segs: &[encode_seg(8, 1, 0)],
+        segs: &[encode_seg(0, 1, 0), encode_seg(8, 1, 0)],
         ..Default::default()
     });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_IOERR);
+    let status = if h.block.disk.can_discard() {
+        bits::VIRTIO_BLK_S_IOERR
+    } else {
+        bits::VIRTIO_BLK_S_UNSUPP
+    };
+    assert_eq!(dwz_run(&mut h), status);
+    assert_eq!(read_backing(&h, 8 * 512), vec![0xAB; 8 * 512]);
 }
 
 #[test]
-fn write_zeroes_rejects_more_sectors_than_advertised() {
-    let over = discard::MAX_WRITE_ZEROES_SECTORS + 1;
-    let mut h = dwz_harness(&DwzCase {
-        segs: &[encode_seg(0, over, 0)],
-        // Big enough that only the advertised limit can refuse this.
-        file_bytes: u64::from(over) * 512,
-        fill: None,
-        ..Default::default()
-    });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_IOERR);
+fn range_commands_reject_more_sectors_than_advertised() {
+    let over = discard::MAX_RANGE_SECTORS + 1;
+    for rtype in [bits::VIRTIO_BLK_T_WRITE_ZEROES, bits::VIRTIO_BLK_T_DISCARD] {
+        let mut h = dwz_harness(&DwzCase {
+            rtype,
+            segs: &[encode_seg(0, over, 0)],
+            file_bytes: u64::from(over) * 512,
+            fill: None,
+            ..Default::default()
+        });
+        let status = if rtype == bits::VIRTIO_BLK_T_DISCARD
+            && !h.block.disk.can_discard()
+        {
+            bits::VIRTIO_BLK_S_UNSUPP
+        } else {
+            bits::VIRTIO_BLK_S_IOERR
+        };
+        assert_eq!(dwz_run(&mut h), status);
+    }
 }
 
 #[test]
@@ -946,16 +966,24 @@ fn write_zeroes_rejects_a_device_writable_payload() {
 }
 
 #[test]
-fn discard_is_a_validated_no_op() {
-    // VirtIO 1.3 sec 5.2.6.2 leaves the data unspecified after DISCARD,
-    // so leaving the backing store alone is legal.
+fn discard_frees_only_the_requested_sectors_when_supported() {
     let mut h = dwz_harness(&DwzCase {
         rtype: bits::VIRTIO_BLK_T_DISCARD,
-        segs: &[encode_seg(0, 8, 0)],
+        segs: &[
+            encode_seg(1, 3, 0),
+            encode_seg(3, 2, 0),
+            encode_seg(6, 0, 0),
+        ],
         ..Default::default()
     });
-    assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_OK);
-    assert!(read_backing(&h, 8 * 512).iter().all(|&b| b == 0xAB));
+    let mut expected = vec![0xAB; 8 * 512];
+    if h.block.disk.can_discard() {
+        assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_OK);
+        expected[512..5 * 512].fill(0);
+    } else {
+        assert_eq!(dwz_run(&mut h), bits::VIRTIO_BLK_S_UNSUPP);
+    }
+    assert_eq!(read_backing(&h, expected.len()), expected);
 }
 
 #[test]
@@ -993,7 +1021,10 @@ fn nodelete_disk_advertises_write_zeroes_only() {
     let file = tempfile::tempfile().expect("create tempfile");
     file.set_len(512 * 1024).expect("set file length");
     let opts = VirtioBlockOpts {
-        nodelete: true,
+        disk: DiskOptions {
+            nodelete: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
@@ -1012,15 +1043,15 @@ fn nodelete_disk_advertises_write_zeroes_only() {
 fn cfg_read_publishes_the_advertised_discard_limits() {
     let blk = make_test_block(512 * 1024);
     // Linux reads a zero limit as "unlimited", so none may be zero.
-    assert_ne!(discard::MAX_DISCARD_SECTORS, 0);
-    assert_ne!(discard::MAX_WRITE_ZEROES_SECTORS, 0);
+    assert_ne!(discard::MAX_RANGE_SECTORS, 0);
     assert_ne!(discard::MAX_SEG, 0);
 
     // VirtIO 1.3 sec 5.2.4 field offsets.
-    assert_eq!(blk.cfg_read(0x24, 4), discard::MAX_DISCARD_SECTORS);
-    assert_eq!(blk.cfg_read(0x28, 4), discard::MAX_SEG);
-    assert_eq!(blk.cfg_read(0x2C, 4), 1);
-    assert_eq!(blk.cfg_read(0x30, 4), discard::MAX_WRITE_ZEROES_SECTORS);
+    let enabled = u32::from(blk.disk.can_discard());
+    assert_eq!(blk.cfg_read(0x24, 4), enabled * discard::MAX_RANGE_SECTORS);
+    assert_eq!(blk.cfg_read(0x28, 4), enabled * discard::MAX_SEG);
+    assert_eq!(blk.cfg_read(0x2C, 4), enabled);
+    assert_eq!(blk.cfg_read(0x30, 4), discard::MAX_RANGE_SECTORS);
     assert_eq!(blk.cfg_read(0x34, 4), discard::MAX_SEG);
     // The device writes zeros and does not deallocate.
     assert_eq!(blk.cfg_read(0x38, 1), 0);
@@ -1039,7 +1070,7 @@ fn cfg_read_discard_alignment_tracks_sector_size() {
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
         .expect("create VirtioBlock");
     // discard_sector_alignment is counted in 512-byte sectors.
-    assert_eq!(blk.cfg_read(0x2C, 4), 8);
+    assert_eq!(blk.cfg_read(0x2C, 4), 8 * u32::from(blk.disk.can_discard()));
 }
 
 #[test]
@@ -1047,7 +1078,10 @@ fn read_only_disk_publishes_no_discard_limits() {
     let file = tempfile::tempfile().expect("create tempfile");
     file.set_len(512 * 1024).expect("set file length");
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
@@ -1112,10 +1146,13 @@ fn a_destination_disk_opens_at_the_attach_and_a_failed_open_retries() {
     std::fs::write(&path, vec![0u8; 8192]).expect("write the image");
     let log = slog::Logger::root(slog::Discard, slog::o!());
     let opts = VirtioBlockOpts {
-        read_only: true,
+        disk: DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         ..VirtioBlockOpts::default()
     };
-    let disk = BackingDisk::deferred(&path, true, &log).expect("probe");
+    let disk = BackingDisk::deferred(&path, opts.disk, &log).expect("probe");
     let id = BlockId::bhyve(None, &path);
     let block =
         VirtioBlock::with_disk(disk, &opts, id, Arc::new(PhysMap::new()), 1)

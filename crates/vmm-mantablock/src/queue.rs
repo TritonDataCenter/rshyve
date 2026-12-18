@@ -300,17 +300,14 @@ impl<J: Job> QueueRing<J> {
         }
         let sector = u64::from(self.volume.sector);
         let mut zero = Vec::new();
-        for (off, len) in job.zero_ranges() {
-            if !off.is_multiple_of(sector) || !len.is_multiple_of(sector) {
+        for range in job.ranges() {
+            if !range.is_aligned(sector) {
                 return Err(BlockStatus::Internal);
             }
-            if off
-                .checked_add(len)
-                .is_none_or(|end| end > self.volume.blocks * PAGE as u64)
-            {
+            if range.end() > self.volume.blocks * PAGE as u64 {
                 return Err(BlockStatus::LbaOutOfRange);
             }
-            zero_parts(off, len, &mut zero);
+            zero_parts(range.offset(), range.len(), &mut zero);
         }
         if zero.is_empty() {
             return Ok(None);

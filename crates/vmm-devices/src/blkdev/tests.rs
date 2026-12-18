@@ -24,6 +24,7 @@ struct Fake {
     set_err: Option<i32>,
     /// The errno SETWCE answers when turning the cache off.
     off_err: Option<i32>,
+    can_free: Result<bool, i32>,
     /// DKIOCINFO's drive name, or the errno it answers.
     name: Result<&'static str, i32>,
     sets: Mutex<Vec<bool>>,
@@ -37,6 +38,7 @@ impl Fake {
             wce: Mutex::new(wce),
             set_err: None,
             off_err: None,
+            can_free: Ok(true),
             name: Ok("sd"),
             sets: Mutex::new(Vec::new()),
         }
@@ -72,6 +74,10 @@ impl DiskOps for Fake {
         self.name
             .map(str::to_string)
             .map_err(io::Error::from_raw_os_error)
+    }
+
+    fn can_free(&self) -> io::Result<bool> {
+        self.can_free.map_err(io::Error::from_raw_os_error)
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -141,7 +147,13 @@ fn open_logged(
     fake: &Arc<Fake>,
     log: &slog::Logger,
 ) -> io::Result<DiskSync> {
-    DiskSync::build(backing(), st_mode, false, Arc::clone(fake) as _, log)
+    DiskSync::build(
+        backing(),
+        st_mode,
+        DiskOptions::default(),
+        Arc::clone(fake) as _,
+        log,
+    )
 }
 
 fn errno(r: io::Result<()>) -> Option<i32> {
@@ -153,7 +165,8 @@ fn a_regular_file_syncs() {
     let mut file = tempfile::tempfile().expect("tempfile");
     file.write_all(&[0x5A; 512]).expect("write");
     let disk =
-        DiskSync::new(Arc::new(file), false, &discard()).expect("classify");
+        DiskSync::new(Arc::new(file), DiskOptions::default(), &discard())
+            .expect("classify");
     disk.sync().expect("sync a regular file");
 }
 
@@ -182,7 +195,10 @@ fn a_read_only_block_node_is_allowed() {
     let disk = DiskSync::build(
         backing(),
         BLK,
-        true,
+        DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         Arc::clone(&fake) as _,
         &discard(),
     )
@@ -236,7 +252,8 @@ fn open_disk_takes_a_regular_file() {
     let path = dir.path().join("disk.img");
     std::fs::write(&path, [0u8; 512]).expect("write");
     let file = open_disk(&path, false).expect("open");
-    DiskSync::new(Arc::new(file), false, &discard()).expect("classify");
+    DiskSync::new(Arc::new(file), DiskOptions::default(), &discard())
+        .expect("classify");
 }
 
 #[test]
@@ -245,7 +262,10 @@ fn a_read_only_disk_is_left_alone() {
     let disk = DiskSync::build(
         backing(),
         CHR,
-        true,
+        DiskOptions {
+            read_only: true,
+            ..Default::default()
+        },
         Arc::clone(&fake) as _,
         &discard(),
     )
@@ -556,10 +576,41 @@ fn a_char_device_that_fails_getwce_is_refused() {
         .write(true)
         .open("/dev/null")
         .expect("open /dev/null");
-    let err = DiskSync::new(Arc::new(file), false, &discard())
+    let err = DiskSync::new(Arc::new(file), DiskOptions::default(), &discard())
         .err()
         .expect("/dev/null accepted as a disk");
     assert!(err
         .to_string()
         .contains(&format!("os error {}", libc::ENXIO)));
+}
+
+#[test]
+fn zvol_discard_requires_policy_and_capability() {
+    for (nodelete, can_free, enabled, warn) in [
+        (false, Ok(true), true, false),
+        (false, Ok(false), false, false),
+        (false, Err(libc::ENOTTY), false, false),
+        (false, Err(libc::EIO), false, true),
+        (true, Err(libc::EIO), false, false),
+    ] {
+        let msgs = Msgs::default();
+        let fake = Fake {
+            can_free,
+            ..Fake::zvol(Ok(true))
+        };
+        let opts = DiskOptions {
+            nodelete,
+            ..Default::default()
+        };
+        let disk = DiskSync::build(
+            backing(),
+            CHR,
+            opts,
+            Arc::new(fake),
+            &msgs.logger(),
+        )
+        .unwrap();
+        assert_eq!(disk.can_discard(), enabled);
+        assert_eq!(msgs.take().iter().any(|s| s.contains("discard")), warn);
+    }
 }

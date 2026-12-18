@@ -72,7 +72,7 @@ fn request(
         lba: block,
         blocks: 1,
         byte_offset: block * 512,
-        zero: Vec::new(),
+        ranges: Vec::new(),
         data: GuestData {
             mem: MemCtx::new(Arc::clone(mem)),
             prp1: 0x1000,

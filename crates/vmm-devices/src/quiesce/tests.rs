@@ -522,7 +522,7 @@ fn durable_flush_syncs_a_real_file() {
     let disk = Arc::new(
         DiskSync::new(
             Arc::new(file),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify"),
@@ -541,7 +541,7 @@ fn sync_file_runs_without_a_gate() {
     let disk = Arc::new(
         DiskSync::new(
             Arc::new(file),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify"),

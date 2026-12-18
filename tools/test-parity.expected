@@ -22,6 +22,11 @@ illumos-only  vmm_core:test:autodestruct  disarmed_autodestruct_keeps_the_instan
 # device; it syncs every backing fd with fdatasync.
 illumos-only  vmm_devices:lib:vmm_devices  blkdev::tests::a_char_device_that_fails_getwce_is_refused
 
+# These pause and reset tests discard through F_FREESP on a real ZFS
+# file. Run them with TMPDIR on ZFS as described in RSHYVE_HOWTO_TEST.md.
+illumos-only  vmm_virtio:lib:vmm_virtio  block::tests::reset::discard_in_flight_blocks_a_new_driver_until_it_lands
+illumos-only  vmm_virtio:lib:vmm_virtio  block::tests::reset::discard_in_flight_keeps_pause_from_reporting_quiescence
+
 # On illumos the peer credential carries a zone id that a plain unit
 # test cannot set up, so these two run on the portable arms only. The
 # illumos path is covered by the lab boot in docs/testing.md.

@@ -304,7 +304,7 @@ fn parse_and_create_pci_device(
                 // an open zvol refuses the last zfs increment as busy.
                 let disk = vmm_devices::blkdev::BackingDisk::new(
                     std::path::Path::new(path),
-                    blk_opts.read_only,
+                    blk_opts,
                     is_migrate_dest,
                     &disk_log,
                 )

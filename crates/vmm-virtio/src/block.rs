@@ -26,7 +26,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use vmm_devices::blkdev::{BackingDisk, DiskSync};
+use vmm_devices::blkdev::{BackingDisk, DiskOptions, DiskSync};
 use vmm_devices::lifecycle::{
     BackingAttach, BlockMigrateState, DeviceStateError, Indicator,
     VirtioDeviceMigrateState, BLOCK_KIND,
@@ -99,8 +99,7 @@ struct VirtioBlkReqHdr {
 
 #[derive(Debug, Clone)]
 pub struct VirtioBlockOpts {
-    pub read_only: bool,
-    pub nodelete: bool,
+    pub disk: DiskOptions,
     pub sector_size: u32,
     /// Number of virtqueues. `None` means "caller decides" (typically
     /// `min(num_vcpus, 4)`). Capped at 8: a zvol has one SPA sync
@@ -114,8 +113,7 @@ pub struct VirtioBlockOpts {
 impl Default for VirtioBlockOpts {
     fn default() -> Self {
         Self {
-            read_only: false,
-            nodelete: false,
+            disk: DiskOptions::default(),
             sector_size: 512,
             num_queues: None,
             serial: None,
@@ -129,7 +127,7 @@ impl Default for VirtioBlockOpts {
 struct DiskLimits {
     capacity: u64,
     read_only: bool,
-    nodelete: bool,
+    can_discard: bool,
 }
 
 /// A request taken from a ring: its head, header, chain and budget,
@@ -168,8 +166,7 @@ pub struct VirtioBlock {
     capacity: u64,
     sector_size: u32,
     read_only: bool,
-    /// Suppress DISCARD, matching bhyve's `nodelete` block-device option.
-    nodelete: bool,
+    can_discard: bool,
     num_queues: u16,
     /// What GET_ID answers.
     id: Mutex<BlockId>,
@@ -287,8 +284,8 @@ impl VirtioBlock {
     ) -> std::io::Result<Self> {
         // Turns a zvol's write cache on before any I/O, so first guest
         // writes already hit the fast path.
-        let disk = DiskSync::new(Arc::new(file), opts.read_only, log)?;
-        let disk = BackingDisk::from_disk(Arc::new(disk), opts.read_only, log)?;
+        let disk = DiskSync::new(Arc::new(file), opts.disk, log)?;
+        let disk = BackingDisk::from_disk(Arc::new(disk), log)?;
         let id =
             BlockId::bhyve(opts.serial.as_deref(), std::path::Path::new(""));
         Self::build(
@@ -325,13 +322,21 @@ impl VirtioBlock {
         // sector in the same units. `sector_size` is the logical block
         // size the guest is told to align to, not the unit of either.
         let capacity = disk.capacity() / bits::SECTOR_SIZE;
-        let read_only = opts.read_only;
+        let read_only = disk.read_only();
+        if opts.disk.read_only != read_only
+            || (opts.disk.nodelete && disk.can_discard())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "virtio-blk options disagree with backing disk policy",
+            ));
+        }
         let disk = Arc::new(disk);
 
         let limits = DiskLimits {
             capacity,
             read_only,
-            nodelete: opts.nodelete,
+            can_discard: disk.can_discard(),
         };
         let workers_per_queue = if num_queues <= 1 { NUM_WORKERS } else { 2 };
         let total_workers = num_queues as usize * workers_per_queue;
@@ -387,8 +392,8 @@ impl VirtioBlock {
         Ok(Self {
             capacity,
             sector_size: opts.sector_size,
-            read_only: opts.read_only,
-            nodelete: opts.nodelete,
+            read_only,
+            can_discard: limits.can_discard,
             num_queues,
             id: Mutex::new(id),
             features: AtomicU64::new(0),
@@ -816,7 +821,7 @@ impl VirtioDevice for VirtioBlock {
         }
         if !self.read_only {
             f |= bits::VIRTIO_BLK_F_WRITE_ZEROES;
-            if !self.nodelete {
+            if self.can_discard {
                 f |= bits::VIRTIO_BLK_F_DISCARD;
             }
         }
@@ -847,10 +852,9 @@ impl VirtioDevice for VirtioBlock {
         // reads a zero here as "no limit" (drivers/block/virtio_blk.c),
         // so every field a negotiated feature implies must be non-zero.
         if !self.read_only {
-            if !self.nodelete {
-                config[0x24..0x28].copy_from_slice(
-                    &discard::MAX_DISCARD_SECTORS.to_le_bytes(),
-                );
+            if self.can_discard {
+                config[0x24..0x28]
+                    .copy_from_slice(&discard::MAX_RANGE_SECTORS.to_le_bytes());
                 config[0x28..0x2C]
                     .copy_from_slice(&discard::MAX_SEG.to_le_bytes());
                 // Alignment is counted in 512-byte sectors.
@@ -859,9 +863,8 @@ impl VirtioDevice for VirtioBlock {
                     .max(1) as u32;
                 config[0x2C..0x30].copy_from_slice(&align.to_le_bytes());
             }
-            config[0x30..0x34].copy_from_slice(
-                &discard::MAX_WRITE_ZEROES_SECTORS.to_le_bytes(),
-            );
+            config[0x30..0x34]
+                .copy_from_slice(&discard::MAX_RANGE_SECTORS.to_le_bytes());
             config[0x34..0x38].copy_from_slice(&discard::MAX_SEG.to_le_bytes());
             // WRITE_ZEROES writes zeros and never deallocates.
             config[0x38] = 0;

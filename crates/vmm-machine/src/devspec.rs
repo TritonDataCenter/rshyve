@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 
+use vmm_devices::blkdev::DiskOptions;
 use vmm_devices::pci::Bdf;
 use vmm_virtio::block::VirtioBlockOpts;
 use vmm_virtio::fs::{
@@ -75,7 +76,16 @@ pub fn split(spec: &str) -> anyhow::Result<(Bdf, &str, &str)> {
     Ok((bdf, driver, config))
 }
 
-/// Parse a virtio-blk or nvme config:
+fn disk_option(opts: &mut DiskOptions, opt: &str) -> bool {
+    match opt {
+        "ro" => opts.read_only = true,
+        "nodelete" => opts.nodelete = true,
+        _ => return false,
+    }
+    true
+}
+
+/// Parse a virtio-blk config:
 /// `path[,nodelete][,ro][,sectorsize=N][,num-queues=N][,ser=S|,serial=S]`.
 ///
 /// Unknown options are ignored so an older binary still boots a config
@@ -90,9 +100,10 @@ pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
     if let Some(comma) = config.find(',') {
         path = &config[..comma];
         for opt in config[comma + 1..].split(',') {
+            if disk_option(&mut opts.disk, opt) {
+                continue;
+            }
             match opt {
-                "nodelete" => opts.nodelete = true,
-                "ro" => opts.read_only = true,
                 s if s.starts_with("sectorsize=") => {
                     if let Ok(sz) = s["sectorsize=".len()..].parse::<u32>() {
                         if sz.is_power_of_two() && (512..=65536).contains(&sz) {
@@ -303,7 +314,7 @@ pub fn parse_ahci_cd_path(config: &str) -> anyhow::Result<&str> {
 #[derive(Debug, Clone)]
 pub enum NvmeSpec<'a> {
     /// A disk file or zvol, in the virtio-blk grammar.
-    File(&'a str, VirtioBlockOpts, NvmeIdentOpts),
+    File(&'a str, DiskOptions, NvmeIdentOpts),
     /// A MantaBlock volume, reached through the engine on this CN.
     MantaBlock(MantaBlockOpts),
 }
@@ -346,7 +357,7 @@ const MANTABLOCK_KEYS: [&str; 5] = [
     "ring-shape=",
 ];
 
-/// Parse an nvme config: `path[,blk options]`, or
+/// Parse an nvme config: `path[,ro][,nodelete]`, or
 /// `mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>]`
 /// `[,ring-shape=<shape>]`. Either takes `[,ser=<serial>][,eui64=<n>]`.
 ///
@@ -358,17 +369,17 @@ pub fn parse_nvme_config(config: &str) -> anyhow::Result<NvmeSpec<'_>> {
     }
     // The file grammar ignores unknown options. Without this check a
     // misplaced ring option would boot the guest on the file instead.
-    if let Some(opt) = config
-        .split(',')
-        .skip(1)
-        .find(|o| MANTABLOCK_KEYS.iter().any(|k| o.starts_with(k)))
-    {
-        anyhow::bail!("nvme: '{opt}' needs mantablock=<socket> first");
-    }
-    let (path, opts) = parse_blk_config(config);
+    let mut parts = config.split(',');
+    let path = parts.next().unwrap_or_default();
+    let mut opts = DiskOptions::default();
     let mut ident = NvmeIdentOpts::default();
-    for opt in config.split(',').skip(1) {
-        nvme_ident_opt(&mut ident, opt)?;
+    for opt in parts {
+        if MANTABLOCK_KEYS.iter().any(|k| opt.starts_with(k)) {
+            anyhow::bail!("nvme: '{opt}' needs mantablock=<socket> first");
+        }
+        if !disk_option(&mut opts, opt) {
+            nvme_ident_opt(&mut ident, opt)?;
+        }
     }
     Ok(NvmeSpec::File(path, opts, ident.finish()))
 }
@@ -521,7 +532,7 @@ mod tests {
     fn blk_config_path_only() {
         let (path, opts) = parse_blk_config("/dev/zvol/rdsk/tank/disk0");
         assert_eq!(path, "/dev/zvol/rdsk/tank/disk0");
-        assert!(!opts.read_only);
+        assert!(!opts.disk.read_only);
         assert_eq!(opts.sector_size, 512);
         assert_eq!(opts.num_queues, None);
     }
@@ -532,8 +543,8 @@ mod tests {
             "/tmp/d.img,ro,nodelete,sectorsize=4096,num-queues=2",
         );
         assert_eq!(path, "/tmp/d.img");
-        assert!(opts.read_only);
-        assert!(opts.nodelete);
+        assert!(opts.disk.read_only);
+        assert!(opts.disk.nodelete);
         assert_eq!(opts.sector_size, 4096);
         assert_eq!(opts.num_queues, Some(2));
     }
@@ -546,7 +557,7 @@ mod tests {
         assert_eq!(opts.serial, None);
         let (path, opts) = parse_blk_config("/d.img,ser=disk0,ro");
         assert_eq!(path, "/d.img");
-        assert!(opts.read_only);
+        assert!(opts.disk.read_only);
         assert_eq!(opts.serial.as_deref(), Some("disk0"));
         let (_, opts) = parse_blk_config("/d.img,serial=a,ser=b");
         assert_eq!(opts.serial.as_deref(), Some("a"));
@@ -723,12 +734,14 @@ mod tests {
     #[test]
     fn nvme_with_a_path_is_the_file_disk_it_always_was() {
         let spec =
-            parse_nvme_config("/dev/zvol/rdsk/tank/d0,ro,bogus").expect("file");
+            parse_nvme_config("/dev/zvol/rdsk/tank/d0,ro,nodelete,bogus")
+                .expect("file");
         let NvmeSpec::File(path, opts, _) = spec else {
             panic!("not the file form: {spec:?}");
         };
         assert_eq!(path, "/dev/zvol/rdsk/tank/d0");
         assert!(opts.read_only);
+        assert!(opts.nodelete);
         let error = parse_nvme_config("").unwrap_err();
         assert_eq!(error.to_string(), "nvme requires a disk path");
     }

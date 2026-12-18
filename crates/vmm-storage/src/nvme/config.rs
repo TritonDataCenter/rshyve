@@ -4,6 +4,8 @@
 
 //! What a controller shows the guest, chosen per device.
 
+use vmm_devices::blkdev::{MAX_DISCARD_RANGES, MAX_DISCARD_RANGE_BYTES};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LbaSize {
     /// LBADS 9. What the file backend has always shown.
@@ -35,6 +37,28 @@ pub enum MsiPolicy {
     PerCompletion,
 }
 
+/// Commands and readback guarantees the store implements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Deallocation {
+    #[default]
+    Disabled,
+    /// Dataset Management only. No readback guarantee advertised.
+    Discard,
+    /// Dataset Management and Write Zeroes with DEAC. Both read as zeros.
+    Zeroing,
+}
+
+impl Deallocation {
+    pub(super) fn oncs(self) -> u16 {
+        use super::bits::{ONCS_DSM, ONCS_WRITE_ZEROES};
+        match self {
+            Self::Disabled => 0,
+            Self::Discard => ONCS_DSM,
+            Self::Zeroing => ONCS_DSM | ONCS_WRITE_ZEROES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvmeConfig {
     pub lba_size: LbaSize,
@@ -45,13 +69,7 @@ pub struct NvmeConfig {
     /// not say its writes are.
     pub volatile_write_cache: bool,
     pub msi_policy: MsiPolicy,
-    /// Offer Dataset Management (deallocate) and Write Zeroes. Only a
-    /// backend that takes [`BlockOp::Deallocate`] and
-    /// [`BlockOp::WriteZeroes`] sets it.
-    ///
-    /// [`BlockOp::Deallocate`]: super::backend::BlockOp::Deallocate
-    /// [`BlockOp::WriteZeroes`]: super::backend::BlockOp::WriteZeroes
-    pub deallocate: bool,
+    pub deallocation: Deallocation,
     /// The physical block and optimal write size to report.
     pub hints: Option<super::bits::NsHints>,
 }
@@ -62,8 +80,35 @@ impl Default for NvmeConfig {
             lba_size: LbaSize::B512,
             volatile_write_cache: true,
             msi_policy: MsiPolicy::PerBatch,
-            deallocate: false,
+            deallocation: Deallocation::Disabled,
             hints: None,
+        }
+    }
+}
+
+/// NVM Command Set section 3.3.3.1. DMRL counts ranges, while DMRSL
+/// and DMSL count logical blocks in the namespace's current format.
+#[derive(Clone, Copy)]
+pub(super) struct DsmLimits {
+    pub ranges: u8,
+    pub blocks_per_range: u32,
+}
+
+impl DsmLimits {
+    pub fn blocks_per_command(self) -> u64 {
+        u64::from(self.ranges) * u64::from(self.blocks_per_range)
+    }
+}
+
+impl NvmeConfig {
+    pub(super) fn dsm_limits(self) -> Option<DsmLimits> {
+        match self.deallocation {
+            Deallocation::Discard => Some(DsmLimits {
+                ranges: MAX_DISCARD_RANGES,
+                blocks_per_range: MAX_DISCARD_RANGE_BYTES
+                    / self.lba_size.bytes(),
+            }),
+            Deallocation::Disabled | Deallocation::Zeroing => None,
         }
     }
 }

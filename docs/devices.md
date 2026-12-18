@@ -77,8 +77,8 @@ their state for live migration.
   count, at most 4. A `sectorsize` or `num-queues` value that is out of
   range is ignored and the default stays. Other options are ignored.
 - 128 descriptors per queue.
-- A writable disk offers WRITE_ZEROES, which writes zeros to the file,
-  and DISCARD, which completes without I/O. `nodelete` removes DISCARD.
+- Writable disks offer WRITE_ZEROES. SmartOS ZFS files and raw zvols
+  supporting unmap also offer DISCARD unless `nodelete` is set.
   A read-only disk offers neither.
 - Each request that reaches the disk goes to a worker thread and through
   a host buffer. [architecture.md](architecture.md#virtio-blk-copies-through-host-memory)
@@ -116,8 +116,9 @@ their state for live migration.
   [cli.md](cli.md#nvme-on-a-mantablock-volume).
 - The disk names that the guest sees are described in
   [cli.md](cli.md#nvme-disk-names).
-- Only `ro` has an effect. `sectorsize=`, `num-queues=` and `nodelete`
-  parse and are ignored.
+- Writable SmartOS ZFS files and raw zvols supporting unmap offer
+  Dataset Management deallocate. `nodelete` and `ro` suppress it.
+  `sectorsize=` and `num-queues=` parse and are ignored.
 
 ### AHCI CD-ROM (rshyve)
 

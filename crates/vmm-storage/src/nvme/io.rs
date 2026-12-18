@@ -9,7 +9,7 @@ use std::io;
 use std::sync::Arc;
 
 use vmm_core::mem::{GuestIoVec, MemCtx};
-use vmm_devices::blkdev::DiskSync;
+use vmm_devices::blkdev::{ByteRange, DiskSync};
 
 use super::backend::{BlockOp, BlockRequest, GuestData, Liveness, RequestId};
 use super::bits::*;
@@ -27,6 +27,9 @@ pub trait IoBackend: Send + Sync + 'static {
     fn read_at(&self, iov: &GuestIoVec, offset: u64) -> io::Result<usize>;
     fn write_at(&self, iov: &GuestIoVec, offset: u64) -> io::Result<usize>;
     fn sync(&self) -> io::Result<()>;
+    fn discard(&self, _ranges: &[ByteRange]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Whether a write is durable when `write_at` returns.
     fn durable_writes(&self) -> bool {
@@ -45,6 +48,10 @@ impl IoBackend for DiskSync {
 
     fn sync(&self) -> io::Result<()> {
         DiskSync::sync(self)
+    }
+
+    fn discard(&self, ranges: &[ByteRange]) -> io::Result<()> {
+        DiskSync::discard(self, ranges)
     }
 }
 
@@ -100,7 +107,7 @@ struct Checked {
     op: BlockOp,
     byte_offset: u64,
     len: usize,
-    zero: Vec<(u64, u64)>,
+    ranges: Vec<ByteRange>,
 }
 
 impl NvmeController {
@@ -267,8 +274,8 @@ impl NvmeController {
                     self.finish_now(st, &mem, id, SC_SUCCESS)
                 }
                 // A Dataset Management with nothing to deallocate.
-                Ok(Checked { op, ref zero, .. })
-                    if op.is_zeroing() && zero.is_empty() =>
+                Ok(Checked { op, ref ranges, .. })
+                    if op.is_range_op() && ranges.is_empty() =>
                 {
                     self.finish_now(st, &mem, id, SC_SUCCESS)
                 }
@@ -276,15 +283,14 @@ impl NvmeController {
                     op,
                     byte_offset,
                     len,
-                    zero,
+                    ranges,
                 }) => self.submit(
                     st,
                     &mem,
                     BlockRequest {
                         id,
                         op,
-                        // A Dataset Management names its blocks in
-                        // `zero`, not in its command words.
+                        // Dataset Management carries LBAs in the range list.
                         lba: if op == BlockOp::Flush
                             || op == BlockOp::Deallocate
                         {
@@ -299,7 +305,7 @@ impl NvmeController {
                         } else {
                             cmd.nlb
                         },
-                        zero,
+                        ranges,
                         byte_offset,
                         data: GuestData {
                             mem: MemCtx::new(Arc::clone(&self.physmap)),
@@ -336,30 +342,31 @@ impl NvmeController {
         if cmd.nsid != 1 {
             return Err(SC_INVALID_NS | SC_DNR);
         }
-        let zeroing = matches!(cmd.opcode, NVM_OPC_DSM | NVM_OPC_WRITE_ZEROES);
-        if zeroing && !self.config.deallocate {
-            return Err(SC_INVALID_OPCODE | SC_DNR);
-        }
-        if zeroing && self.read_only {
-            return Err(SC_WRITE_TO_RO_RANGE | SC_DNR);
+        let required = match cmd.opcode {
+            NVM_OPC_DSM => ONCS_DSM,
+            NVM_OPC_WRITE_ZEROES => ONCS_WRITE_ZEROES,
+            _ => 0,
+        };
+        if required != 0 {
+            if self.config.deallocation.oncs() & required == 0 {
+                return Err(SC_INVALID_OPCODE | SC_DNR);
+            }
+            if self.read_only {
+                return Err(SC_WRITE_TO_RO_RANGE | SC_DNR);
+            }
         }
         if cmd.opcode == NVM_OPC_DSM {
             return self.check_dsm(cmd, mem);
         }
         let block = u64::from(self.geometry.block_size);
-        let Some(bytes) = u64::from(cmd.nlb).checked_mul(block) else {
-            return Err(SC_INVALID_FIELD | SC_DNR);
-        };
-        let Some(byte_offset) = cmd.slba.checked_mul(block) else {
-            return Err(SC_INVALID_FIELD | SC_DNR);
-        };
-        if cmd
-            .slba
-            .checked_add(u64::from(cmd.nlb))
-            .is_none_or(|end| end > self.geometry.total_blocks)
-        {
-            return Err(SC_INVALID_FIELD | SC_DNR);
-        }
+        let range = ByteRange::from_blocks(
+            cmd.slba,
+            u64::from(cmd.nlb),
+            block,
+            self.geometry.total_blocks,
+        )
+        .ok_or(SC_INVALID_FIELD | SC_DNR)?;
+        let byte_offset = range.offset();
         if cmd.opcode == NVM_OPC_WRITE_ZEROES {
             // No data moves, so MDTS does not apply.
             return Ok(Checked {
@@ -369,10 +376,10 @@ impl NvmeController {
                 },
                 byte_offset,
                 len: 0,
-                zero: vec![(byte_offset, bytes)],
+                ranges: vec![range],
             });
         }
-        let len = match bytes {
+        let len = match range.len() {
             n if n <= MAX_XFER_BYTES => n as usize,
             _ => return Err(SC_INVALID_FIELD | SC_DNR),
         };
@@ -387,7 +394,7 @@ impl NvmeController {
                     op: BlockOp::Flush,
                     byte_offset: 0,
                     len: 0,
-                    zero: Vec::new(),
+                    ranges: Vec::new(),
                 });
             }
             _ => return Err(SC_INVALID_OPCODE | SC_DNR),
@@ -396,7 +403,7 @@ impl NvmeController {
             op,
             byte_offset,
             len,
-            zero: Vec::new(),
+            ranges: Vec::new(),
         })
     }
 
@@ -404,43 +411,55 @@ impl NvmeController {
     /// guest cannot change it under the backend. Only the deallocate
     /// attribute does anything; the others are hints.
     fn check_dsm(&self, cmd: &NvmCmd, mem: &MemCtx) -> Result<Checked, u16> {
-        let done = |zero| {
+        let done = |ranges| {
             Ok(Checked {
                 op: BlockOp::Deallocate,
                 byte_offset: 0,
                 len: 0,
-                zero,
+                ranges,
             })
         };
-        if cmd.cdw11 & DSM_AD == 0 {
+        let deallocate = cmd.cdw11 & DSM_AD != 0;
+        let limits = self.config.dsm_limits();
+        if !deallocate && limits.is_none() {
             return done(Vec::new());
         }
-        let ranges = (cmd.cdw10 & 0xff) as usize + 1;
-        let mut list = vec![0u8; ranges * DSM_RANGE_BYTES];
+        // NR is zero-based. DMRL counts every descriptor, even empty ones.
+        let count = (cmd.cdw10 & 0xff) as usize + 1;
+        if limits.is_some_and(|limit| count > usize::from(limit.ranges)) {
+            return Err(SC_COMMAND_SIZE_LIMIT_EXCEEDED | SC_DNR);
+        }
+        let mut list = vec![0u8; count * DSM_RANGE_BYTES];
         let len = list.len();
         if prp::copy_from_prp(mem, cmd.prp1, cmd.prp2, len, &mut list).is_err()
         {
             return Err(SC_DATA_XFER_ERROR);
         }
         let block = u64::from(self.geometry.block_size);
-        let mut zero = Vec::with_capacity(ranges);
+        let mut ranges = Vec::with_capacity(count);
         let (whole, _) = list.as_chunks::<DSM_RANGE_BYTES>();
         for r in whole {
             let nlb = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            let slba =
-                u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
-            if nlb == 0 {
+            // DMSL is exactly DMRL times DMRSL. Checking the count and
+            // each length bounds the total even when ranges overlap.
+            if limits.is_some_and(|limit| nlb > limit.blocks_per_range) {
+                return Err(SC_COMMAND_SIZE_LIMIT_EXCEEDED | SC_DNR);
+            }
+            if !deallocate || nlb == 0 {
                 continue;
             }
-            if slba
-                .checked_add(u64::from(nlb))
-                .is_none_or(|end| end > self.geometry.total_blocks)
-            {
-                return Err(SC_LBA_OUT_OF_RANGE | SC_DNR);
-            }
-            // Both fit: the namespace size in bytes fits a u64.
-            zero.push((slba * block, u64::from(nlb) * block));
+            let slba =
+                u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
+            ranges.push(
+                ByteRange::from_blocks(
+                    slba,
+                    u64::from(nlb),
+                    block,
+                    self.geometry.total_blocks,
+                )
+                .ok_or(SC_LBA_OUT_OF_RANGE | SC_DNR)?,
+            );
         }
-        done(zero)
+        done(ranges)
     }
 }

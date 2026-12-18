@@ -17,6 +17,7 @@ use manta_block_ring::layout::{CQE_BYTES, PAGE, SQE_BYTES};
 use manta_block_ring::{
     Consumer, Cqe, Geometry, Header, OpId, Producer, Region, Sqe, Status,
 };
+use vmm_devices::blkdev::ByteRange;
 use vmm_storage::nvme::backend::{BlockOp, BlockStatus};
 
 use crate::attach::{Attached, Pipes};
@@ -78,13 +79,15 @@ impl Job for TJob {
         Ok(())
     }
 
-    /// A zeroing job names one range: its offset and its buffer's length.
-    fn zero_ranges(&self) -> Vec<(u64, u64)> {
-        if self.op.is_zeroing() {
-            vec![(self.off, self.mem.lock().unwrap().len() as u64)]
-        } else {
-            Vec::new()
-        }
+    /// Test range operations cover one buffer.
+    fn ranges(&self) -> impl Iterator<Item = ByteRange> {
+        self.op
+            .is_range_op()
+            .then(|| {
+                ByteRange::new(self.off, self.mem.lock().unwrap().len() as u64)
+                    .unwrap()
+            })
+            .into_iter()
     }
 
     fn copy_from_guest(

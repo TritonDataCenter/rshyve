@@ -53,8 +53,9 @@ rshyve -H -A
   SYSbhyve-<id>
 ```
 
-rshyve parses all of it and boots from it. `nodelete` and `sectorsize`
-work on virtio-blk and are ignored on NVMe. `vga=off` and the `tablet`
+rshyve parses all of it and boots from it. `nodelete` suppresses discard
+on both virtio-blk and file or zvol NVMe disks. Only virtio-blk uses
+`sectorsize`. `vga=off` and the `tablet`
 on `xhci` are accepted and ignored. `password=` is used as given, with
 no base64 decode.
 

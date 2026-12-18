@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use vmm_devices::lifecycle::{BackingAttach, NvmeMigrateBackend};
 use vmm_devices::{FlushError, FlushIntent};
 use vmm_storage::nvme::backend::{AsyncBackend, BlockRequest, BlockStatus};
-use vmm_storage::nvme::{LbaSize, NsHints, NvmeConfig};
+use vmm_storage::nvme::{Deallocation, LbaSize, NsHints, NvmeConfig};
 
 use crate::attach::{self, Attached};
 use crate::job::{Job, Sink};
@@ -95,7 +95,11 @@ impl RingShape {
                 LbaSize::B4096
             },
             volatile_write_cache: !self.durable,
-            deallocate: self.zeroing,
+            deallocation: if self.zeroing {
+                Deallocation::Zeroing
+            } else {
+                Deallocation::Disabled
+            },
             hints: Some(NsHints {
                 physical_bytes: 4096,
                 optimal_write_bytes: self.part_blocks * 4096,

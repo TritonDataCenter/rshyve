@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use vmm_core::common::{RWOp, ReadOp, WriteOp, PAGE_SIZE};
 use vmm_core::mem::{MemCtx, PhysMap};
 use vmm_core::mmio::MmioBus;
-use vmm_devices::blkdev::DiskSync;
+use vmm_devices::blkdev::{ByteRange, DiskSync};
 use vmm_devices::lifecycle::NvmeMigrateBackend;
 use vmm_devices::pci::device::PciDevice;
 use vmm_devices::pci::msix::MsiSink;
@@ -25,8 +25,8 @@ use super::bits::*;
 use super::pool::WorkerPool;
 use super::queues::NvmeState;
 use super::{
-    FenceBudgets, LbaSize, MsiPolicy, NvmeConfig, NvmeController, NvmeIdentity,
-    NvmeParts, FENCE_BUDGETS,
+    Deallocation, FenceBudgets, LbaSize, MsiPolicy, NvmeConfig, NvmeController,
+    NvmeIdentity, NvmeParts, FENCE_BUDGETS,
 };
 
 mod admin;
@@ -154,7 +154,7 @@ fn backing_disk() -> Arc<DiskSync> {
     Arc::new(
         DiskSync::new(
             Arc::new(backing_file()),
-            false,
+            Default::default(),
             &slog::Logger::root(slog::Discard, slog::o!()),
         )
         .expect("classify"),
@@ -304,6 +304,13 @@ impl super::io::IoBackend for TestBackend {
         done
     }
 
+    fn discard(&self, ranges: &[ByteRange]) -> std::io::Result<()> {
+        self.enter();
+        let done = self.disk.discard(ranges);
+        self.leave();
+        done
+    }
+
     fn sync(&self) -> std::io::Result<()> {
         self.enter();
         let done = self.disk.sync();
@@ -422,8 +429,8 @@ impl Manual {
             }
             BlockOp::Flush => Ok(()),
             BlockOp::Deallocate | BlockOp::WriteZeroes { .. } => {
-                for &(off, len) in req.zero_ranges() {
-                    disk[off as usize..(off + len) as usize].fill(0);
+                for range in req.ranges() {
+                    disk[range.offset() as usize..range.end() as usize].fill(0);
                 }
                 Ok(())
             }
@@ -457,7 +464,7 @@ struct ManualBackend(Arc<Manual>);
 
 impl AsyncBackend for ManualBackend {
     fn capacity(&self) -> u64 {
-        BACKING_BLOCKS * 512
+        self.0.disk.lock().expect("disk").len() as u64
     }
 
     fn queue_depth(&self) -> u16 {

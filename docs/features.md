@@ -268,9 +268,13 @@ firehyve -c 2 -m 512M \
   with no message.
 - `ro`: the file is opened read-only, `VIRTIO_BLK_F_RO` is set, a write
   gets an I/O error, and neither DISCARD nor WRITE_ZEROES is offered.
-- A writable disk offers WRITE_ZEROES, which writes zeros, and DISCARD,
-  which the device validates and completes with no I/O. `nodelete`
-  removes DISCARD. A DISCARD request then gets `VIRTIO_BLK_S_UNSUPP`.
+- Writable disks offer WRITE_ZEROES, which always writes zeros. On SmartOS,
+  writable ZFS files and raw zvols with unmap support also offer DISCARD.
+  It frees the specified ranges and reports host failures as I/O errors.
+  With `nodelete` or an unsupported store, DISCARD is hidden and requests
+  return `VIRTIO_BLK_S_UNSUPP`. Each DISCARD or WRITE_ZEROES request
+  can name up to eight ranges of 8 MiB each. The device reserves 8 MiB
+  per range against its 64 MiB work budget until the request finishes.
 
 The backing store is a plain file: a raw image, a zvol raw node
 (`/dev/zvol/rdsk/...`) or an ISO. A writable block node is refused
@@ -287,14 +291,14 @@ request that reaches the disk runs on a worker, through a host buffer
 ### NVMe (rshyve)
 
 ```
--s <slot>,nvme,<path>[,ro][,ser=<serial>][,eui64=<n>]
+-s <slot>,nvme,<path>[,ro][,nodelete][,ser=<serial>][,eui64=<n>]
 -s <slot>,nvme,mantablock=<socket>,volume=<uuid>[,allow-volatile][,spin-us=<n>][,ser=<serial>][,eui64=<n>]
 ```
 
 The second form puts the namespace on a MantaBlock volume, with 4 KiB blocks and no write cache when the engine's writes are durable. It is parsed strictly; see [cli.md](cli.md#nvme-on-a-mantablock-volume). The rest of this section is about the first form.
 
-For a file or a zvol, only `ro`, `ser=` and `eui64=` have an effect.
-`sectorsize=`, `num-queues=` and `nodelete` parse and are ignored. The
+For a file or a zvol, options include `ro`, `nodelete`, `ser=` and `eui64=`.
+`sectorsize=` and `num-queues=` parse and are ignored. The
 namespace has 512-byte logical blocks and a volatile write cache.
 
 - Reports NVMe 1.4, as C bhyve does. One namespace (NSID 1). The default
@@ -302,15 +306,23 @@ namespace has 512-byte logical blocks and a volatile write cache.
   guest memory directly with `preadv`/`pwritev`.
 - MDTS 9 (2 MiB). Up to 15 I/O queue pairs of up to 4096 entries.
 - Admin commands: Identify (CNS 0 and 1, the active namespace list and
-  the namespace descriptor list, CNS 2 and 3), Create and Delete I/O SQ
+  the namespace descriptor list, CNS 2 and 3, and the NVM controller
+  page, CNS 6 with CSI 0), Create and Delete I/O SQ
   and CQ, Get and Set Features, Abort (always "not found"), and Get Log
   Page for Error Information (zeros), SMART (a temperature of 300 K and
   100% spare) and Firmware Slot. Other log pages return Invalid Log
   Page. The temperature thresholds read 343 K, as in C bhyve. Set
   Features Temperature Threshold is accepted and not kept.
-- I/O commands: READ, WRITE, FLUSH. A host file is offered no Dataset
-  Management or Write Zeroes, and `ONCS` is 0. The MantaBlock form
-  offers both when its engine zeroes. There is no Compare.
+- READ, WRITE and FLUSH are supported. On SmartOS a writable ZFS file
+  or raw zvol with unmap support also offers Dataset Management deallocate
+  (`ONCS=0x04`). The controller makes no readback promise (`DLFEAT=0`).
+  For these disks CNS 6 reports eight ranges of up to 8 MiB each and
+  64 MiB per command. The controller rejects an oversized command with
+  Command Size Limit Exceeded before submitting any range. These limits
+  apply per command, independently of the number of active workers.
+  With `nodelete`, `ro` or an unsupported store, `ONCS=0`. Only MantaBlock
+  with engine zeroing offers both deallocate and Write Zeroes
+  (`ONCS=0x0c`, `DLFEAT=0x09`). There is no Compare.
 - A read-only namespace is the tested way to give installation media to
   a UEFI guest.
 - A completion that finds the guest completion queue full is held, not
@@ -952,7 +964,7 @@ These parse and have no effect:
 |---|---|
 | `-o <key>`, except `hotplug.maxmem`, `hotplug.memslot` and `memory.use_reservoir` | Ignored. `-o` is a key space that vmadm also uses. A misspelled `hotplug.` key is an error |
 | `-A` | Ignored. ACPI tables are always built |
-| `nvme,...,sectorsize=N`, `num-queues=N`, `nodelete` | Ignored. NVMe blocks are 512 bytes |
+| `nvme,...,sectorsize=N`, `num-queues=N` | Ignored. NVMe blocks are 512 bytes |
 | `virtio-blk,...,<unknown option>` | Ignored |
 | `fbuf,...,vga=off` | Ignored. Other `vga=` values are errors |
 | `xhci,<anything>` | The config is not read |

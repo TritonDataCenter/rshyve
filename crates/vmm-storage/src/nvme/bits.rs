@@ -142,6 +142,9 @@ pub const IDENTIFY_CNS_CONTROLLER: u8 = 0x01;
 pub const IDENTIFY_CNS_ACTIVE_NS_LIST: u8 = 0x02;
 /// Namespace Identification Descriptor list, NVMe 1.3.
 pub const IDENTIFY_CNS_NS_DESC_LIST: u8 = 0x03;
+/// I/O command set specific Identify Controller.
+pub const IDENTIFY_CNS_CS_CONTROLLER: u8 = 0x06;
+pub const CSI_NVM: u8 = 0;
 
 // ── Log page identifiers, NVMe 1.0e section 5.10 ───────────────
 
@@ -225,6 +228,9 @@ pub const SC_INVALID_QUEUE_SIZE: u16 = 0x0102;
 pub const SC_INVALID_INTR_VECTOR: u16 = 0x0108;
 pub const SC_AER_LIMIT_EXCEEDED: u16 = 0x0105;
 pub const SC_INVALID_LOG_PAGE: u16 = 0x0109;
+
+/// NVM Command Set, Dataset Management, SCT 1 and SC 83h.
+pub const SC_COMMAND_SIZE_LIMIT_EXCEEDED: u16 = 0x0183;
 
 /// Do Not Retry flag in status
 pub const SC_DNR: u16 = 1 << 14;
@@ -431,7 +437,7 @@ pub fn build_identify_namespace(
     block_size: u32,
     read_only: bool,
     hints: Option<NsHints>,
-    deallocate: bool,
+    zeroes_deac: bool,
     nguid: [u8; 16],
     eui64: [u8; 8],
 ) -> [u8; IDENT_NS_SIZE] {
@@ -462,7 +468,7 @@ pub fn build_identify_namespace(
     let lbads = block_size.trailing_zeros() as u8; // e.g., 512 → 9, 4096 → 12
     data[128..132].copy_from_slice(&(u32::from(lbads) << 16).to_le_bytes());
 
-    if deallocate {
+    if zeroes_deac {
         data[33] = DLFEAT_ZEROES_DEAC;
     }
 

@@ -143,6 +143,22 @@ fn a_reset_waits_for_a_live_guest_access_section() {
     assert!(finished.load(Ordering::Acquire), "the reset never finished");
 }
 
+/// The worker stays parked on success so the caller can test the new ring.
+/// On timeout the worker must be released before the reset thread joins.
+fn reset_while_parked(block: &VirtioBlock, release: &AtomicBool) {
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            VirtioDevice::reset(block);
+            let _ = tx.send(());
+        });
+        if let Err(err) = rx.recv_timeout(RESET_BUDGET) {
+            release.store(true, Ordering::Release);
+            panic!("reset failed to finish while disk was parked: {err}");
+        }
+    });
+}
+
 // A disk that never answers must not delay the reset at all.
 #[test]
 fn a_reset_does_not_wait_for_the_backing_store() {
@@ -154,44 +170,77 @@ fn a_reset_does_not_wait_for_the_backing_store() {
         reached.load(Ordering::Acquire)
     });
 
-    // The reset runs on another thread under a deadline. A reset that
-    // waits on the disk is waiting for a park that only this thread
-    // releases, so waiting for it here would hang the run instead of
-    // reporting the failure.
-    let done = Arc::new(AtomicBool::new(false));
-    let waited = {
-        let block = &h.block;
-        let finished = Arc::clone(&done);
-        let release = Arc::clone(&release);
-        thread::scope(move |s| {
-            s.spawn(move || {
-                VirtioDevice::reset(block);
-                finished.store(true, Ordering::Release);
-            });
-            let start = Instant::now();
-            while !done.load(Ordering::Acquire)
-                && start.elapsed() < RESET_BUDGET
-            {
-                thread::sleep(Duration::from_micros(20));
-            }
-            let waited = start.elapsed();
-            // Let a reset that should not have waited finish, so the
-            // scope joins it rather than parking on it.
-            release.store(true, Ordering::Release);
-            waited
-        })
-    };
-
-    assert!(
-        waited < RESET_BUDGET,
-        "the reset waited {waited:?} on the backing store"
-    );
+    reset_while_parked(&h.block, &release);
+    release.store(true, Ordering::Release);
 
     // The write the reset could not cancel still lands, from its host
     // snapshot. Wait for it, so the harness outlives the syscall.
     wait_for("the parked write never reached the disk", || {
         read_backing(&h, 512).iter().all(|&b| b == 0xAA)
     });
+}
+
+#[cfg(target_os = "illumos")]
+#[test]
+#[ignore = "requires TMPDIR on ZFS"]
+fn discard_in_flight_keeps_pause_from_reporting_quiescence() {
+    let mut h = dwz_harness(&DwzCase {
+        rtype: bits::VIRTIO_BLK_T_DISCARD,
+        segs: &[encode_seg(1, 1, 0)],
+        ..Default::default()
+    });
+    assert!(h.block.disk.can_discard());
+    let (reached, release) = park_at_backend(&h.block.ctx);
+    h.block.notify_queue(0, &mut h.queues, &h.physmap);
+    wait_for("discard never reached the disk", || {
+        reached.load(Ordering::Acquire)
+    });
+    h.block.pause();
+    let early = h.block.is_quiesced();
+    release.store(true, Ordering::Release);
+    assert!(!early);
+    wait_for("pause did not drain discard", || h.block.is_quiesced());
+    h.block.resume();
+    let mut expected = vec![0xAB; 8 * 512];
+    expected[512..1024].fill(0);
+    assert_eq!(read_backing(&h, expected.len()), expected);
+}
+
+#[cfg(target_os = "illumos")]
+#[test]
+#[ignore = "requires TMPDIR on ZFS"]
+fn discard_in_flight_blocks_a_new_driver_until_it_lands() {
+    use std::os::unix::fs::FileExt;
+
+    let mut h = dwz_harness(&DwzCase {
+        rtype: bits::VIRTIO_BLK_T_DISCARD,
+        segs: &[encode_seg(0, 1, 0)],
+        ..Default::default()
+    });
+    assert!(h.block.disk.can_discard());
+    let ctx = &h.block.ctx;
+    let (reached, release) = park_at_backend(ctx);
+    h.block.notify_queue(0, &mut h.queues, &h.physmap);
+    wait_for("discard never reached the disk", || {
+        reached.load(Ordering::Acquire)
+    });
+    reset_while_parked(&h.block, &release);
+    let tag = current_tag(&ctx.access, 0);
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let file = &h.backing;
+        scope.spawn(move || {
+            let _ticket = ctx.backend.admit(&ctx.access, tag, true).unwrap();
+            file.write_all_at(&[0x55; 512], 0).unwrap();
+            tx.send(()).unwrap();
+        });
+        let early = rx.recv_timeout(LONG_ENOUGH);
+        release.store(true, Ordering::Release);
+        assert!(early.is_err());
+        rx.recv_timeout(RESET_BUDGET).unwrap();
+    });
+    assert_eq!(read_backing(&h, 512), vec![0x55; 512]);
+    assert_eq!(h.queues[0].read_used_ring_idx(&h.physmap), 0);
 }
 
 // A device can be dropped while a worker is still inside a syscall,
@@ -487,7 +536,7 @@ fn a_worker_drops_requests_from_a_closed_session() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
-        nodelete: true,
+        can_discard: false,
     };
     thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
@@ -580,7 +629,7 @@ fn a_worker_batch_does_not_span_a_reset() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: true,
-        nodelete: true,
+        can_discard: false,
     };
     thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)
@@ -690,7 +739,7 @@ fn an_interrupt_is_raised_outside_the_guest_access_section() {
     let limits = DiskLimits {
         capacity: 1,
         read_only: false,
-        nodelete: true,
+        can_discard: false,
     };
     let worker = thread::spawn(move || {
         blk_io_worker(worker_channel(rx), worker_disk(file), limits, ctx)

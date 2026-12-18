@@ -353,8 +353,8 @@ fn a_get_id_answers_c_bhyve_s_id_for_the_backing_path() {
         let file = tempfile::NamedTempFile::new().expect("tempfile");
         file.as_file().set_len(512).expect("set file length");
         let log = slog::Logger::root(slog::Discard, slog::o!());
-        let backing =
-            BackingDisk::open(file.path(), false, &log).expect("open");
+        let backing = BackingDisk::open(file.path(), Default::default(), &log)
+            .expect("open");
         let path = format!("{zvol}/{disk}");
         let id = BlockId::bhyve(None, std::path::Path::new(&path));
         let block = VirtioBlock::with_disk(
