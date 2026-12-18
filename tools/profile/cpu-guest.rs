@@ -53,15 +53,22 @@ fn main() {
     allow(15);
     thread::sleep(Duration::from_secs(2));
 
+    const WORKERS: usize = 3;
+    let ready = std::sync::Barrier::new(WORKERS + 1);
     let run = AtomicBool::new(true);
     thread::scope(|scope| {
-        for _ in 0..3 {
+        for _ in 0..WORKERS {
             scope.spawn(|| {
+                ready.wait();
                 while run.load(Ordering::Relaxed) {
                     std::hint::spin_loop();
                 }
             });
         }
+        // Exclude worker startup and require all three peers to be present
+        // before timing the first permission change.
+        ready.wait();
+        println!("CPUTEST ready workers={WORKERS}");
         for round in 0..4 {
             let start = Instant::now();
             let mut times = Vec::new();

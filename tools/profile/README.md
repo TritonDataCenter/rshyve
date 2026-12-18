@@ -81,3 +81,20 @@ requested and actual vCPU homes in the log. For a separate INVPCID trial,
 hold placement constant and toggle only `--invpcid`. CPUID reports what
 Linux can use. This workload measures the cost of changing protections
 and cannot establish which invalidation instructions Linux executed.
+
+### Native CPU checks
+
+The guest starts timing after all three worker threads reach a barrier.
+Check for `CPUTEST ready workers=3` before the first round. For a diskless
+smoke test on a SmartOS lab node, copy `cpu-smoke.sh` alongside the
+fixtures above. Use a short, private working directory and a kernel with
+CPU hotplug support. The script requires Bash, json, socat and uuid.
+
+    bash cpu-smoke.sh ./rshyve ./linux ./cpu.cpio
+    bash cpu-smoke.sh ./rshyve ./linux ./cpu.cpio --invpcid
+
+On VMM interface 21 or newer, repeat with `--x2apic`. Each run checks
+CPUID on the four boot CPUs, the canonical migration baseline and both
+metrics formats after adding vCPU 5. The guest does not need to online
+the added CPU. The script stops its VM and leaves logs in a unique
+directory. Use the separate four-vCPU runs above for performance comparisons.
