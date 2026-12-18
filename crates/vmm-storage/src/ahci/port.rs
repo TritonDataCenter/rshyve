@@ -78,6 +78,10 @@ pub fn identify_packet_device(serial: &[u8; 20]) -> [u8; 512] {
     put_word(&mut identify, 87, 0x4000);
     put_word(&mut identify, 88, 0x407f);
     put_word(&mut identify, 222, 0x1020);
+    finish_identify(identify)
+}
+
+pub(super) fn finish_identify(mut identify: [u8; 512]) -> [u8; 512] {
     put_word(&mut identify, 255, 0x00a5);
 
     let sum = identify[..511]
@@ -87,12 +91,12 @@ pub fn identify_packet_device(serial: &[u8; 20]) -> [u8; 512] {
     identify
 }
 
-fn put_word(dest: &mut [u8; 512], word: usize, value: u16) {
+pub(super) fn put_word(dest: &mut [u8; 512], word: usize, value: u16) {
     let offset = word * 2;
     dest[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-fn ata_bytes(dest: &mut [u8], src: &[u8]) {
+pub(super) fn ata_bytes(dest: &mut [u8], src: &[u8]) {
     dest.fill(b' ');
     for (index, byte) in src.iter().copied().take(dest.len()).enumerate() {
         dest[index ^ 1] = byte;
@@ -114,8 +118,11 @@ impl AhciCtrl {
     }
 
     pub(super) fn port_reset(&self, st: &mut AhciState) -> bool {
-        reset_port_state(st);
-        self.write_fis(st, FIS_OFF_RFIS, &build_reset_d2h_fis())
+        reset_port_state(st, &self.media);
+        let mut fis = build_reset_d2h_fis();
+        fis[2] = st.port.tfd as u8;
+        fis[5..7].copy_from_slice(&st.port.sig.to_le_bytes()[2..]);
+        self.write_fis(st, FIS_OFF_RFIS, &fis)
     }
 
     fn read_cmd_hdr(&self, st: &AhciState, slot: usize) -> Option<CmdHdr> {
@@ -131,7 +138,12 @@ impl AhciCtrl {
         parse_cmd_hdr(&raw).ok()
     }
 
-    fn write_prdbc(&self, st: &AhciState, slot: usize, bytes: u32) -> bool {
+    pub(super) fn write_prdbc(
+        &self,
+        st: &AhciState,
+        slot: usize,
+        bytes: u32,
+    ) -> bool {
         if slot >= NUM_SLOTS {
             return false;
         }
@@ -164,7 +176,12 @@ impl AhciCtrl {
         Some(table)
     }
 
-    fn write_fis(&self, st: &mut AhciState, offset: usize, fis: &[u8]) -> bool {
+    pub(super) fn write_fis(
+        &self,
+        st: &mut AhciState,
+        offset: usize,
+        fis: &[u8],
+    ) -> bool {
         if st.port.cmd & PXCMD_FRE == 0 {
             return false;
         }
@@ -201,7 +218,11 @@ impl AhciCtrl {
         false
     }
 
-    fn scatter_to_prdt(&self, prds: &[Prd], data: &[u8]) -> Option<usize> {
+    pub(super) fn scatter_to_prdt(
+        &self,
+        prds: &[Prd],
+        data: &[u8],
+    ) -> Option<usize> {
         let mut transferred = 0usize;
         for prd in prds {
             let remaining = data.get(transferred..)?;
@@ -246,15 +267,16 @@ impl AhciCtrl {
         cfis: &mut [u8; FIS_D2H_LEN],
         table: &[u8],
         prdtl: u16,
-        lba: u64,
-        count: u32,
+        media: &super::IsoMedia,
+        blocks: (u64, u32),
     ) -> bool {
+        let (lba, count) = blocks;
         if count == 0 {
             self.record_prdbc(st, slot, 0);
             return self.complete_atapi(st, slot, cfis, TFD_OK);
         }
 
-        let Some((offset, bytes)) = self.media.read_range(lba, count) else {
+        let Some((offset, bytes)) = media.read_range(lba, count) else {
             return self.complete_packet_check(
                 st,
                 slot,
@@ -297,7 +319,7 @@ impl AhciCtrl {
         // MMIO dispatch releases its address-space lock before this call. A
         // synchronous read stalls only the issuing vCPU, and it leaves no I/O
         // for a lifecycle quiesce or a reboot to drain.
-        let nread = iov.read_from(self.media.file(), offset);
+        let nread = iov.read_from(media.file(), offset);
 
         if !matches!(nread, Ok(n) if n == want) {
             return self.complete_packet_check(
@@ -315,6 +337,7 @@ impl AhciCtrl {
 
     fn handle_packet_command(
         &self,
+        media: &super::IsoMedia,
         st: &mut AhciState,
         slot: usize,
         cfis: &mut [u8; FIS_D2H_LEN],
@@ -329,7 +352,7 @@ impl AhciCtrl {
             key: st.port.sense_key,
             asc: st.port.asc,
         };
-        let outcome = dispatch(&acmd, self.media.blocks(), &mut sense);
+        let outcome = dispatch(&acmd, media.blocks(), &mut sense);
         st.port.sense_key = sense.key;
         st.port.asc = sense.asc;
 
@@ -361,15 +384,22 @@ impl AhciCtrl {
                 self.record_prdbc(st, slot, transferred as u32);
                 self.complete_atapi(st, slot, cfis, TFD_OK)
             }
-            AtapiOutcome::ReadBlocks { lba, count } => self
-                .read_packet_blocks(st, slot, cfis, table, prdtl, lba, count),
+            AtapiOutcome::ReadBlocks { lba, count } => self.read_packet_blocks(
+                st,
+                slot,
+                cfis,
+                table,
+                prdtl,
+                media,
+                (lba, count),
+            ),
             AtapiOutcome::Check { sense_key, asc } => {
                 self.complete_packet_check(st, slot, cfis, sense_key, asc)
             }
         }
     }
 
-    fn complete(
+    pub(super) fn complete(
         &self,
         st: &mut AhciState,
         slot: usize,
@@ -449,6 +479,9 @@ impl AhciCtrl {
             return needs_intr;
         }
 
+        let super::Media::Cd(media) = &self.media else {
+            return self.complete(st, slot, &cfis, TFD_ABORT);
+        };
         st.port.tfd |= ATA_S_BUSY;
         match cfis[2] {
             ATA_ATAPI_IDENTIFY => {
@@ -457,7 +490,7 @@ impl AhciCtrl {
                 };
                 let mut needs_intr =
                     self.write_fis(st, FIS_OFF_PSFIS, &build_piosetup_fis());
-                let identify = identify_packet_device(self.media.serial());
+                let identify = identify_packet_device(media.serial());
                 let Some(transferred) = self.scatter_to_prdt(&prds, &identify)
                 else {
                     return self.complete_packet_check(
@@ -472,9 +505,9 @@ impl AhciCtrl {
                 needs_intr |= self.complete_atapi(st, slot, &mut cfis, TFD_OK);
                 needs_intr
             }
-            ATA_PACKET_CMD => {
-                self.handle_packet_command(st, slot, &mut cfis, table, prdtl)
-            }
+            ATA_PACKET_CMD => self.handle_packet_command(
+                media, st, slot, &mut cfis, table, prdtl,
+            ),
             ATA_ATA_IDENTIFY => {
                 self.complete_atapi(st, slot, &mut cfis, TFD_ABORT)
             }
@@ -518,6 +551,11 @@ impl AhciCtrl {
         let mut cfis = [0u8; FIS_D2H_LEN];
         cfis.copy_from_slice(&table[..FIS_D2H_LEN]);
 
+        if let super::Media::Disk(disk) = &self.media {
+            if cfis[0] == FIS_TYPE_REGH2D && cfis[1] & 0x80 != 0 {
+                return self.issue_disk(st, disk, slot, cfis, &table, hdr);
+            }
+        }
         self.handle_command_fis(st, slot, cfis, &table, hdr.prdtl)
     }
 
@@ -526,11 +564,19 @@ impl AhciCtrl {
             return false;
         }
 
+        let _admission = if let super::Media::Disk(d) = &self.media {
+            let Some(ticket) = d.gate.admit() else {
+                return false;
+            };
+            Some(ticket)
+        } else {
+            None
+        };
         let mut needs_intr = false;
         // The bound stops a malformed guest command from spinning a vCPU,
         // even if a command-completion invariant breaks.
         for _ in 0..NUM_SLOTS {
-            if st.port.ci == 0 {
+            if st.port.ci == 0 || st.transfer != super::ata::Transfer::Idle {
                 break;
             }
             if st.port.tfd & (ATA_S_BUSY | ATA_S_DRQ) != 0 {
@@ -858,14 +904,17 @@ mod tests {
         st.port.ci = 1;
         let mut cfis = command_fis(ATA_PACKET_CMD);
 
+        let super::super::Media::Cd(media) = &ctrl.media else {
+            unreachable!()
+        };
         let needs_intr = ctrl.read_packet_blocks(
             &mut st,
             0,
             &mut cfis,
             &[0; CMD_TBL_PRDT_OFF],
             0,
-            u64::MAX,
-            u32::MAX,
+            media,
+            (u64::MAX, u32::MAX),
         );
 
         assert!(!needs_intr);

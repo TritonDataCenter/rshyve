@@ -25,18 +25,18 @@ mod display;
 
 use display::{parse_display_config, start_rdp, DisplayConfig, GPU_VNC_SOCKET};
 
-/// The registry, the AHCI-CD flag, and the plumbing a device needs to
+/// The registry, the AHCI driver name, and the plumbing a device needs to
 /// be built. The context outlives startup so hotplug can build one
 /// after the VM is running.
 pub type PciDeviceInventory = (
     Arc<DeviceRegistry>,
-    bool,
+    Option<&'static str>,
     Arc<vmm_machine::pci::OwnedPciCtx>,
 );
 
 /// Parse all `-s` PCI slot specifications and create the devices.
 /// Returns the run-time registry, which owns every handle. The run,
-/// control and teardown paths read it. The AHCI flag lets the control
+/// control and teardown paths read it. The AHCI driver name lets the control
 /// path reject migration without parsing the specifications again.
 pub fn init_pci_devices(
     machine: &Machine,
@@ -49,7 +49,7 @@ pub fn init_pci_devices(
     let is_migrate = cli.migrate_listen.is_some();
 
     let specs = driver_specs(is_migrate, &cli.pci_slot)?;
-    let has_ahci_cd = specs_have_ahci_cd(&specs);
+    let ahci_driver = first_ahci(&specs);
 
     let owned = Arc::new(vmm_machine::pci::OwnedPciCtx::new(
         machine, chipset, input, log,
@@ -64,7 +64,7 @@ pub fn init_pci_devices(
             )
         })?;
 
-    Ok((attached.registry, has_ahci_cd, owned))
+    Ok((attached.registry, ahci_driver, owned))
 }
 
 /// The catalog closure, bound to this VM and handed to the hotplug
@@ -110,15 +110,13 @@ fn pci_spec_driver(spec: &str) -> Option<&str> {
     Some(devspec::parts(spec).driver).filter(|driver| !driver.is_empty())
 }
 
-/// True when any bootindex-stripped spec names the ahci-cd driver.
-///
-/// Read from the spec text alone. The attach seam is device-agnostic and
-/// reports no driver names, so the flag cannot come from the handles it
-/// returns.
-fn specs_have_ahci_cd(specs: &[String]) -> bool {
-    specs
-        .iter()
-        .any(|spec| pci_spec_driver(spec) == Some("ahci-cd"))
+/// The first controller whose port state migration cannot restore.
+fn first_ahci(specs: &[String]) -> Option<&'static str> {
+    specs.iter().find_map(|spec| match pci_spec_driver(spec)? {
+        "ahci-hd" => Some("ahci-hd"),
+        "ahci-cd" => Some("ahci-cd"),
+        _ => None,
+    })
 }
 
 /// `specs` must be bootindex-stripped.
@@ -127,10 +125,7 @@ fn reject_unmigratable_destination(
     specs: &[String],
 ) -> anyhow::Result<()> {
     if is_migrate_dest {
-        if let Some(driver) = specs.iter().find_map(|spec| {
-            let driver = pci_spec_driver(spec)?;
-            (driver == "ahci-cd").then_some(driver)
-        }) {
+        if let Some(driver) = first_ahci(specs) {
             anyhow::bail!(
                 "{driver} is not supported on a migration destination"
             );
@@ -189,12 +184,6 @@ fn ring_shape(
         opts.volume
     );
     Ok(shape)
-}
-
-fn reject_ahci_hd<T>() -> anyhow::Result<T> {
-    anyhow::bail!(
-        "AHCI device type 'ahci-hd' is not implemented; use virtio-blk or nvme"
-    );
 }
 
 /// Parse a `-s` PCI slot specification and create the device.
@@ -543,27 +532,42 @@ fn parse_and_create_pci_device(
             );
             Ok((Some(dev as Arc<dyn vmm_devices::pci::PciDevice>), None))
         }
-        "ahci-cd" => {
-            let path = devspec::parse_ahci_cd_path(config)?;
-            let media = vmm_storage::ahci::media::IsoMedia::open(
-                std::path::Path::new(path),
-            )
-            .with_context(|| format!("failed to open ISO: {}", path))?;
-            let lintr = chipset.route_lintr(&bdf);
-            let ahci = vmm_storage::ahci::AhciCtrl::new(
-                media,
-                Arc::clone(physmap),
-                Arc::clone(bus_mmio),
-                lintr.map(|(_, pin)| pin),
-                log.new(slog::o!("component" => "ahci-cd")),
-            );
+        "ahci-cd" | "ahci-hd" => {
+            let pin = chipset.route_lintr(&bdf).map(|(_, pin)| pin);
+            let logger = log.new(slog::o!("component"=>driver.to_owned()));
+            let (path, ahci) = if driver == "ahci-hd" {
+                let (path, ro) = devspec::parse_ahci_hd(config)?;
+                let ctrl = vmm_storage::ahci::AhciCtrl::open_disk(
+                    std::path::Path::new(path),
+                    ro,
+                    Arc::clone(physmap),
+                    Arc::clone(bus_mmio),
+                    pin,
+                    logger,
+                )
+                .with_context(|| format!("failed to open ahci-hd: {path}"))?;
+                (path, ctrl)
+            } else {
+                let path = devspec::parse_ahci_cd_path(config)?;
+                let media = vmm_storage::ahci::media::IsoMedia::open(
+                    std::path::Path::new(path),
+                )
+                .with_context(|| format!("failed to open ISO: {path}"))?;
+                (
+                    path,
+                    vmm_storage::ahci::AhciCtrl::new(
+                        media,
+                        Arc::clone(physmap),
+                        Arc::clone(bus_mmio),
+                        pin,
+                        logger,
+                    ),
+                )
+            };
             chipset.try_attach_device(bdf, ahci.clone())?;
-            info!(log, "ahci-cd attached"; "bdf" => %bdf, "path" => path);
+            info!(log,"AHCI device attached";"driver"=>driver,"bdf"=>%bdf,"path"=>path);
             Ok(vmm_machine::created(ahci))
         }
-        // A separate arm stops an unsupported disk from becoming a
-        // read-only ATAPI device with different guest-visible semantics.
-        "ahci-hd" => reject_ahci_hd(),
         "hostbridge" => {
             // The chipset creates this device.
             Ok((None, None))
@@ -674,14 +678,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ahci_hd_is_rejected() {
-        let error = reject_ahci_hd::<()>().unwrap_err();
-        let message = error.to_string();
-
-        assert!(message.contains("not implemented"), "{message}");
-        // The refusal has to name what to use instead, or an operator
-        // is left with a driver name and no next step.
-        assert!(message.contains("virtio-blk"), "{message}");
+    fn ahci_uses_the_brand_slot_and_blocks_migration_before_open() {
+        let raw = vec![
+            "0:4:0,ahci-hd,/dev/zvol/rdsk/disk,bootindex=1,ro".to_string()
+        ];
+        let specs = driver_specs(false, &raw).unwrap();
+        let (bdf, driver, config) = devspec::split(&specs[0]).unwrap();
+        assert_eq!((bdf.dev(), bdf.func()), (4, 0));
+        assert_eq!(driver, "ahci-hd");
+        assert_eq!(
+            devspec::parse_ahci_hd(config).unwrap(),
+            ("/dev/zvol/rdsk/disk", true)
+        );
+        assert_eq!(first_ahci(&specs), Some("ahci-hd"));
+        assert!(driver_specs(true, &raw)
+            .unwrap_err()
+            .to_string()
+            .contains("ahci-hd"));
     }
 
     #[test]
@@ -691,10 +704,10 @@ mod tests {
             "5,ahci-cd,/x.iso".to_string(),
         ];
 
-        assert!(specs_have_ahci_cd(&specs));
-        assert!(!specs_have_ahci_cd(&specs[..1]));
+        assert_eq!(first_ahci(&specs), Some("ahci-cd"));
+        assert_eq!(first_ahci(&specs[..1]), None);
         // A path that merely mentions the driver name is not a match.
-        assert!(!specs_have_ahci_cd(&["4,nvme,/ahci-cd".to_string()]));
+        assert_eq!(first_ahci(&["4,nvme,/ahci-cd".to_string()]), None);
     }
 
     #[test]

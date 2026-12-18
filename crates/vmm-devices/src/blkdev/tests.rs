@@ -614,3 +614,10 @@ fn zvol_discard_requires_policy_and_capability() {
         assert_eq!(msgs.take().iter().any(|s| s.contains("discard")), warn);
     }
 }
+
+#[test]
+fn bhyve_serial_preserves_the_spec_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"disk\xff"));
+    assert_eq!(&bhyve_serial(path), b"BHYVE-AFA0-9FC6-2993");
+}

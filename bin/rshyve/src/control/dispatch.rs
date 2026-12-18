@@ -34,7 +34,7 @@ use super::{
 
 pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
     if let Some(response) =
-        migration_source_guard(ctrl.host_local_state, ctrl.has_ahci_cd, &cmd)
+        migration_source_guard(ctrl.host_local_state, ctrl.ahci_driver, &cmd)
     {
         return response;
     }

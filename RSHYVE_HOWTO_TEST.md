@@ -150,6 +150,96 @@ shutdown marker after every clean poweroff.
   shutdown logs. Run verified fio writes and use an SMF stop method
   to record the marker. Confirm the guest entered S5 in the VMM log.
 
+## Install from an ISO and exercise AHCI disks
+
+Run `cargo test --locked --release -p vmm_storage --lib ahci` first.
+The controller tests include writes across pause and durable flush,
+write-cache changes, read-only media and reset during DMA.
+
+Use a disposable UEFI VM. Verify the running executable's SHA-256 via
+`/proc/<pid>/object/a.out`. Some older rshyve brand launchers reject
+`model=ahci` before exec. To test the VMM in isolation, use the bhyve
+brand with a private copy of rshyve at `/bhyve.zone` inside the test
+zone. Check the generated arguments and record which launcher ran.
+
+### Install and cold boot
+
+1. Verify the installer ISO checksum. Attach it as a read-only CD-ROM
+   and give the VM a single blank 4 GiB zvol on a separate controller.
+   The equivalent arguments are
+
+   ```text
+   -s 3,ahci-cd,/scratch/extended.iso,bootindex=1
+   -s 4,ahci-hd,/dev/zvol/rdsk/<scratch>/install,bootindex=2
+   ```
+
+2. Boot Alpine Extended x86_64 with UEFI. The Extended image includes
+   the offline installation packages. Verify the target's PCI address,
+   capacity and lack of mounted filesystems. **Installation erases the
+   target.** Only if this is the disposable disk at `/dev/sda`, run
+   `KERNELOPTS='console=tty0 console=ttyS0,115200' setup-disk -m sys -s 0 /dev/sda`.
+3. Mount the installed root, write a random file there, record its
+   SHA-256 outside the VM, sync, unmount and power off. Remove the CD
+   and cold boot from the disk alone. Check the UEFI boot entry,
+   writable root mount and checksum.
+
+### Cross-check C bhyve and rshyve
+
+Use a clone of a prepared Linux boot disk at slot 4. Attach a 512 MiB
+scratch zvol at slot 8, a 640 MiB raw file at slot 10 and a seed ISO
+at slot 3. Keep paths and PCI slots identical across VMMs. Resolve each
+guest disk by PCI path and size on every boot. Linux can swap the names.
+Stop if either data disk has partitions, signatures or mounts on first use.
+
+1. In C bhyve, save the model, serial and capacity of all three disks.
+   Write the same random 8 MiB marker to a file on root and the start of
+   each disposable data disk. Sync and power off.
+2. Boot rshyve. Compare the identities, marker bytes and ISO checksum.
+   Run the following on **each verified scratch disk**. Save the digest
+   per PCI slot outside the guest.
+
+   ```bash
+   set -euo pipefail
+   fio --name=ahci --filename="${disk:?}" --direct=1 --ioengine=io_uring \
+       --iodepth=16 --rw=write --bs=128k --size=96M --offset=16M \
+       --verify=crc32c --do_verify=1 --end_fsync=1
+   dd if=/dev/urandom of="$disk" bs=4M count=1 seek=30 conv=fsync
+   dd if="$disk" bs=1M skip=16 count=108 status=none | sha256sum
+   ```
+
+3. On each verified data disk, exercise Linux libata resets during I/O.
+   Run as root in the guest. Confirm ten link resets on the selected
+   port in the kernel log, no I/O errors, successful fio exit and
+   unchanged digests. A scan alone does not prove a reset occurred.
+
+   ```bash
+   set -euo pipefail
+   dev=$(basename "$(readlink -f "${disk:?}")")
+   addr=$(basename "$(readlink -f "/sys/block/$dev/device")")
+   host=/sys/class/scsi_host/host${addr%%:*}
+   [[ $(cat "$host/proc_name") == ahci ]]
+   fio --name=reset --filename="$disk" --direct=1 --ioengine=io_uring \
+       --iodepth=16 --rw=randwrite --bs=4k --size=128M --offset=160M \
+       --verify=crc32c --verify_backlog=256 --verify_fatal=1 \
+       --end_fsync=1 --loops=12 &
+   job=$!
+   sleep 0.3
+   for i in {1..10}; do
+       kill -0 "$job"
+       echo '- - -' > "$host/scan"
+       kill -0 "$job"
+   done
+   wait "$job"
+   ```
+
+4. Cold boot both VMMs in turn. Recheck the markers and saved digests.
+   For performance comparisons, set each zone CPU cap before boot and
+   verify the effective value with kstat during I/O. Record the guest
+   queue depth. Compare C bhyve at its default and at depth one with
+   rshyve's non-queued port. Use the same prefilled region, direct
+   io_uring, one job, depth 16, 4 KiB random I/O, 70% reads and a
+   fixed seed for each run. Record IOPS and p99 write latency.
+
 ## Exercise rshyve NVMe under load
 
 Use the lab's pre-provisioned, offline Linux guest harness. Do not rerun its

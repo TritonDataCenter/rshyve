@@ -12,7 +12,7 @@ untrusted guest on it.
 - **`rshyve`** takes the command line that the SmartOS bhyve zone brand
   builds, so a zone can run it in place of `/usr/sbin/bhyve`. It boots
   UEFI firmware or a Linux kernel directly, and supplies virtio, NVMe,
-  an AHCI CD-ROM, a VNC framebuffer, a vTPM, PCI passthrough, a control
+  AHCI disks and CD-ROMs, a VNC framebuffer, a vTPM, PCI passthrough, a control
   socket and live migration. It is not all of bhyve: some flags and
   device options are refused, and some are accepted and ignored.
 - **`firehyve`** is a microVM over the same crates. It boots a Linux

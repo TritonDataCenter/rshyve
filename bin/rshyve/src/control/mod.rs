@@ -185,7 +185,7 @@ pub struct VmController {
     migrated_away: AtomicBool,
     release_stuck: AtomicBool,
     /// AHCI state has no migration payload, so attached media blocks migration.
-    has_ahci_cd: bool,
+    ahci_driver: Option<&'static str>,
     /// Each engine is `None` unless the VM was started with the option
     /// it needs, which is the only way the guest has an interface to
     /// answer on.
@@ -220,7 +220,7 @@ pub struct VmController {
 pub(crate) struct MigrationInputs {
     /// AHCI state has no migration payload, so attached media blocks
     /// migration.
-    pub(crate) has_ahci_cd: bool,
+    pub(crate) ahci_driver: Option<&'static str>,
     /// The Hyper-V enlightenment, for a VM started with `--hyperv`.
     pub(crate) hyperv: Option<Arc<vmm_hyperv::HyperV>>,
     /// State that lives on this host and cannot follow the guest.
@@ -269,7 +269,7 @@ impl VmController {
             registry,
             migrated_away: AtomicBool::new(false),
             release_stuck: AtomicBool::new(false),
-            has_ahci_cd: migration.has_ahci_cd,
+            ahci_driver: migration.ahci_driver,
             hotplug,
             cli_pci_slots,
             cli_lpc,

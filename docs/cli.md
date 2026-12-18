@@ -127,6 +127,7 @@ none of them, and the ACPI tables do not change.
 
 ```
 -s 4,nvme,/dev/zvol/rdsk/zones/disk0
+-s 5,ahci-hd,/path/to/disk.raw,ro
 -s 5,nvme,mantablock=/var/run/mantablock/<uuid>.sock,volume=<uuid>
 -s 6,virtio-net-viona,net0,promiscphys
 -s 0:5:0,passthru,/dev/ppt0

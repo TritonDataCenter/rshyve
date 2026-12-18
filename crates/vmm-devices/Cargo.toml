@@ -16,6 +16,7 @@ bitflags.workspace = true
 anyhow.workspace = true
 erased-serde.workspace = true
 libc.workspace = true
+md-5.workspace = true
 serde.workspace = true
 slog.workspace = true
 thiserror.workspace = true
