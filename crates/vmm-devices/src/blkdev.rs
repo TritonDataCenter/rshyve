@@ -22,6 +22,24 @@ use std::sync::Arc;
 mod backing;
 mod discard;
 mod range;
+
+/// Default 20-byte serial for C bhyve disks. The guest sees the same
+/// ID only when the backing path is spelled exactly as before.
+pub fn bhyve_serial(path: &Path) -> [u8; 20] {
+    use md5::{Digest, Md5};
+    use std::os::unix::ffi::OsStrExt;
+
+    let digest = Md5::digest(path.as_os_str().as_bytes());
+    let mut id = *b"BHYVE-0000-0000-0000";
+    let hex = b"0123456789ABCDEF";
+    for (i, byte) in digest[..6].iter().copied().enumerate() {
+        let pos = 6 + i * 2 + i / 2;
+        id[pos] = hex[usize::from(byte >> 4)];
+        id[pos + 1] = hex[usize::from(byte & 15)];
+    }
+    id
+}
+
 pub use backing::BackingDisk;
 use discard::DiscardMode;
 pub use range::ByteRange;

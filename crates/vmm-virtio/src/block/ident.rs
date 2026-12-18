@@ -8,10 +8,7 @@
 //!
 //! C bhyve's source is `usr/src/cmd/bhyve/common/pci_virtio_block.c`.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-
-use md5::{Digest, Md5};
 
 use super::VIRTIO_BLK_ID_BYTES;
 
@@ -29,17 +26,10 @@ impl BlockId {
     /// backing path exactly as the spec gives it.
     pub fn bhyve(serial: Option<&str>, path: &Path) -> Self {
         let mut id = [0; VIRTIO_BLK_ID_BYTES];
-        let text = match serial {
-            Some(serial) => serial.as_bytes().to_vec(),
-            None => {
-                let d = Md5::digest(path.as_os_str().as_bytes());
-                format!(
-                    "BHYVE-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
-                    d[0], d[1], d[2], d[3], d[4], d[5]
-                )
-                .into_bytes()
-            }
+        let Some(serial) = serial else {
+            return Self(vmm_devices::blkdev::bhyve_serial(path));
         };
+        let text = serial.as_bytes();
         // strlcpy() and snprintf() into a zeroed buffer of 20 bytes and
         // a NUL: cut to 20 bytes and NUL-padded.
         let n = text.len().min(VIRTIO_BLK_ID_BYTES);

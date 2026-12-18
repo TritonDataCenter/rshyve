@@ -16,7 +16,6 @@ dladm.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
 libc.workspace = true
-md-5.workspace = true
 # SCM_RIGHTS on the vsock CONTROL session.
 rustix = { version = "1", features = ["event", "net"] }
 slog.workspace = true
