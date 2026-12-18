@@ -13,6 +13,10 @@ where `/dev/poll` is unavailable and the GZ agent bridges to the peer,
 and a TCP socket elsewhere.
 
 The protocol identifier is `vmm-migrate-ron/16`. v16 checks guest CPU features.
+When both peers support v15 and v16, the destination selects v16
+regardless of the order in which the source lists them. The per-vCPU
+`migrations` metric counts host CPU changes within a VM and is independent
+of this protocol.
 
 v15 adds the two
 pages a driver gives an NVMe controller with Doorbell Buffer Config,

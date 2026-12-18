@@ -547,7 +547,11 @@ mod tests {
     fn the_offer_is_newest_first() {
         let versions: Vec<u32> =
             SOURCE_OFFER.iter().map(|p| version(p)).collect();
-        assert_eq!(versions, [15, 14, 13, 12, 10, 9, 8, 7, 6]);
+        assert_eq!(versions, [16, 15, 14, 13, 12, 10, 9, 8, 7, 6]);
+        assert_eq!(
+            select_protocol(&offer(&[PROTOCOL_RON_V15, PROTOCOL_RON_V16])),
+            Some(PROTOCOL_RON_V16)
+        );
         assert_eq!(version("garbage"), 0);
     }
 

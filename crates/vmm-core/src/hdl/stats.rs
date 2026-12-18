@@ -78,13 +78,17 @@ mod tests {
 
     #[test]
     fn stat_layout_and_descriptions() {
-        assert_eq!(std::mem::size_of::<vm_stats>(), 544);
+        assert_eq!(size_of::<vm_stats>(), 544);
         assert_eq!(std::mem::offset_of!(vm_stats, statbuf), 32);
-        assert_eq!(std::mem::size_of::<vm_stat_desc>(), 132);
+        assert_eq!(size_of::<vm_stat_desc>(), 132);
         assert_eq!(metric(b"total number of vm exits"), Some("exits"));
         assert_eq!(
             metric(b"Number of vpid invalidations done"),
             Some("invvpid_done")
+        );
+        assert_eq!(
+            metric(b"vcpu migration across host cpus"),
+            Some("migrations")
         );
         assert_eq!(metric(b"unknown future counter"), None);
     }
