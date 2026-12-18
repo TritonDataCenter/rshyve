@@ -607,7 +607,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     )?;
 
     // Phase 6: PCI devices
-    let (registry, has_ahci_cd, pci_ctx) = pcidev::init_pci_devices(
+    let (registry, ahci_driver, pci_ctx) = pcidev::init_pci_devices(
         &machine,
         &chipset_devs.chipset,
         &cli,
@@ -815,7 +815,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         Arc::clone(&registry),
         hotplug.clone(),
         control::MigrationInputs {
-            has_ahci_cd,
+            ahci_driver,
             hyperv: hyperv.clone(),
             host_local_state,
             uuid: cli.uuid.clone(),
@@ -1254,12 +1254,15 @@ mod tests {
     }
 
     #[test]
-    fn bootorder_indexes_ahci_cd() {
-        let specs = vec!["5,ahci-cd,/x.iso,bootindex=1".to_string()];
+    fn bootorder_indexes_ahci_disk_and_installer() {
+        let specs = vec![
+            "0:4:0,ahci-hd,/disk,bootindex=2".to_string(),
+            "5,ahci-cd,/x.iso,bootindex=1".to_string(),
+        ];
 
         assert_eq!(
             bootorder::build_bootorder(&specs).unwrap(),
-            b"/pci@i0cf8/pci@5,0\n"
+            b"/pci@i0cf8/pci@5,0\n/pci@i0cf8/pci@4,0\n"
         );
     }
 }

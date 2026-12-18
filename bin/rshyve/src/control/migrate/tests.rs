@@ -56,7 +56,7 @@ fn migrate_source_rejects_host_local_state() {
         HostLocalState::new(false, true),
         HostLocalState::new(true, true),
     ] {
-        let response = migration_source_guard(state, false, &command)
+        let response = migration_source_guard(state, None, &command)
             .expect("host-local state must block migration");
         assert!(!response.success);
         assert!(response
@@ -67,13 +67,13 @@ fn migrate_source_rejects_host_local_state() {
     }
 
     assert!(
-        migration_source_guard(HostLocalState::default(), false, &command)
+        migration_source_guard(HostLocalState::default(), None, &command)
             .is_none()
     );
 }
 
 #[test]
-fn migrate_source_rejects_ahci_cd() {
+fn migrate_source_rejects_ahci() {
     let command = Command::MigrateSource {
         target_addr: "192.0.2.10:4567".to_string(),
         zfs_barrier: None,
@@ -82,14 +82,19 @@ fn migrate_source_rejects_ahci_cd() {
         allow_engine_without_migrate_v1: false,
     };
 
-    let response =
-        migration_source_guard(HostLocalState::default(), true, &command)
-            .expect("AHCI CD must block migration");
-    assert!(!response.success);
-    assert_eq!(
-        response.error.as_deref(),
-        Some("ahci-cd is not supported on a migration source")
-    );
+    for driver in ["ahci-cd", "ahci-hd"] {
+        let response = migration_source_guard(
+            HostLocalState::default(),
+            Some(driver),
+            &command,
+        )
+        .expect("AHCI must block migration");
+        assert!(!response.success);
+        assert_eq!(
+            response.error,
+            Some(format!("{driver} is not supported on a migration source"))
+        );
+    }
 }
 
 #[test]
@@ -150,7 +155,13 @@ fn a_vm_with_only_migratable_devices_can_be_a_source() {
 fn a_device_whose_state_is_not_carried_blocks_migration() {
     // The guest driver would find the device at reset on the far
     // side, with no error anywhere.
-    for kind in ["virtio-console", "ahci-cd", "virtio-fs", "virtio-vsock"] {
+    for kind in [
+        "virtio-console",
+        "ahci-cd",
+        "ahci-hd",
+        "virtio-fs",
+        "virtio-vsock",
+    ] {
         let reason = unmigratable_devices(&[ident(6, kind)])
             .unwrap_or_else(|| panic!("{kind} must block migration"));
         assert!(reason.contains(kind), "{reason}");

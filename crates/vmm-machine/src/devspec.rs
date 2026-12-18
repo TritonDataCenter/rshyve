@@ -295,6 +295,23 @@ pub fn parse_fs_config(config: &str) -> anyhow::Result<VirtioFsOpts> {
     Ok(opts)
 }
 
+/// A raw bhyve disk with fixed 512-byte logical sectors. Discard
+/// is always disabled, so an explicit nodelete is also honored.
+pub fn parse_ahci_hd(config: &str) -> anyhow::Result<(&str, bool)> {
+    let mut fields = config.split(',');
+    let path = fields.next().unwrap_or_default();
+    anyhow::ensure!(!path.is_empty(), "ahci-hd requires a disk path");
+    let mut ro = false;
+    for opt in fields {
+        match opt {
+            "ro" => ro = true,
+            "nodelete" => {}
+            _ => anyhow::bail!("unsupported ahci-hd option '{opt}'"),
+        }
+    }
+    Ok((path, ro))
+}
+
 /// Parse an ahci-cd config, which is an ISO path and nothing else.
 ///
 /// Rejecting options prevents a read-only device from appearing to
@@ -874,6 +891,27 @@ mod tests {
             format!("mantablock=/s,volume={VOL},ser=a,ser=b"),
         ] {
             assert!(parse_nvme_config(&config).is_err(), "{config}");
+        }
+    }
+    #[test]
+    fn ahci_disk_options_are_explicit() {
+        assert_eq!(parse_ahci_hd("/disk").unwrap(), ("/disk", false));
+        assert_eq!(
+            parse_ahci_hd("/disk,ro,nodelete").unwrap(),
+            ("/disk", true)
+        );
+        for spec in [
+            "",
+            ",ro",
+            "/disk,sectorsize=4096",
+            "/disk,discard",
+            "/disk,rw",
+            "/disk,",
+        ] {
+            assert!(parse_ahci_hd(spec)
+                .unwrap_err()
+                .to_string()
+                .contains("ahci-hd"));
         }
     }
 }

@@ -7,7 +7,7 @@ host must supply.
 
 rshyve takes the command line that the bhyve zone brand builds
 (`boot.c`), so it can replace `/usr/sbin/bhyve`. It is not a complete
-bhyve: `ahci-hd` is refused, `-D`, `-k` and `--json-config` are refused,
+bhyve: `-D`, `-k` and `--json-config` are refused,
 an unknown `-s` driver is logged and skipped, and some device options
 are ignored ([features.md](features.md#accepted-and-then-ignored)).
 
@@ -42,6 +42,7 @@ rshyve -H -A
   -s <slot>,virtio-blk,<path>[,nodelete][,sectorsize=N]
   -s <slot>,nvme,<path>
   -s <slot>,ahci-cd,<path>
+  -s <slot>,ahci-hd,<path>[,ro][,nodelete]
   -s <slot>,virtio-net-viona,<vnic>[,promiscphys]
   -s <slot>,passthru,<path>
   -s 30:0,fbuf,vga=off,unix=<path>[,password=<pw>]
@@ -206,7 +207,7 @@ fixed time ([features.md](features.md#known-caveats)).
 | NVMe | Yes | Yes |
 | virtio-net (viona) | Yes | Yes |
 | AHCI CD-ROM (`ahci-cd`) | Yes | Yes |
-| AHCI disk (`ahci-hd`) | Yes | No, refused at startup |
+| AHCI disk (`ahci-hd`) | Yes | Yes, one non-queued disk per PCI function |
 | Framebuffer and VNC | Yes | Unix socket only: no TCP, no `wait`, no VGA, Raw and ZRLE encodings, one client (the newest) |
 | xHCI tablet | Yes | One slot, absolute pointer with a scroll wheel |
 | PCI passthrough | Yes | Intel VT-d only, MSI-X devices refused, not run with an assigned device (OSF-11) |

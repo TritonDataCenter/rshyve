@@ -39,16 +39,16 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 pub(super) fn migration_source_guard(
     state: HostLocalState,
-    has_ahci_cd: bool,
+    ahci_driver: Option<&'static str>,
     command: &Command,
 ) -> Option<Response> {
     if !matches!(command, Command::MigrateSource { .. }) {
         return None;
     }
-    if has_ahci_cd {
-        return Some(Response::err(
-            "ahci-cd is not supported on a migration source",
-        ));
+    if let Some(driver) = ahci_driver {
+        return Some(Response::err(&format!(
+            "{driver} is not supported on a migration source"
+        )));
     }
     state.migration_blocker().map(Response::err)
 }
@@ -154,8 +154,13 @@ fn validate_migration_addr(addr: &str) -> Result<(), String> {
 /// A guest whose driver configured one of these would find it at reset
 /// on the far side, with no error anywhere. The list is documented in
 /// docs/migration.md; grow it there and here together.
-const UNMIGRATABLE: &[&str] =
-    &["ahci-cd", "virtio-console", "virtio-fs", "virtio-vsock"];
+const UNMIGRATABLE: &[&str] = &[
+    "ahci-cd",
+    "ahci-hd",
+    "virtio-console",
+    "virtio-fs",
+    "virtio-vsock",
+];
 
 /// Why a VM carrying a device with unmigratable state cannot be a
 /// source.

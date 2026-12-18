@@ -21,7 +21,7 @@ Attach a PCI device with `-s <slot>[:<func>],<driver>[,<config>]`.
 | `virtio-vsock` | no | yes | Socket | vsock streams to a host Unix socket |
 | `nvme` | yes | refused | Storage | NVMe 1.4 controller, on a file, a zvol or a MantaBlock volume |
 | `ahci-cd` | yes | refused | Storage | ATAPI CD-ROM, read-only |
-| `ahci-hd` | refused | refused | Storage | Not implemented. A startup error |
+| `ahci-hd` | yes | refused | Storage | SATA hard disk |
 | `fbuf` | yes | ignored | Display | Framebuffer with a VNC server on a Unix socket |
 | `virtio-gpu` | yes | desktop builds | Display | virtio 2D GPU with a VNC server on a Unix socket, and RDP over TLS as an option. See [remote-desktop.md](remote-desktop.md) |
 | `virtio-snd` | yes | refused | Audio | virtio sound, playback only, sent to the `virtio-gpu` RDP server |
@@ -119,6 +119,16 @@ their state for live migration.
 - Writable SmartOS ZFS files and raw zvols supporting unmap offer
   Dataset Management deallocate. `nodelete` and `ro` suppress it.
   `sectorsize=` and `num-queues=` parse and are ignored.
+
+### AHCI hard disk (rshyve)
+
+```
+-s 0:4:0,ahci-hd,/dev/zvol/rdsk/zones/disk0,bootindex=2
+-s 0:3:0,ahci-cd,/path/to/install.iso,bootindex=1
+```
+
+A raw file or zvol opens writable by default. Add `ro` for read-only
+access. See [ATA commands and limits](features.md#ahci-hard-disk-rshyve).
 
 ### AHCI CD-ROM (rshyve)
 

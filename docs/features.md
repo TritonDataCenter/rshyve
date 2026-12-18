@@ -5,7 +5,7 @@ and caveats. It is written from the code. [roadmap.md](roadmap.md) lists
 the open work.
 
 `rshyve` replaces the illumos `bhyve(8)` command on the command line
-that the zone brand builds: UEFI firmware, NVMe, an AHCI CD-ROM, a VNC
+that the zone brand builds: UEFI firmware, NVMe, AHCI disks and CD-ROMs, a VNC
 framebuffer, PCI passthrough, a control socket and live migration. It
 is not all of bhyve. The tables below show what it implements, what it
 accepts and ignores, and what it refuses.
@@ -41,7 +41,7 @@ not used.
 | `virtio-blk` / `virtio-blk-pci` | yes | yes |
 | `nvme` | caveat | refused |
 | `ahci-cd` (ATAPI CD-ROM, read-only) | yes | refused |
-| `ahci-hd` | refused | refused |
+| `ahci-hd` | yes | refused |
 | qcow2 or other image formats, I/O throttling | no | no |
 | **Network** | | |
 | `virtio-net-viona` | yes | yes |
@@ -159,11 +159,10 @@ Unknown options:
 | `virtio-blk`, `virtio-blk-pci`, `nvme` | ignored |
 | `virtio-net-viona` | ignored, but a malformed `qpair` is a startup error |
 | `passthru`, `xhci`, `virtio-rnd`, `hostbridge`, `lpc` | the config is not read |
-| `fbuf`, `virtio-console`, `virtio-fs`, `virtio-vsock`, `ahci-cd` | startup error |
+| `fbuf`, `virtio-console`, `virtio-fs`, `virtio-vsock`, `ahci-cd`, `ahci-hd` | startup error |
 
 An unknown driver name is a startup error in firehyve. In rshyve it is
-a warning, and the VM boots without that device. `ahci-hd` is a startup
-error in both.
+a warning, and the VM boots without that device.
 
 Devices attach in argv order. The first device that fails stops the
 startup.
@@ -359,6 +358,27 @@ and latency, so it needs no zone privileges or CPU-cap configuration.
 The limit is local to the host and is not part of migration state.
 The MantaBlock ring backend uses its own submission path.
 
+### AHCI hard disk (rshyve)
+
+```
+-s <slot>,ahci-hd,<path>[,ro][,nodelete][,bootindex=N]
+```
+
+Each PCI function exposes one Intel ICH8 AHCI port with INTx. A raw
+file or zvol must have a nonzero length divisible by 512. The guest
+sees 512-byte logical sectors and the C bhyve disk serial for that
+exact path. An absolute path change changes the default serial.
+
+The port handles IDENTIFY DEVICE, 28-bit and 48-bit PIO and DMA reads
+and writes, READ VERIFY, FLUSH CACHE and FLUSH CACHE EXT. One worker
+runs the disk commands in order. Disabling write caching flushes
+outstanding data and makes each following write synchronous until
+caching is re-enabled. A read-only disk rejects guest writes.
+
+NCQ, TRIM, SMART, custom sector sizes and live migration are unsupported.
+`nodelete` is accepted because discard is already disabled. Unknown
+options fail at startup. Use another PCI function for the CD-ROM.
+
 ### AHCI CD-ROM (rshyve)
 
 ```
@@ -380,7 +400,7 @@ No options. `bootindex=N` is removed before this parser sees the spec.
 
 ### Disk flush and write cache
 
-A writable virtio-blk or NVMe backing fd is handled by type (`crates/vmm-devices/src/blkdev.rs`). Skipped entirely under `ro`. `ahci-cd` does not use it.
+A writable virtio-blk, AHCI disk or NVMe backing fd is handled by type (`crates/vmm-devices/src/blkdev.rs`). Skipped entirely under `ro`. `ahci-cd` does not use it.
 
 - **Regular file**: guest flushes call fsync.
 - **Block device** (`/dev/zvol/dsk/...`, `/dev/dsk/...`, `/dev/lofi/...`): refused when writable. For a `dsk` path under `/dev` the error names the raw node to use; for `/dev/lofi` it says to use a zvol, since raw lofi is refused too; for any other path it says to use the raw (character) node. Specfs answers ENOTTY to every disk ioctl on a block node, and writes wait in its page cache (full MAXBSIZE blocks also start async writeback). fsync drains that cache and tries the device flush but hides both errors, and after one ENOTSUP or ENOTTY it never flushes the node again. A read-only block node is allowed.
@@ -893,6 +913,7 @@ manifest, the emitted command line and the exit codes.
 | Variable store file | 4 KiB to 16 MiB, page-aligned, a regular file, locked |
 | virtio-blk | 128-entry rings, 1 to 8 queues, 8 workers for one queue, 2 per queue for more |
 | NVMe | 1 namespace, 512-byte blocks (4 KiB on a MantaBlock volume), 15 I/O queue pairs of up to 4096, MDTS 2 MiB, 8 workers and 24 standby |
+| ahci-hd | 1 port, 1 disk, 512 PRD entries, 32 MiB per transfer |
 | ahci-cd | 1 port, 1 ISO, 512 PRD entries, 1 MiB per transfer |
 | viona | 1 to 8 queue pairs. 2 queues of 256 per pair, and a control queue with more than one pair. One MSI-X vector per queue and one for config |
 | virtio-console | 2 queues of 128, 64 KiB of host input, 250 ms client write, 1 client |
@@ -915,8 +936,6 @@ manifest, the emitted command line and the exit codes.
 
 ## Not supported
 
-- **`ahci-hd`.** A startup error: "AHCI device type 'ahci-hd' is not
-  implemented; use virtio-blk or nvme".
 - **Other emulated NICs**: e1000, rtl8139, vmxnet, tap, netgraph, slirp.
 - **virtio-scsi, virtio-9p, virtio-balloon, virtio-input.** virtio-gpu
   is 2D only: no 3D (virgl or venus).

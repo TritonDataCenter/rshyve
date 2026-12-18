@@ -507,6 +507,7 @@ error anywhere:
 
 | Device | What is lost |
 |--------|--------------|
+| `ahci-hd` | Port registers, command list and ATA disk state |
 | `ahci-cd` | Port registers, command list, attached media |
 | `virtio-fs` | The FUSE session and every open handle in it |
 | `virtio-vsock` | Every open connection |
