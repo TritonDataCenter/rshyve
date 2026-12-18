@@ -304,7 +304,7 @@ stop an unmodified brand from starting the binary.
 | `-l com2` | COM2 is always present, transmit only, copied to stdout. A `com2` backend is logged and ignored. There is no metadata agent |
 | `-s <slot>,<driver>` | `virtio-blk` (and `virtio-blk-pci`), `virtio-net-viona`, `virtio-rnd`, `virtio-console`, `virtio-fs` and `virtio-vsock` attach. `hostbridge` and `lpc` name what the chipset already made. `fbuf` and `xhci` are logged and not attached. `nvme`, `ahci-*`, `passthru` and unknown drivers are refused |
 | `-s ...,bootindex=N` | Refused. A direct boot has no firmware boot order |
-| `--migrate-listen`, `--control-socket` | Refused |
+| `--migrate-listen`, `--control-socket`, `--invpcid`, `--x2apic` | Refused |
 | `--vtpm`, `--vtpm-state-dir`, `--hyperv`, `--tsc-freq-hz` | Refused |
 | `--mdata-nics`, `--mdata-resolvers`, `--mdata-ssh-keys`, `--mdata-root-pw` | Refused. `--mdata-root-pw-file` is accepted and ignored |
 | `--hotplug` | Accepted for CPU and memory hot-add, with the same `-c maxcpus=` and `-o hotplug.*` options. There is no PCI hot-add: the device set is fixed at boot. The commands arrive on the vsock `CONTROL` verb, so the VM also needs a `-s <slot>,virtio-vsock,<path>,cid=<n>` device |

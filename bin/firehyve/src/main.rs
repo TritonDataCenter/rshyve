@@ -582,6 +582,7 @@ fn run(
             max_cpus,
             boot_cpus: num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: false,
             cpuid: cpuid.clone(),
         },
         &fleet,
@@ -762,6 +763,7 @@ mod tests {
             max_cpus: opts.max_cpus,
             boot_cpus: opts.num_cpus,
             vmexit_on_hlt: cli.vmexit_on_hlt,
+            invpcid: false,
             cpuid: None,
         };
         assert_eq!(setup.max_cpus, hotplug.max_cpus);
@@ -892,6 +894,16 @@ mod tests {
         let cli = cli_from(&["firehyve", "guest"]);
         let err = validate_cli(&cli, &quiet()).expect_err("no --kernel");
         assert!(err.to_string().contains("--kernel"), "got: {err}");
+    }
+
+    #[test]
+    fn rshyve_cpu_options_are_rejected() {
+        for option in ["--invpcid", "--x2apic"] {
+            let cli =
+                cli_from(&["firehyve", "--kernel", "linux", option, "guest"]);
+            let err = validate_cli(&cli, &quiet()).expect_err("rshyve only");
+            assert!(err.to_string().contains(option));
+        }
     }
 
     #[test]
