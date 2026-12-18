@@ -23,7 +23,9 @@ pub(super) enum Command {
         force: bool,
     },
     #[serde(rename = "shutdown")]
-    Shutdown,
+    Shutdown {
+        timeout_secs: Option<std::num::NonZeroU32>,
+    },
     #[serde(rename = "reset")]
     Reset,
     #[serde(rename = "stop")]
@@ -108,7 +110,7 @@ impl Command {
             Self::Status => "status",
             Self::Pause => "pause",
             Self::Resume { .. } => "resume",
-            Self::Shutdown => "shutdown",
+            Self::Shutdown { .. } => "shutdown",
             Self::Reset => "reset",
             Self::Stop => "stop",
             Self::MigrateSource { .. } => "migrate-source",
@@ -175,6 +177,13 @@ impl Response {
         }
     }
 
+    pub(super) fn in_state(state: VmRunState) -> Self {
+        Self {
+            state: Some(state),
+            ..Self::ok()
+        }
+    }
+
     pub(super) fn err(msg: &str) -> Self {
         Self {
             error: Some(msg.to_string()),
@@ -236,7 +245,18 @@ mod tests {
     fn command_deserialize_shutdown() {
         let cmd: Command =
             serde_json::from_str(r#"{"command":"shutdown"}"#).unwrap();
-        assert!(matches!(cmd, Command::Shutdown));
+        assert!(matches!(cmd, Command::Shutdown { timeout_secs: None }));
+        let cmd: Command =
+            serde_json::from_str(r#"{"command":"shutdown","timeout_secs":45}"#)
+                .unwrap();
+        assert!(
+            matches!(cmd, Command::Shutdown { timeout_secs: Some(t) } if t.get() == 45)
+        );
+        for value in ["0", "-1", "1.5", "4294967296"] {
+            let request =
+                format!(r#"{{"command":"shutdown","timeout_secs":{value}}}"#);
+            assert!(serde_json::from_str::<Command>(&request).is_err());
+        }
     }
 
     #[test]
@@ -444,8 +464,7 @@ mod tests {
     /// pause, resume, shutdown, reset and stop all answer with this.
     #[test]
     fn the_state_only_line_is_unchanged() {
-        let mut r = Response::ok();
-        r.state = Some(VmRunState::Paused);
+        let r = Response::in_state(VmRunState::Paused);
 
         assert_eq!(
             serde_json::to_string(&r).expect("serializes"),

@@ -24,6 +24,13 @@ pub struct TpmAcpi {
     pub device: TpmDevice,
 }
 
+/// The power-button hardware wired by the VMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerButton {
+    Absent,
+    Fixed,
+}
+
 /// What the generated tables must describe.
 ///
 /// The MADT advertises `max_cpus` processor slots. Only the first
@@ -39,6 +46,8 @@ pub struct AcpiConfig {
     pub tpm: Option<TpmDevice>,
     /// Publish the GPE0 block and emit the `\\_GPE` handlers.
     pub hotplug: bool,
+    /// A fixed power button wired to PM1.
+    pub power_button: PowerButton,
 }
 
 /// Why an [`AcpiConfig`] cannot describe a bootable VM.
@@ -74,6 +83,7 @@ impl AcpiConfig {
             max_cpus,
             tpm: None,
             hotplug: false,
+            power_button: PowerButton::Absent,
         })
     }
 
@@ -88,12 +98,18 @@ impl AcpiConfig {
             max_cpus: num_cpus,
             tpm: None,
             hotplug: false,
+            power_button: PowerButton::Absent,
         }
     }
 
     /// Attach the vTPM MMIO window that the DSDT node describes.
     pub fn with_tpm(mut self, tpm: Option<TpmDevice>) -> Self {
         self.tpm = tpm;
+        self
+    }
+
+    pub fn with_power_button(mut self, button: PowerButton) -> Self {
+        self.power_button = button;
         self
     }
 

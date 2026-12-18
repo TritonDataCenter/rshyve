@@ -22,7 +22,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use slog::{error, info, Logger};
@@ -35,9 +34,9 @@ const ENV_RESET_WINDOW_START_MS: &str = "VMM_RESET_WINDOW_START_MS";
 
 pub fn operator_stop_preempts_reboot(
     outcome: RunOutcome,
-    sigterm_received: bool,
+    shutdown_requested: bool,
 ) -> bool {
-    matches!(outcome, RunOutcome::Reboot) && sigterm_received
+    matches!(outcome, RunOutcome::Reboot) && shutdown_requested
 }
 
 /// Apply the reset budget and return the state to carry across re-execs.
@@ -105,14 +104,19 @@ pub fn reexec_for_reboot(
     exe: &Path,
     argv: &[OsString],
     hotplug: &[String],
-    sigterm_received: &AtomicBool,
     log: &Logger,
 ) -> ExitCode {
-    if operator_stop_preempts_reboot(
-        RunOutcome::Reboot,
-        sigterm_received.load(Ordering::Relaxed),
-    ) {
-        info!(log, "operator stop pre-empted guest reset; not rebooting");
+    let stop_requested = || {
+        let stop = operator_stop_preempts_reboot(
+            RunOutcome::Reboot,
+            vmm_machine::shutdown_requested(),
+        );
+        if stop {
+            info!(log, "operator stop pre-empted guest reset");
+        }
+        stop
+    };
+    if stop_requested() {
         return ExitCode::SUCCESS;
     }
 
@@ -146,12 +150,8 @@ pub fn reexec_for_reboot(
         "reset_count" => count, "hotplugged" => hotplug.len());
     // An operator stop outranks a guest reset. Check again at the last
     // userspace decision point, so the replacement process cannot discard
-    // a SIGTERM received during teardown or reboot preparation.
-    if operator_stop_preempts_reboot(
-        RunOutcome::Reboot,
-        sigterm_received.load(Ordering::Relaxed),
-    ) {
-        info!(log, "operator stop pre-empted guest reset; not rebooting");
+    // a shutdown requested during teardown or reboot preparation.
+    if stop_requested() {
         return ExitCode::SUCCESS;
     }
     // Forking would leave the old VM process and its resources alive.

@@ -63,8 +63,7 @@ fn fw_cfg_cpu_counts(cfg: &acpi::AcpiConfig) -> (Vec<u8>, Vec<u8>) {
 pub fn setup_fwcfg_and_acpi(
     machine: &Machine,
     opts: &VmOpts,
-    num_cpus: u32,
-    mem_size: usize,
+    power_button: acpi::PowerButton,
     bootorder: Vec<u8>,
     tpm_acpi: Option<acpi::TpmAcpi>,
     log: &Logger,
@@ -74,8 +73,9 @@ pub fn setup_fwcfg_and_acpi(
     // The FADT GPE0_BLK field, the DSDT `\_GPE` methods and the I/O
     // port claims in `pm::setup_timers_and_pm` must agree, so all of
     // them read `opts.hotplug`.
-    let acpi_cfg = acpi::AcpiConfig::new(num_cpus, opts.max_cpus)?
-        .with_hotplug(opts.hotplug);
+    let acpi_cfg = acpi::AcpiConfig::new(opts.num_cpus, opts.max_cpus)?
+        .with_hotplug(opts.hotplug)
+        .with_power_button(power_button);
 
     let fwcfg = FwCfg::new();
     fwcfg.attach(machine.bus_pio());
@@ -104,7 +104,7 @@ pub fn setup_fwcfg_and_acpi(
     info!(log, "ACPI layout generated for table-loader protocol";
         "tables_size" => acpi_layout.tables.len(),
         "rsdp_size" => acpi_layout.rsdp.len(),
-        "num_cpus" => num_cpus,
+        "num_cpus" => acpi_cfg.num_cpus,
         "max_cpus" => acpi_cfg.max_cpus,
         "with_tpm2" => tpm_acpi.is_some(),
     );
@@ -130,7 +130,7 @@ pub fn setup_fwcfg_and_acpi(
     // UEFI views in sync.
     write_legacy_acpi_tables(machine, &acpi_cfg, tpm_acpi, log);
 
-    write_smbios_tables(machine, &fwcfg, opts, num_cpus, mem_size, log)?;
+    write_smbios_tables(machine, &fwcfg, opts, log)?;
 
     Ok((fwcfg, AcpiTables::at_bhyve_base()))
 }
@@ -182,23 +182,23 @@ pub fn write_smbios_tables(
     machine: &Machine,
     fwcfg: &FwCfg,
     opts: &VmOpts,
-    num_cpus: u32,
-    mem_size: usize,
     log: &Logger,
 ) -> anyhow::Result<()> {
+    let num_cpus = opts.num_cpus;
+    let memory_mb = (opts.mem_size / (1024 * 1024)) as u64;
     let smbios_config = if let Some(ref b_flag) = opts.smbios {
         let mut cfg = smbios::parse_smbios_flag(b_flag)?;
         cfg.vm_name = opts.vm_name.clone();
         cfg.uuid = opts.uuid.clone();
         cfg.num_cpus = num_cpus;
-        cfg.memory_mb = (mem_size / (1024 * 1024)) as u64;
+        cfg.memory_mb = memory_mb;
         cfg
     } else {
         smbios::SmbiosConfig {
             vm_name: opts.vm_name.clone(),
             uuid: opts.uuid.clone(),
             num_cpus,
-            memory_mb: (mem_size / (1024 * 1024)) as u64,
+            memory_mb,
             manufacturer: None,
             product: None,
             version: None,

@@ -67,6 +67,64 @@ fn stop(
     )
 }
 
+#[test]
+fn shutdown_reserves_one_grace_period_but_allows_forced_stop() {
+    let run = RunControl::new(Running);
+    run.begin_shutdown(None, Duration::ZERO)
+        .expect("first request");
+    assert_eq!(run.shutdown_deadline(), None);
+    run.begin_shutdown(NonZeroU32::new(5), Duration::ZERO)
+        .expect("add timeout");
+    let first = run.shutdown_deadline().expect("deadline armed");
+    run.begin_shutdown(NonZeroU32::new(90), Duration::ZERO)
+        .expect("repeat request");
+    run.begin_shutdown(None, Duration::ZERO)
+        .expect("untimed repeat");
+    assert_eq!(run.shutdown_deadline(), Some(first));
+    assert_eq!(run.get(), VmRunState::PoweringOff);
+    assert_eq!(
+        serde_json::to_string(&run.get()).expect("state"),
+        "\"stopping\""
+    );
+    assert!(run.change(Running, Paused, |_| step_ok()).is_err());
+    assert!(run.admit_source(|| None).is_err());
+
+    let calls = Calls::default();
+    stop(&run, &calls).expect("a forced stop must still latch");
+    assert_eq!(calls.counts(), (0, 1, 0));
+    assert_eq!(run.get(), Stopping);
+    assert!(matches!(
+        run.begin_shutdown(None, Duration::ZERO),
+        Err(ShutdownError::WrongState(Stopping))
+    ));
+}
+
+#[test]
+fn an_acpi_request_cannot_take_a_parked_or_migrating_vm() {
+    for run in [RunControl::new(Paused), parked_source()] {
+        let state = run.get();
+        assert!(
+            matches!(run.begin_shutdown(NonZeroU32::new(1), Duration::ZERO),
+            Err(ShutdownError::WrongState(seen)) if seen == state)
+        );
+        assert_eq!(run.shutdown_deadline(), None);
+        assert_eq!(run.get(), state);
+        assert!(run.held());
+    }
+}
+
+#[test]
+fn busy_shutdown_leaves_the_vm_and_deadline_untouched() {
+    let run = RunControl::new(Running);
+    let _hold = run.lock_changing();
+    assert_eq!(
+        run.begin_shutdown(NonZeroU32::new(5), Duration::ZERO),
+        Err(ShutdownError::Busy)
+    );
+    assert_eq!(run.get(), Running);
+    assert_eq!(run.shutdown_deadline(), None);
+}
+
 /// A source that got as far as its vCPU pause.
 fn parked_source() -> RunControl {
     let run = RunControl::new(Running);
@@ -818,21 +876,25 @@ fn a_released_lease_leaves_the_state_alone() {
 }
 
 #[test]
-fn shutdown_does_not_take_a_migrating_vm() {
-    // The check runs under `changing`, so a migration claimed after a
-    // look at the state still refuses it.
-    let run = parked_source();
-    let calls = Calls::default();
-    let refused = run.stop_from(
-        STOP_WAIT,
-        |state| matches!(state, Running | Paused),
-        || calls.note("hold"),
-        || calls.note("latch"),
-        || calls.note("release"),
-    );
-    assert_eq!(refused, Err(StopFailure::WrongState(Migrating)));
-    assert_eq!(calls.counts(), (0, 0, 0));
-    assert_eq!(run.get(), Migrating);
+fn reset_cannot_interrupt_shutdown_or_migration() {
+    assert!(Running.allows_reset());
+    assert!(Paused.allows_reset());
+    let shutting_down = RunControl::new(Running);
+    shutting_down.begin_shutdown(None, Duration::ZERO).unwrap();
+    for run in [shutting_down, parked_source()] {
+        let state = run.get();
+        let calls = Calls::default();
+        let refused = run.stop_from(
+            STOP_WAIT,
+            VmRunState::allows_reset,
+            || calls.note("hold"),
+            || calls.note("latch"),
+            || calls.note("release"),
+        );
+        assert_eq!(refused, Err(StopFailure::WrongState(state)));
+        assert_eq!(calls.counts(), (0, 0, 0));
+        assert_eq!(run.get(), state);
+    }
 }
 
 #[test]

@@ -438,8 +438,7 @@ fn run(
     let (fwcfg, acpi) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
-        num_cpus,
-        mem_size,
+        vmm_devices::acpi::PowerButton::Absent,
         Vec::new(),
         None,
         log,
@@ -770,8 +769,10 @@ mod tests {
     struct NoStop;
 
     impl GuestStop for NoStop {
-        fn request_poweroff(&self) -> std::io::Result<()> {
-            Ok(())
+        fn request_poweroff(
+            &self,
+        ) -> std::io::Result<vmm_machine::signal::ShutdownDelivery> {
+            Ok(vmm_machine::signal::ShutdownDelivery::Suspended)
         }
         fn halt(&self) -> std::io::Result<()> {
             Ok(())

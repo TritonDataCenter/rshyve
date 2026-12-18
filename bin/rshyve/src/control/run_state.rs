@@ -11,6 +11,7 @@
 //! | `Migrating` | dest: as `Paused`; source: runs until its own pause  |
 //! |             | (a source whose commit was never confirmed stays)    |
 //! | `Stopped`   | a migrated-away source: devices parked, pause held   |
+//! | `PoweringOff` | guest running with a shutdown request pending      |
 //! | `Stopping`  | suspend latched; the pause may still be held         |
 //! | `Faulted`   | pause held, devices may run; only a stop is taken    |
 //! | `ImportFailed`  | as `Paused`, guest half written; retry or stop   |
@@ -34,8 +35,9 @@
 //! Hot-add and eject take only `topology` and the gate, and nothing
 //! under either takes `changing`.
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use vmm_machine::TopologyLock;
@@ -89,6 +91,8 @@ const HANDOVER_WAIT: Duration = Duration::from_secs(30);
 pub(super) struct RunControl {
     state: AtomicU8,
     changing: Mutex<Hold>,
+    // Only the first explicit timeout can arm a forced halt.
+    shutdown_deadline: OnceLock<Instant>,
     /// Set under `changing` by a stop that beat the commit. Read
     /// without it, so a migration can give up early.
     cancel: AtomicBool,
@@ -218,6 +222,7 @@ impl RunControl {
     ) -> Self {
         Self {
             state: AtomicU8::new(state as u8),
+            shutdown_deadline: OnceLock::new(),
             changing: Mutex::new(Hold {
                 held: state == VmRunState::Paused,
                 ..Hold::default()
@@ -284,6 +289,33 @@ impl RunControl {
             }
             std::thread::sleep(STOP_POLL);
         }
+    }
+
+    /// Reserve the running VM for the watchdog. Keep this distinct
+    /// from Stopping so a forced stop can still latch a real suspend.
+    pub(super) fn begin_shutdown(
+        &self,
+        timeout_secs: Option<NonZeroU32>,
+        wait: Duration,
+    ) -> Result<(), ShutdownError> {
+        let _guard =
+            self.lock_changing_within(wait).ok_or(ShutdownError::Busy)?;
+        if !self.transition(VmRunState::Running, VmRunState::PoweringOff) {
+            let state = self.get();
+            if state != VmRunState::PoweringOff {
+                return Err(ShutdownError::WrongState(state));
+            }
+        }
+        if let Some(secs) = timeout_secs {
+            self.shutdown_deadline.get_or_init(|| {
+                Instant::now() + Duration::from_secs(u64::from(secs.get()))
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn shutdown_deadline(&self) -> Option<Instant> {
+        self.shutdown_deadline.get().copied()
     }
 
     /// Run an operator pause or resume.
@@ -907,6 +939,14 @@ pub(super) enum HeldFailed<E> {
     Running,
     /// The step failed; the source is still held, or `Faulted`.
     Step(E),
+}
+
+/// A graceful request only reserves the VM. A forced stop can also
+/// fail while latching the suspend or releasing the vCPUs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShutdownError {
+    Busy,
+    WrongState(VmRunState),
 }
 
 /// Which step of a stop failed.

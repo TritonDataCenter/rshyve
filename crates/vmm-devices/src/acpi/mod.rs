@@ -30,7 +30,9 @@ mod tables;
 #[cfg(test)]
 mod test_support;
 
-pub use config::{AcpiConfig, AcpiConfigError, TpmAcpi, TpmDevice};
+pub use config::{
+    AcpiConfig, AcpiConfigError, PowerButton, TpmAcpi, TpmDevice,
+};
 pub use e820::{
     build_e820, build_e820_entries, E820Entry, E820_TYPE_ACPI, E820_TYPE_NVS,
     E820_TYPE_RAM, E820_TYPE_RESERVED,

@@ -10,8 +10,8 @@
 //! The SCI is a level-triggered line, so the pin must follow the
 //! register state at all times. A pin that stays high with no status
 //! bit set wedges IRQ 9 for the guest. A pin that stays low with a
-//! status bit set loses the event. The GPE0 registers are the whole
-//! level: no PM1 event source raises the SCI (see [`crate::acpi_pm`]).
+//! status bit set loses the event. PM1 and GPE0 have separate pins on
+//! the same IRQ, so acknowledging one cannot clear the other.
 //!
 //! Layout follows the QEMU guest ABI, which the hotplug AML in the
 //! DSDT is written against: a 4 byte block at 0xAFE0 holding a 2 byte

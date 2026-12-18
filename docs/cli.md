@@ -229,8 +229,8 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 |---------|--------|--------|
 | `status` | | VM state, name, vCPU count, memory, uptime |
 | `pause`, `resume` | | Pause or resume the devices and the vCPUs |
-| `shutdown` | | `VM_SUSPEND_POWEROFF` |
-| `reset` | | `VM_SUSPEND_RESET` |
+| `shutdown` | optional `timeout_secs` | ACPI power button when running, refused when paused |
+| `reset` | | Immediate reset of a running or paused VM |
 | `stop` | | `VM_SUSPEND_HALT` |
 | `metrics` | | Counters as JSON |
 | `metrics-prometheus` | | Counters in Prometheus text format, on several lines |
@@ -242,8 +242,23 @@ echo '{"command":"status"}' | socat - UNIX-CONNECT:/var/run/rshyve/myvm/control.
 | `cpu-list`, `cpu-add`, `cpu-remove` | `id` | CPU hotplug |
 | `mem-list`, `mem-add`, `mem-remove` | `bytes` | Memory hotplug |
 
-`shutdown`, `reset` and `stop` do not ask the guest, and they do not
-stop the devices first. `migrate-source` and `migrate-dest` refuse a
+A successful `shutdown` reports `stopping`. While in that state,
+`status` includes `shutdown_phase`. The value `guest` means the guest
+can still run and answer the button. The value `suspend` means the VMM
+is stopping the vCPUs. Other states omit the field.
+
+By default the guest can take as long as it needs. Send
+`{"command":"shutdown","timeout_secs":60}`
+to force a halt if teardown has not begun within 60 seconds. The first
+explicit timeout (a positive integer in seconds, up to 4294967295)
+starts when accepted, even after an earlier untimed request. Repeating
+the request leaves that deadline unchanged. Once the guest clears the
+pending event, a new request can press the button again.
+Resume a paused VM before requesting shutdown. Once shutdown starts,
+`reset` is refused. Use `stop` to halt a guest that no longer responds.
+See [stopping a VM](platform.md#stopping-a-vm) for escalation behavior.
+
+`migrate-source` and `migrate-dest` refuse a
 loopback address, the wildcard address and port 0.
 [migration.md](migration.md#usage) has the migration
 details.

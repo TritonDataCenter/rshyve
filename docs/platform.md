@@ -73,12 +73,34 @@ no base64 decode.
 
 ### Stopping a VM
 
-vmadm stops a VM with SIGTERM. rshyve turns SIGTERM into
-`VM_SUSPEND_POWEROFF`: every vCPU stops at once, and the guest gets no
-ACPI power-button event and no chance to flush. If the VM does not stop
-in time, rshyve halts it. C bhyve sends an ACPI power-button event
-instead. rshyve exits 1 on a poweroff, like C bhyve, so the zone does
-not restart the guest.
+For a running rshyve VM, SIGTERM and control-socket `shutdown` request
+a fixed ACPI power-button event. Configure the guest to power off on
+that event. Requests coalesce while the event is pending. Guests may
+clear the event during boot. If that happens, repeat the request after
+the guest has started its power-button handler.
+
+`vmadm stop` sends SIGTERM. If the timeout expires, SmartOS halts the
+zone. This can interrupt guest writes and bypass rshyve's device flush
+and explicit VM destruction. The kernel reclaims the VM when its handle
+closes. Use `vmadm stop -t` with enough time for both guest shutdown
+and VMM cleanup. A bare SIGTERM has no rshyve timeout.
+
+Socket `shutdown` reports `stopping` while the guest shuts down. By
+default it waits indefinitely. Supply [`timeout_secs`](cli.md) to force
+a halt if teardown has not started by the deadline. Use `stop` to halt
+immediately. Socket `reset` is refused during shutdown.
+
+A socket timeout or `stop` cuts short guest work. Both still let rshyve
+attempt to flush the backing devices and destroy the VM. Once teardown
+starts, its own watchdog covers that work. An orderly poweroff exits 1
+and a halt exits 2.
+
+A paused VM cannot service the button. Socket `shutdown` refuses the
+request. Use `resume` before retrying, or `stop` to halt immediately.
+SIGTERM leaves the pause intact and defers the button until resume.
+The external `vmadm` timeout still applies. During migration, socket
+`shutdown` is refused and SIGTERM keeps the existing
+[migration stop ordering](migration.md).
 
 ### Metadata
 
@@ -191,4 +213,4 @@ fixed time ([features.md](features.md#known-caveats)).
 | CPUID masking | No | Yes (`--cpu-baseline`) |
 | Built-in metadata agent | No | Yes |
 | Control socket | No | Yes (JSON over a Unix socket) |
-| SIGTERM | ACPI power button | `VM_SUSPEND_POWEROFF`, no guest shutdown |
+| SIGTERM | ACPI power button | ACPI power button on a running VM, escalation by `vmadm` |

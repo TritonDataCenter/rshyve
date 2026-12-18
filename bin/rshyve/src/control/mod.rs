@@ -21,7 +21,7 @@
 //! | `status`      | Returns VM state, name, CPU count, memory    |
 //! | `pause`       | Pauses all vCPUs and kernel timers           |
 //! | `resume`      | Resumes a paused VM; `force` for one in doubt |
-//! | `shutdown`    | Graceful ACPI poweroff (VM_SUSPEND_POWEROFF) |
+//! | `shutdown`    | ACPI power button on a running VM            |
 //! | `reset`       | Guest restart (VM_SUSPEND_RESET); VMM re-execs |
 //! | `stop`        | Immediate VM halt (VM_SUSPEND_HALT)          |
 //! | `device-list` | Lists the registered devices and their state |
@@ -78,7 +78,7 @@ use vmm_devices::lifecycle::{
     DeviceMigrateState, DeviceStateError, DeviceStatePayload, WireBdf,
 };
 use vmm_devices::quiesce::NamedDevice;
-use vmm_machine::signal::GuestStop;
+use vmm_machine::signal::{GuestStop, ShutdownDelivery};
 use vmm_machine::{DeviceRegistry, HotplugEngines, SUSPEND_SOURCE_VMM};
 
 use crate::host_state::HostLocalState;
@@ -86,7 +86,7 @@ use crate::host_state::HostLocalState;
 pub use import_status::spawn_import_status;
 pub use listener::{spawn_control_thread, ControlListener};
 pub(crate) use migrate::device_blockers;
-use run_state::{LeaseOwner, StepFailed, StopFailure};
+use run_state::{LeaseOwner, ShutdownError, StepFailed, StopFailure};
 
 // ── Error type ──────────────────────────────────────────────────────
 
@@ -120,9 +120,23 @@ pub enum VmRunState {
     /// guest is here and nowhere else.
     #[serde(rename = "import-committed")]
     ImportCommitted = 8,
+    /// Still executing until S5 or a forced stop. Keep the wire state
+    /// compatible with clients waiting for shutdown to finish.
+    #[serde(rename = "stopping")]
+    PoweringOff = 9,
 }
 
 impl VmRunState {
+    fn allows_reset(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+
+    // A migrated source still holds the guest memory. A second stop
+    // can also retry a pause release after a suspend has latched.
+    fn allows_stop(self, migrated_away: bool) -> bool {
+        self != Self::Stopped || migrated_away
+    }
+
     fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Running,
@@ -134,6 +148,7 @@ impl VmRunState {
             6 => Self::ImportFailed,
             7 => Self::ImportInDoubt,
             8 => Self::ImportCommitted,
+            9 => Self::PoweringOff,
             _other => Self::Stopped,
         }
     }
@@ -518,7 +533,7 @@ impl VmController {
         reap::reap(
             reap::CADENCE,
             || self.run.must_reap(),
-            || self.release_migrated_source(),
+            || self.force_suspend(SuspendHow::Halt),
             |stuck| self.release_stuck.store(stuck, Ordering::Release),
             vmm_machine::terminate_wedged,
             &self.log,
@@ -533,14 +548,6 @@ impl VmController {
         // not wait for it.
         self.release_stuck.load(Ordering::Acquire)
             && self.run.try_must_reap().unwrap_or(true)
-    }
-
-    /// End a VM whose guest now runs on another host, or give back a
-    /// pause a stop left held.
-    pub(super) fn release_migrated_source(&self) -> io::Result<()> {
-        self.latch_stop(SuspendHow::Halt, |_| true)
-            .map(drop)
-            .map_err(Into::into)
     }
 
     /// Latch `how` on a VM in a state `allowed` takes, and report the
@@ -564,8 +571,8 @@ impl VmController {
             .map(|()| VmRunState::Stopping)
     }
 
-    /// Latch `how` from a signal handler's stop.
-    fn stop_for_signal(&self, how: SuspendHow) -> io::Result<()> {
+    /// Internal stops and pause-release retries accept every state.
+    fn force_suspend(&self, how: SuspendHow) -> io::Result<()> {
         self.latch_stop(how, |_| true).map(drop).map_err(Into::into)
     }
 
@@ -639,25 +646,46 @@ impl LeaseOwner for VmController {
     }
 }
 
-/// SIGTERM shutdown driven through the control plane.
-///
-/// Only the control plane knows whether the VM is parked on the
-/// kernel's pause. A latched stop that no resume follows leaves a
-/// paused VM parked for ever, so this stop also releases the pause.
-struct ControlStop(Arc<VmController>);
-
-/// The stop a VM with a control socket uses for SIGTERM.
-pub(crate) fn sigterm_stop(ctrl: Arc<VmController>) -> Arc<dyn GuestStop> {
-    Arc::new(ControlStop(ctrl))
+/// Delivers a shutdown request through the ACPI power button.
+pub(crate) struct AcpiStop {
+    pub pm: Arc<vmm_devices::acpi_pm::AcpiPm>,
+    pub ctrl: Option<Arc<VmController>>,
+    pub fallback: vmm_machine::signal::HdlStop,
 }
 
-impl GuestStop for ControlStop {
-    fn request_poweroff(&self) -> io::Result<()> {
-        self.0.stop_for_signal(SuspendHow::PowerOff)
+impl GuestStop for AcpiStop {
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery> {
+        if let Some(ctrl) = &self.ctrl {
+            match ctrl.run.begin_shutdown(None, Duration::ZERO) {
+                Ok(()) => {}
+                // Leave an operator pause intact. The watchdog retries
+                // after resume, or follows teardown if stop wins first.
+                Err(
+                    ShutdownError::WrongState(VmRunState::Paused)
+                    | ShutdownError::Busy,
+                ) => {
+                    return Ok(ShutdownDelivery::Deferred);
+                }
+                // Keep suspend-before-release ordering during migration.
+                Err(ShutdownError::WrongState(_)) => {
+                    ctrl.force_suspend(SuspendHow::PowerOff)?;
+                    return Ok(ShutdownDelivery::Suspended);
+                }
+            }
+        }
+        self.pm.press_power_button();
+        Ok(ShutdownDelivery::ButtonPressed)
+    }
+
+    fn poweroff_deadline(&self, _started: Instant) -> Option<Instant> {
+        self.ctrl.as_ref()?.run.shutdown_deadline()
     }
 
     fn halt(&self) -> io::Result<()> {
-        self.0.stop_for_signal(SuspendHow::Halt)
+        match &self.ctrl {
+            Some(ctrl) => ctrl.force_suspend(SuspendHow::Halt),
+            None => self.fallback.halt(),
+        }
     }
 }
 

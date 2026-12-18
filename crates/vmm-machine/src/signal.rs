@@ -5,9 +5,8 @@
 //! The shutdown watchdog: the SIGTERM escalation, and the clock every
 //! teardown is held to.
 //!
-//! The static, the `extern "C"` handler that writes it, and the poller
-//! that reads it live together: a `static` cannot be split across a
-//! crate boundary, and a signal handler cannot capture.
+//! The handler only publishes atomic flags. The watchdog delivers
+//! requests and owns escalation outside the signal context.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,13 +19,16 @@ use slog::{error, info, warn, Logger};
 use vmm_core::hdl::{SuspendHow, VmmHdl};
 use vmm_core::machine::Machine;
 
-/// Atomic flag set by the SIGTERM signal handler.
-static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+/// One latch for SIGTERM and control shutdown. Also inhibits re-exec.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Consumed by the watchdog. The separate reboot veto stays set.
+static POWEROFF_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// How often the poller reads the flag the handler writes.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How long the guest gets to act on the stop request.
+/// How long an immediate suspend gets to reach teardown.
 const GRACEFUL_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long the hard stop gets before the process is ended.
@@ -60,6 +62,17 @@ const WEDGED_EXIT: i32 = 4;
 /// down would hand a stuck lease the whole process.
 static TEARDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The result of one attempt to deliver a host shutdown request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownDelivery {
+    /// The controller is paused or busy. Retry on the next poll.
+    Deferred,
+    /// A later operator request may raise a fresh ACPI event.
+    ButtonPressed,
+    /// A VM suspend has latched. Only teardown or escalation remains.
+    Suspended,
+}
+
 /// How a shutdown reaches the VM.
 ///
 /// Indirected through a trait so the escalation is testable without a
@@ -67,8 +80,13 @@ static TEARDOWN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 /// through it. Only the control plane knows whether an operator has
 /// the VM paused.
 pub trait GuestStop: Send + Sync + 'static {
-    /// Ask the guest to power off.
-    fn request_poweroff(&self) -> io::Result<()>;
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery>;
+
+    /// When to force a halt. ACPI guests can wait for the operator
+    /// indefinitely, or acquire a deadline from a later socket request.
+    fn poweroff_deadline(&self, started: Instant) -> Option<Instant> {
+        Some(started + GRACEFUL_BUDGET)
+    }
 
     /// Stop the VM whether the guest agreed or not.
     fn halt(&self) -> io::Result<()>;
@@ -95,10 +113,10 @@ impl HdlStop {
 }
 
 impl GuestStop for HdlStop {
-    fn request_poweroff(&self) -> io::Result<()> {
+    fn request_poweroff(&self) -> io::Result<ShutdownDelivery> {
         self.0
             .suspend(SuspendHow::PowerOff, SUSPEND_SOURCE_VMM)
-            .map(drop)
+            .map(|_| ShutdownDelivery::Suspended)
     }
 
     fn halt(&self) -> io::Result<()> {
@@ -108,11 +126,18 @@ impl GuestStop for HdlStop {
     }
 }
 
-/// Signal handler for SIGTERM. It only sets the atomic flag. The
-/// shutdown runs in the poller thread, because a handler may call only
-/// async-signal-safe functions.
 extern "C" fn sigterm_handler(_sig: libc::c_int) {
-    SIGTERM_RECEIVED.store(true, Ordering::Relaxed);
+    request_shutdown();
+}
+
+/// Signal-safe publication shared by SIGTERM and socket shutdown.
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    POWEROFF_PENDING.store(true, Ordering::Release);
+}
+
+fn take_poweroff_request() -> bool {
+    POWEROFF_PENDING.swap(false, Ordering::Acquire)
 }
 
 /// Give the running teardown a deadline the escalation holds it to.
@@ -144,18 +169,9 @@ fn teardown_deadline() -> Option<Instant> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Borrow the flag the handler writes.
-///
-/// A caller that must re-read the flag at a later decision point takes
-/// the borrow. A caller that only needs the value now calls
-/// [`sigterm_received`].
-pub fn sigterm_flag() -> &'static AtomicBool {
-    &SIGTERM_RECEIVED
-}
-
-/// Whether the SIGTERM handler has fired.
-pub fn sigterm_received() -> bool {
-    SIGTERM_RECEIVED.load(Ordering::Relaxed)
+/// Whether SIGTERM or a control request has asked for shutdown.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
 }
 
 /// Which shutdown the VMM reached first.
@@ -173,14 +189,14 @@ enum Shutdown {
 /// the guest it would ask to stop has stopped.
 fn wait_for_shutdown(
     wait: &impl Fn(Duration),
-    signalled: &impl Fn() -> bool,
+    take_request: &impl Fn() -> bool,
     deadline_of: &impl Fn() -> Option<Instant>,
 ) -> Shutdown {
     loop {
         if let Some(deadline) = deadline_of() {
             return Shutdown::Teardown(deadline);
         }
-        if signalled() {
+        if take_request() {
             return Shutdown::Signal;
         }
         wait(POLL_INTERVAL);
@@ -196,54 +212,76 @@ fn watchdog(
     vm: &dyn GuestStop,
     wait: impl Fn(Duration),
     now: impl Fn() -> Instant,
-    signalled: impl Fn() -> bool,
+    take_request: impl Fn() -> bool,
     deadline_of: impl Fn() -> Option<Instant>,
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    match wait_for_shutdown(&wait, &signalled, &deadline_of) {
+    match wait_for_shutdown(&wait, &take_request, &deadline_of) {
         // The guest has stopped already, so it is asked for nothing.
         Shutdown::Teardown(deadline) => {
             watch_teardown(&wait, &now, &deadline_of, deadline, give_up, log)
         }
         Shutdown::Signal => {
-            info!(log, "SIGTERM received, stopping the guest");
-            shutdown_sequence(vm, wait, now, deadline_of, give_up, log)
+            info!(log, "host requested guest shutdown");
+            shutdown_sequence(
+                vm,
+                wait,
+                now,
+                take_request,
+                deadline_of,
+                give_up,
+                log,
+            )
         }
     }
 }
 
-/// Run one SIGTERM shutdown to its end.
-///
-/// Each wait is only reached while the VMM is still alive: a VM that
-/// stopped ends the event loop, `main` returns, and the process exit
-/// takes this thread with it. So reaching a later step means the step
-/// before it did not work.
+/// A new press can wake a guest that cleared the first event during
+/// boot. Neither a retry nor a new press restarts the shutdown clock.
 fn shutdown_sequence(
     vm: &dyn GuestStop,
     wait: impl Fn(Duration),
     now: impl Fn() -> Instant,
+    take_request: impl Fn() -> bool,
     deadline_of: impl Fn() -> Option<Instant>,
     give_up: impl FnOnce(),
     log: &Logger,
 ) {
-    // The first step is a suspend, not an ACPI power button: the
-    // kernel turns VM_SUSPEND_POWEROFF straight into a suspend exit on
-    // every vCPU, so the guest is not asked and gets no flush window.
-    // The wait that follows is for the run loop to see the exit and
-    // for teardown to take over, not for the guest to answer.
-    if let Err(e) = vm.request_poweroff() {
-        warn!(log, "the stop request did not reach the VM"; "error" => %e);
-    }
-    let mut armed = wait_for_teardown(&wait, &deadline_of, GRACEFUL_BUDGET);
+    use ShutdownDelivery::{Deferred, Suspended};
+    let started = now();
+    let mut delivery = Some(Deferred);
+    let mut armed = wait_for_teardown(
+        &wait,
+        &now,
+        &deadline_of,
+        || vm.poweroff_deadline(started),
+        || {
+            let requested = take_request();
+            if delivery == Some(Suspended)
+                || (!requested && delivery != Some(Deferred))
+            {
+                return;
+            }
+            delivery = match vm.request_poweroff() {
+                Ok(result) => Some(result),
+                Err(e) => {
+                    warn!(log, "the stop request did not reach the VM"; "error" => %e);
+                    None
+                }
+            };
+        },
+    );
 
     if armed.is_none() {
         warn!(log, "the guest did not stop in time; halting it";
-            "waited_secs" => GRACEFUL_BUDGET.as_secs());
+            "waited_secs" => now().saturating_duration_since(started).as_secs());
         if let Err(e) = vm.halt() {
             warn!(log, "the halt did not reach the VM"; "error" => %e);
         }
-        armed = wait_for_teardown(&wait, &deadline_of, HARD_BUDGET);
+        let hard = now() + HARD_BUDGET;
+        armed =
+            wait_for_teardown(&wait, &now, &deadline_of, || Some(hard), || {});
     }
 
     match armed {
@@ -254,26 +292,27 @@ fn shutdown_sequence(
     }
 }
 
-/// Wait for `budget`, stopping early once teardown arms its clock.
-///
-/// The wait is sliced so that a teardown starting near the end of a
-/// budget is watched, and not cut off by the step that follows it.
+/// Give an armed teardown priority over a simultaneous halt deadline.
+/// Check again each poll since an operator can add a timeout later.
 fn wait_for_teardown(
     wait: &impl Fn(Duration),
+    now: &impl Fn() -> Instant,
     deadline_of: &impl Fn() -> Option<Instant>,
-    budget: Duration,
+    force_at: impl Fn() -> Option<Instant>,
+    mut poll: impl FnMut(),
 ) -> Option<Instant> {
-    let mut left = budget;
     loop {
         if let Some(deadline) = deadline_of() {
             return Some(deadline);
         }
-        if left.is_zero() {
+        let slice = force_at().map_or(POLL_INTERVAL, |end| {
+            end.saturating_duration_since(now()).min(POLL_INTERVAL)
+        });
+        if slice.is_zero() {
             return None;
         }
-        let slice = left.min(POLL_INTERVAL);
+        poll();
         wait(slice);
-        left -= slice;
     }
 }
 
@@ -378,24 +417,39 @@ pub fn install_sigterm_handler(machine: &Machine, log: &Logger) {
     )
 }
 
+// illumos signal(3C) sets SA_RESETHAND. A second SIGTERM would then
+// kill the VMM while the guest is flushing or teardown is running.
+fn install_stop_handler() -> io::Result<()> {
+    // SAFETY: sigaction is a C record whose spare fields can be zeroed.
+    // The handler has the one-argument ABI and only stores atomic flags.
+    // sigemptyset initializes the mask before the kernel reads it.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction =
+            sigterm_handler as *const () as libc::sighandler_t;
+        // A shutdown request can reach any thread. Restart eligible
+        // blocking calls while the watchdog handles the request.
+        action.sa_flags = libc::SA_RESTART;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut())
+                != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// The same install over a caller-supplied stop.
 pub fn install_sigterm_handler_with(stop: Arc<dyn GuestStop>, log: &Logger) {
     let log_sig = log.clone();
-    // SAFETY: the handler only stores an atomic, which is
-    // async-signal-safe, and the cast is the one `signal` takes.
-    let installed = unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            sigterm_handler as *const () as libc::sighandler_t,
-        )
-    };
-    if installed == libc::SIG_ERR {
+    if let Err(e) = install_stop_handler() {
         // SIGTERM keeps its default action, so `vmadm stop` kills the
         // VMM outright: no teardown, no device halt, and the instance
         // is left to autodestruct.
         error!(log, "SIGTERM handler not installed; a stop will kill the \
             VMM with no teardown";
-            "error" => %io::Error::last_os_error());
+            "error" => %e);
     }
     thread::Builder::new()
         .name("shutdown-watchdog".into())
@@ -404,7 +458,7 @@ pub fn install_sigterm_handler_with(stop: Arc<dyn GuestStop>, log: &Logger) {
                 stop.as_ref(),
                 vmm_core::thread::sleep,
                 Instant::now,
-                sigterm_received,
+                take_poweroff_request,
                 teardown_deadline,
                 terminal_exit,
                 &log_sig,

@@ -744,9 +744,9 @@ There are 23 commands (`bin/rshyve/src/control/protocol.rs`); see
 - `pause` and `resume` quiesce the devices with a 5 s budget. On
   timeout, the devices resume, the state goes back to running, and the
   error names the stuck devices.
-- `shutdown`, `reset` and `stop` are `VM_SUSPEND_POWEROFF`,
-  `VM_SUSPEND_RESET` and `VM_SUSPEND_HALT`. They do not stop the devices
-  first.
+- `shutdown` requests an [ACPI shutdown](platform.md#stopping-a-vm)
+  on a running guest. During shutdown, `reset` is refused and `stop`
+  still requests an immediate halt.
 
 ## Live migration (rshyve)
 
@@ -966,12 +966,11 @@ These parse and have no effect:
 
 ## Known caveats
 
-**SIGTERM stops the VM without asking the guest.** Both binaries turn
-SIGTERM into `VM_SUSPEND_POWEROFF`, which stops every vCPU at once. The
-guest gets no ACPI power-button event and cannot flush its caches. If
-the VM does not stop in time, the VMM halts it. C bhyve sends an ACPI
-power-button event instead. To shut a guest down cleanly, power it off
-from inside the guest.
+**SIGTERM depends on the guest and VM state.** A running rshyve guest
+gets an [ACPI power-button event](platform.md#stopping-a-vm).
+An operator pause defers delivery until resume. A guest that ignores
+the button can keep running until `vmadm` or the operator intervenes.
+Firehyve requests immediate poweroff without a guest flush window.
 
 **Live migration is experimental, and its stream has no authentication
 and no encryption** (OSF-1). Guest RAM, all vCPU registers and MSRs, and

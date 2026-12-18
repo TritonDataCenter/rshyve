@@ -71,15 +71,15 @@ pub use pci::{
 };
 pub use pm::{
     mem_hotplug_window, register_platform, register_pm_devices,
-    setup_timers_and_pm, start_mem_hotplug, Gpe0, HotplugOpts,
-    HotplugRegisters, TimerAndPmDevices,
+    setup_timers_and_pm, start_mem_hotplug, HotplugOpts, HotplugRegisters,
+    TimerAndPmDevices,
 };
 pub use registry::{
     DeviceRegistry, RegisteredDevice, RegistryError, SlotState,
 };
 pub use signal::{
-    exit_wedged, install_sigterm_handler, sigterm_flag, sigterm_received,
-    terminate_wedged, SUSPEND_SOURCE_VMM,
+    exit_wedged, install_sigterm_handler, shutdown_requested, terminate_wedged,
+    SUSPEND_SOURCE_VMM,
 };
 pub use teardown::{
     registry_named_devices, run_fleet_event_loop, RunOutcome, VcpuThreads,

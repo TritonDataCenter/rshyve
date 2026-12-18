@@ -359,9 +359,8 @@ fn connect_migration_socket(
 struct ControlSocket {
     /// The listener. Dropping it stops the accept loop.
     listener: Option<control::ControlListener>,
-    /// How SIGTERM stops the VM. `None` without a control socket,
-    /// which is the only kind of VM that cannot be paused.
-    stop: Option<Arc<dyn vmm_machine::signal::GuestStop>>,
+    /// Coordinates shutdown with operator pauses and migration.
+    ctrl: Option<Arc<control::VmController>>,
 }
 
 /// Optionally spawn the control socket listener thread.
@@ -397,13 +396,16 @@ fn spawn_control_socket(
         migration,
         log.clone(),
     );
-    let stop = control::sigterm_stop(Arc::clone(&ctrl));
-    let listener = control::spawn_control_thread(sock_path, ctrl, log.clone())?;
+    let listener = control::spawn_control_thread(
+        sock_path,
+        Arc::clone(&ctrl),
+        log.clone(),
+    )?;
     info!(log, "control socket listening";
         "path" => listener.path().display().to_string());
     Ok(ControlSocket {
         listener: Some(listener),
-        stop: Some(stop),
+        ctrl: Some(ctrl),
     })
 }
 
@@ -598,8 +600,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     let (fwcfg, acpi_tables) = vmm_machine::setup_fwcfg_and_acpi(
         &machine,
         &vm_opts,
-        num_cpus,
-        mem_size,
+        vmm_devices::acpi::PowerButton::Fixed,
         bootorder::build_bootorder(&cli.pci_slot)?,
         tpm_acpi.clone(),
         log,
@@ -825,8 +826,10 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     // Phase 13: Signal handling. The control-plane stop is preferred
     // because only it knows whether the VM is parked on the kernel's
     // pause, where a suspend alone is never seen.
-    let stop = control_socket.stop.clone().unwrap_or_else(|| {
-        Arc::new(vmm_machine::signal::HdlStop::new(machine.hdl().clone()))
+    let stop = Arc::new(control::AcpiStop {
+        pm: Arc::clone(&timer_pm_devs.acpi_pm),
+        ctrl: control_socket.ctrl.clone(),
+        fallback: vmm_machine::signal::HdlStop::new(machine.hdl().clone()),
     });
     vmm_machine::signal::install_sigterm_handler_with(stop, log);
 
@@ -930,13 +933,7 @@ fn main() -> ExitCode {
             outcome: RunOutcome::Reboot,
             hotplug_specs,
             ..
-        }) => reexec_for_reboot(
-            &exe,
-            &args,
-            &hotplug_specs,
-            vmm_machine::sigterm_flag(),
-            &log,
-        ),
+        }) => reexec_for_reboot(&exe, &args, &hotplug_specs, &log),
         Ok(RunResult { outcome, .. }) => {
             vmm_machine::entry::exit_code(outcome, &log)
         }
