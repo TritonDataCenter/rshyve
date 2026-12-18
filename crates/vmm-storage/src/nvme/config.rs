@@ -4,6 +4,8 @@
 
 //! What a controller shows the guest, chosen per device.
 
+use vmm_devices::blkdev::{MAX_DISCARD_RANGES, MAX_DISCARD_RANGE_BYTES};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LbaSize {
     /// LBADS 9. What the file backend has always shown.
@@ -80,6 +82,33 @@ impl Default for NvmeConfig {
             msi_policy: MsiPolicy::PerBatch,
             deallocation: Deallocation::Disabled,
             hints: None,
+        }
+    }
+}
+
+/// NVM Command Set section 3.3.3.1. DMRL counts ranges, while DMRSL
+/// and DMSL count logical blocks in the namespace's current format.
+#[derive(Clone, Copy)]
+pub(super) struct DsmLimits {
+    pub ranges: u8,
+    pub blocks_per_range: u32,
+}
+
+impl DsmLimits {
+    pub fn blocks_per_command(self) -> u64 {
+        u64::from(self.ranges) * u64::from(self.blocks_per_range)
+    }
+}
+
+impl NvmeConfig {
+    pub(super) fn dsm_limits(self) -> Option<DsmLimits> {
+        match self.deallocation {
+            Deallocation::Discard => Some(DsmLimits {
+                ranges: MAX_DISCARD_RANGES,
+                blocks_per_range: MAX_DISCARD_RANGE_BYTES
+                    / self.lba_size.bytes(),
+            }),
+            Deallocation::Disabled | Deallocation::Zeroing => None,
         }
     }
 }

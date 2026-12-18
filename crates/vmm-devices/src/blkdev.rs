@@ -26,6 +26,11 @@ pub use backing::BackingDisk;
 use discard::DiscardMode;
 pub use range::ByteRange;
 
+/// Maximum discard work per command on a file or zvol. Eight ranges
+/// of 8 MiB fit in the virtio device's 64 MiB admission budget.
+pub const MAX_DISCARD_RANGES: u8 = 8;
+pub const MAX_DISCARD_RANGE_BYTES: u32 = 8 << 20;
+
 /// Access policy shared by file and zvol devices.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DiskOptions {

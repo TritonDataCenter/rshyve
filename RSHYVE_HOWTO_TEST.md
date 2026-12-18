@@ -267,7 +267,18 @@ Boot once per archive in that order, retaining all six scratch disks.
 After each stage require `NVB_END`, a zero guest return code and the
 expected VMM digest. Save the output directory for each boot. Inspect
 `run.log` and `dmesg.log` for errors. Slots 8 through 11 must report
-nonzero discard limits and both controls must report zero.
+an 8 MiB discard limit (8388608 bytes) and both controls must report
+zero. On Linux with NVMe command-set Identify support, also check
+`queue/max_discard_segments` under each active disk in `/sys/class/block`.
+Expect eight segments. The NVMe controller page (Identify CNS 06h, CSI
+0) reports DMRL 8, DMRSL 16384 and DMSL 131072 for a 512-byte LBA.
+For 4096-byte LBAs expect 8, 2048 and 16384. Run the controller tests
+to check the exact boundary and rejection of the entire command if
+any range exceeds the limit.
+
+```sh
+cargo test --locked -p vmm_storage --lib nvme::tests::zeroing
+```
 
 1. The fill stage uses ext4 with discard disabled, writes and verifies a
    256 MiB fio file with CRC32C, and records SHA-256 for two other files
@@ -309,3 +320,27 @@ cargo test --locked -p vmm_virtio --lib discard_in_flight -- --ignored
 
 After saving results, remove the test zone, private clone and scratch
 storage. Check that no test VM or zone remains.
+
+## Measure foreground I/O during discard
+
+Use the isolated TRIM fixture above with fresh, unmounted scratch zvols
+in slots 8 and 9. This test overwrites their contents. Use four vCPUs
+and run each disk separately with the zone CPU cap set to 200 and 300.
+Check the effective cap and the running VMM digest for each boot.
+
+- Prewrite the first 128 MiB. Run fio there with direct io_uring, one
+  job at depth 16, 4 KiB random I/O and 70% reads. Keep the seed fixed.
+- Compare foreground alone with eight background writers on the same
+  disk. Give each writer a separate 8 MiB region starting at 256 MiB.
+  Each writes 8 KiB at its own start every 4 ms. Compare writes alone,
+  writes followed by an 8 KiB discard, and writes followed by an 8 MiB
+  discard. The larger range is sparse. Both cases free the same amount
+  of freshly written data. Count completed cycles to check the load.
+- Run the workloads in both orders. Record per-run IOPS, read and write
+  p99 completion latencies, and zone CPU from the change in user and
+  system CPU time over each steady interval. Check fio errors and
+  verify a checksum outside both regions before accepting results.
+
+The write-only control isolates the added cost of discard. These
+measurements include guest scheduling and backend work. They cannot
+attribute a latency change to admission accounting alone.

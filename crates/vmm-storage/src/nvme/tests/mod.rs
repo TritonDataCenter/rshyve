@@ -464,7 +464,7 @@ struct ManualBackend(Arc<Manual>);
 
 impl AsyncBackend for ManualBackend {
     fn capacity(&self) -> u64 {
-        BACKING_BLOCKS * 512
+        self.0.disk.lock().expect("disk").len() as u64
     }
 
     fn queue_depth(&self) -> u16 {

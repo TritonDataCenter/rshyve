@@ -256,3 +256,108 @@ fn reset_drains_an_admitted_discard() {
     });
     assert_eq!(h.csts() & CSTS_RDY, 0);
 }
+
+#[test]
+fn nvm_identify_reports_all_three_discard_limits_in_namespace_blocks() {
+    for (lba_size, blocks) in
+        [(LbaSize::B512, 16384u32), (LbaSize::B4096, 2048)]
+    {
+        let (mut h, _) = setup(NvmeConfig {
+            lba_size,
+            deallocation: Deallocation::Discard,
+            hints: None,
+            ..E512
+        });
+        let identify = Sqe {
+            opcode: ADMIN_OPC_IDENTIFY,
+            cdw10: 6,
+            prp1: LIST,
+            ..Sqe::default()
+        };
+        h.fill(LIST, PAGE_SIZE, 0xaa);
+        assert_eq!(h.admin(identify).status(), Status::SUCCESS);
+        let mut expected = vec![0; PAGE_SIZE];
+        expected[3] = 8;
+        expected[4..8].copy_from_slice(&blocks.to_le_bytes());
+        expected[8..16].copy_from_slice(&(8 * u64::from(blocks)).to_le_bytes());
+        assert_eq!(h.read_guest(LIST, PAGE_SIZE), expected);
+        let bad = Sqe {
+            opcode: ADMIN_OPC_IDENTIFY,
+            cdw10: 6,
+            cdw11: 2 << 24,
+            prp1: LIST,
+            ..Sqe::default()
+        };
+        assert_eq!(
+            h.admin(bad).status(),
+            Status::of(SC_INVALID_FIELD | SC_DNR)
+        );
+    }
+}
+
+#[test]
+fn discard_limits_do_not_enable_other_stores() {
+    for deallocation in [Deallocation::Disabled, Deallocation::Zeroing] {
+        let (mut h, _) = setup(NvmeConfig {
+            deallocation,
+            ..E512
+        });
+        let page = namespace::identify(&mut h, 6);
+        assert!(page.iter().all(|byte| *byte == 0));
+    }
+    let (h, manual) = setup(E512);
+    put_ranges(&h, &[(0, 1); 9]);
+    submit_on(&h, 1, SQ1, &mut 0, dsm(9, true), 1);
+    assert_eq!(manual.take()[0].ranges().len(), 9);
+}
+
+#[test]
+fn oversized_dsm_never_submits_a_valid_prefix() {
+    for (lba_size, blocks) in [(LbaSize::B512, 16384), (LbaSize::B4096, 2048)] {
+        let manual = Manual::durable(IO_QDEPTH);
+        *manual.disk.lock().unwrap() = vec![0; 64 << 20];
+        let mut h = Harness::manual_with(
+            &manual,
+            NvmeConfig {
+                lba_size,
+                deallocation: Deallocation::Discard,
+                hints: None,
+                ..E512
+            },
+        );
+        h.enable();
+        h.create_io_queues(1, IO_QDEPTH, SQ1, CQ1);
+        let mut tail = 0;
+        for (i, (ranges, ad)) in [
+            (&[(0, 1); 9][..], true),
+            (&[(0, 1), (1, blocks + 1)][..], true),
+            (&[(0, 0); 9][..], true),
+            (&[(0, blocks + 1)][..], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put_ranges(&h, ranges);
+            submit_on(
+                &h,
+                1,
+                SQ1,
+                &mut tail,
+                dsm(ranges.len(), ad),
+                i as u16 + 1,
+            );
+            assert!(manual.submitted_queues().is_empty());
+            assert_eq!(
+                h.wait_cqe(CQ1, i as u16, true).status(),
+                Status::of(0x183 | SC_DNR)
+            );
+        }
+        let ranges: [_; 8] =
+            std::array::from_fn(|i| (i as u64 * u64::from(blocks), blocks));
+        put_ranges(&h, &ranges);
+        submit_on(&h, 1, SQ1, &mut tail, dsm(8, true), 5);
+        let req = manual.take().pop().expect("64 MiB DSM");
+        assert_eq!(req.ranges().len(), 8);
+        assert_eq!(req.ranges()[7].end(), 64 << 20);
+    }
+}

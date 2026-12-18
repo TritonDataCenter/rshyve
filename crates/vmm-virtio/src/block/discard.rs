@@ -21,7 +21,9 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use vmm_core::mem::PhysMap;
-use vmm_devices::blkdev::ByteRange;
+use vmm_devices::blkdev::{
+    ByteRange, MAX_DISCARD_RANGES, MAX_DISCARD_RANGE_BYTES,
+};
 
 use super::DiskLimits;
 use crate::bits;
@@ -32,11 +34,12 @@ pub(super) const SEG_SIZE: usize = 16;
 
 /// Segments accepted in one request of either kind. Published as
 /// `max_discard_seg` and `max_write_zeroes_seg`.
-pub(super) const MAX_SEG: u32 = 8;
+pub(super) const MAX_SEG: u32 = MAX_DISCARD_RANGES as u32;
 
 /// Eight ranges of 8 MiB fit in the device's 64 MiB admission budget.
 /// The same limit applies to DISCARD and WRITE_ZEROES.
-pub(super) const MAX_RANGE_SECTORS: u32 = 16 * 1024;
+pub(super) const MAX_RANGE_SECTORS: u32 =
+    MAX_DISCARD_RANGE_BYTES / bits::SECTOR_SIZE as u32;
 
 /// The only flag defined for WRITE_ZEROES. It is not legal on DISCARD.
 const FLAG_UNMAP: u32 = 1 << 0;

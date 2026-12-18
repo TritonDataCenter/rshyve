@@ -419,10 +419,16 @@ impl NvmeController {
                 ranges,
             })
         };
-        if cmd.cdw11 & DSM_AD == 0 {
+        let deallocate = cmd.cdw11 & DSM_AD != 0;
+        let limits = self.config.dsm_limits();
+        if !deallocate && limits.is_none() {
             return done(Vec::new());
         }
+        // NR is zero-based. DMRL counts every descriptor, even empty ones.
         let count = (cmd.cdw10 & 0xff) as usize + 1;
+        if limits.is_some_and(|limit| count > usize::from(limit.ranges)) {
+            return Err(SC_COMMAND_SIZE_LIMIT_EXCEEDED | SC_DNR);
+        }
         let mut list = vec![0u8; count * DSM_RANGE_BYTES];
         let len = list.len();
         if prp::copy_from_prp(mem, cmd.prp1, cmd.prp2, len, &mut list).is_err()
@@ -434,11 +440,16 @@ impl NvmeController {
         let (whole, _) = list.as_chunks::<DSM_RANGE_BYTES>();
         for r in whole {
             let nlb = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            let slba =
-                u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
-            if nlb == 0 {
+            // DMSL is exactly DMRL times DMRSL. Checking the count and
+            // each length bounds the total even when ranges overlap.
+            if limits.is_some_and(|limit| nlb > limit.blocks_per_range) {
+                return Err(SC_COMMAND_SIZE_LIMIT_EXCEEDED | SC_DNR);
+            }
+            if !deallocate || nlb == 0 {
                 continue;
             }
+            let slba =
+                u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
             ranges.push(
                 ByteRange::from_blocks(
                     slba,

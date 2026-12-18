@@ -43,7 +43,9 @@ for slot in {8..13}; do
         [[ $limit == 0 ]]
         continue
     fi
-    (( limit > 0 ))
+    segments=$(cat "$sys/queue/max_discard_segments")
+    echo "$pci $disk max_discard_segments=$segments"
+    [[ $limit == 8388608 && $segments == 8 ]]
     if [[ $mode == fill-empty-trim-scratch ]]; then
         signatures=$(wipefs --noheadings --output TYPE "$disk")
         [[ -z $signatures ]]

@@ -211,7 +211,7 @@ impl NvmeController {
         });
         let (status, cdw0) = match opcode {
             ADMIN_OPC_IDENTIFY => {
-                self.admin_identify(st, mem, nsid, prp1, prp2, cdw10)
+                self.admin_identify(st, mem, nsid, prp1, prp2, cdw10, cdw11)
             }
             ADMIN_OPC_CREATE_IO_CQ => {
                 self.admin_create_io_cq(st, prp1, cdw10, cdw11)
@@ -275,8 +275,7 @@ impl NvmeController {
         (SC_SUCCESS, 0)
     }
 
-    /// Identify command: a namespace, the controller, the active
-    /// namespace list, or a namespace's descriptor list.
+    /// Identify a namespace, controller, or namespace list.
     fn admin_identify(
         &self,
         st: &NvmeState,
@@ -285,9 +284,10 @@ impl NvmeController {
         prp1: u64,
         prp2: u64,
         cdw10: u32,
+        cdw11: u32,
     ) -> (u16, u32) {
         let cns = (cdw10 & 0xFF) as u8;
-        let list;
+        let mut list;
         let data: &[u8] = match cns {
             IDENTIFY_CNS_NAMESPACE => {
                 if nsid != NSID_ONLY {
@@ -296,6 +296,19 @@ impl NvmeController {
                 &st.ns_ident
             }
             IDENTIFY_CNS_CONTROLLER => &st.ctrl_ident,
+            IDENTIFY_CNS_CS_CONTROLLER if (cdw11 >> 24) as u8 == CSI_NVM => {
+                list = [0; IDENT_CTRL_SIZE];
+                if let Some(limits) = self.config.dsm_limits() {
+                    list[3] = limits.ranges;
+                    list[4..8].copy_from_slice(
+                        &limits.blocks_per_range.to_le_bytes(),
+                    );
+                    list[8..16].copy_from_slice(
+                        &limits.blocks_per_command().to_le_bytes(),
+                    );
+                }
+                &list
+            }
             IDENTIFY_CNS_ACTIVE_NS_LIST => {
                 if nsid >= NSID_RESERVED_MIN {
                     return (SC_INVALID_NS | SC_DNR, 0);

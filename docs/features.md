@@ -306,7 +306,8 @@ namespace has 512-byte logical blocks and a volatile write cache.
   guest memory directly with `preadv`/`pwritev`.
 - MDTS 9 (2 MiB). Up to 15 I/O queue pairs of up to 4096 entries.
 - Admin commands: Identify (CNS 0 and 1, the active namespace list and
-  the namespace descriptor list, CNS 2 and 3), Create and Delete I/O SQ
+  the namespace descriptor list, CNS 2 and 3, and the NVM controller
+  page, CNS 6 with CSI 0), Create and Delete I/O SQ
   and CQ, Get and Set Features, Abort (always "not found"), and Get Log
   Page for Error Information (zeros), SMART (a temperature of 300 K and
   100% spare) and Firmware Slot. Other log pages return Invalid Log
@@ -315,6 +316,10 @@ namespace has 512-byte logical blocks and a volatile write cache.
 - READ, WRITE and FLUSH are supported. On SmartOS a writable ZFS file
   or raw zvol with unmap support also offers Dataset Management deallocate
   (`ONCS=0x04`). The controller makes no readback promise (`DLFEAT=0`).
+  For these disks CNS 6 reports eight ranges of up to 8 MiB each and
+  64 MiB per command. The controller rejects an oversized command with
+  Command Size Limit Exceeded before submitting any range. These limits
+  apply per command, independently of the number of active workers.
   With `nodelete`, `ro` or an unsupported store, `ONCS=0`. Only MantaBlock
   with engine zeroing offers both deallocate and Write Zeroes
   (`ONCS=0x0c`, `DLFEAT=0x09`). There is no Compare.
