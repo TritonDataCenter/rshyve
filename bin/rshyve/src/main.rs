@@ -574,6 +574,15 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
     let cpu_profile =
         vmm_migrate::cpu_profile::CpuProfile::new(cpu_baseline, cpuid.as_ref());
     let max_cpus = vm_opts.max_cpus;
+    let vcpu_home = match cli.vcpu_locality.as_deref() {
+        Some(mode) => vmm_machine::locality::choose(
+            mode,
+            machine.physmap(),
+            max_cpus,
+            log,
+        )?,
+        None => None,
+    };
 
     // Phase 2: Initialize chipset and kernel-emulated devices
     let chipset_devs = vmm_machine::init_chipset(&machine, log)?;
@@ -739,6 +748,7 @@ fn run(cli: Cli, log: &Logger) -> anyhow::Result<RunResult> {
         num_cpus,
         api_version,
         hyperv.clone().map(|hv| hv as Arc<dyn MsrHandler>),
+        vcpu_home,
         log,
     )
     .context("failed to start the boot vCPU threads")?;

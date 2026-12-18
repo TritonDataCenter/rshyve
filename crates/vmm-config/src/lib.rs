@@ -365,6 +365,10 @@ pub struct Cli {
     #[arg(long)]
     pub x2apic: bool,
 
+    /// SmartOS rshyve experimental vCPU placement (observe, mem, or lgroup ID).
+    #[arg(long)]
+    pub vcpu_locality: Option<String>,
+
     /// Enable Microsoft Hyper-V enlightenments (Tier 1: CPUID
     /// identification, hypercall stub, reference TSC, VP_INDEX,
     /// reset and crash MSRs). Required for good Windows guest

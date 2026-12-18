@@ -170,6 +170,7 @@ pub struct VcpuThreadCtx {
     pub hdl: Arc<VmmHdl>,
     pub api_version: u32,
     pub msr_handler: Option<Arc<dyn MsrHandler>>,
+    pub vcpu_home: Option<i32>,
 }
 
 impl VcpuThreadCtx {
@@ -177,6 +178,7 @@ impl VcpuThreadCtx {
         machine: &vmm_core::machine::Machine,
         api_version: u32,
         msr_handler: Option<Arc<dyn MsrHandler>>,
+        vcpu_home: Option<i32>,
     ) -> Self {
         Self {
             bus_pio: Arc::clone(machine.bus_pio()),
@@ -184,6 +186,7 @@ impl VcpuThreadCtx {
             hdl: Arc::clone(machine.hdl()),
             api_version,
             msr_handler,
+            vcpu_home,
         }
     }
 }
@@ -247,6 +250,8 @@ pub fn spawn_one(
     let vmm_hdl = Arc::clone(&ctx.hdl);
     let api_version = ctx.api_version;
     let msr_handler = ctx.msr_handler.clone();
+    #[cfg(target_os = "illumos")]
+    let home = ctx.vcpu_home;
     let thread_vcpu = Vcpu::new_for_thread(vcpu_id, Arc::clone(&ctx.hdl));
 
     thread::Builder::new()
@@ -257,6 +262,10 @@ pub fn spawn_one(
                     debug!(vcpu_log, "vCPU thread released before entry");
                     return;
                 }
+            }
+            #[cfg(target_os = "illumos")]
+            if let Some(id) = home {
+                crate::locality::prefer(id, &vcpu_log);
             }
             vcpu_run_loop(
                 &thread_vcpu,

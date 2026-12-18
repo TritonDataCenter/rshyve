@@ -47,6 +47,7 @@ These are the flags that the zone brand's `boot.c` builds.
 | `--control-socket <PATH>` | Unix socket for [control commands](#control-socket-commands) |
 | `--migrate-listen <ADDR>` | Start as a migration destination. `host:port` binds TCP and accepts one connection, with no address check. A path that starts with `/` or ends in `.sock` is a Unix socket that the VMM connects to |
 | `--no-track-dirty` | Turn off dirty-page tracking. It is on otherwise, and migration needs it |
+| `--vcpu-locality <MODE>` | Experimental SmartOS rshyve placement. Omit for normal scheduling. See [vCPU locality](#vcpu-locality). |
 | `--x2apic` | Experimental, off by default. Advertise x2APIC to the guest on SmartOS VMM interface 21 or newer. The guest selects the mode. Use the same setting on v16 migration peers. |
 | `--invpcid` | Experimental, off by default. Require INVPCID on each SmartOS rshyve vCPU, including hot-add. Refuses unsupported hosts. Use the same option at both ends of migration (v16 or newer). |
 | `--cpu-baseline <PROFILE>` | CPU feature mask: `host` (default) or `native`, `avx2` or `no-avx512`, `sse42` or `sse4.2` or `westmere` |
@@ -304,7 +305,7 @@ stop an unmodified brand from starting the binary.
 | `-l com2` | COM2 is always present, transmit only, copied to stdout. A `com2` backend is logged and ignored. There is no metadata agent |
 | `-s <slot>,<driver>` | `virtio-blk` (and `virtio-blk-pci`), `virtio-net-viona`, `virtio-rnd`, `virtio-console`, `virtio-fs` and `virtio-vsock` attach. `hostbridge` and `lpc` name what the chipset already made. `fbuf` and `xhci` are logged and not attached. `nvme`, `ahci-*`, `passthru` and unknown drivers are refused |
 | `-s ...,bootindex=N` | Refused. A direct boot has no firmware boot order |
-| `--migrate-listen`, `--control-socket`, `--invpcid`, `--x2apic` | Refused |
+| `--migrate-listen`, `--control-socket`, `--invpcid`, `--x2apic`, `--vcpu-locality` | Refused |
 | `--vtpm`, `--vtpm-state-dir`, `--hyperv`, `--tsc-freq-hz` | Refused |
 | `--mdata-nics`, `--mdata-resolvers`, `--mdata-ssh-keys`, `--mdata-root-pw` | Refused. `--mdata-root-pw-file` is accepted and ignored |
 | `--hotplug` | Accepted for CPU and memory hot-add, with the same `-c maxcpus=` and `-o hotplug.*` options. There is no PCI hot-add: the device set is fixed at boot. The commands arrive on the vsock `CONTROL` verb, so the VM also needs a `-s <slot>,virtio-vsock,<path>,cid=<n>` device |
@@ -411,3 +412,19 @@ samples are omitted. Existing `vcpus` exit counts cover returns to userspace.
 Kernel exits include events handled internally. Take two samples in the
 same VM and divide each difference by the elapsed time. The migration
 counter includes first entry and forced resets of the last CPU.
+
+### vCPU locality
+
+`--vcpu-locality observe` logs the home lgroups of guest RAM sampled every
+2 MiB at startup. `mem` also gives each vCPU thread a weak preference for
+the group containing a strict majority of samples, provided its CPU count
+in the caller's processor set covers all configured slots. Otherwise the
+scheduler chooses freely. A numeric lgroup ID requests a specific group
+and fails startup if there are too few visible CPUs. Thread-level affinity
+errors are logged and leave scheduling to the OS.
+
+This hint applies to boot and hot-added vCPUs. Device workers keep their
+normal scheduling. Placement is local to each host and computed once
+per start. RAM stays where the kernel put it. Compare `observe` with
+`mem` on the same workload, recording throughput, p99 and the change in
+kernel migrations per second. Use `plgrp PID` to verify actual homes.

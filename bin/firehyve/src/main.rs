@@ -118,6 +118,10 @@ fn build_info() -> vmm_machine::build_info::BuildInfo {
 /// logged, because a refusal means an unmodified brand can never start
 /// this binary. An option that changes guest behaviour is still refused.
 fn validate_cli(cli: &Cli, log: &slog::Logger) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cli.vcpu_locality.is_none(),
+        "--vcpu-locality requires SmartOS rshyve"
+    );
     anyhow::ensure!(!cli.x2apic, "--x2apic requires SmartOS rshyve");
     anyhow::ensure!(!cli.invpcid, "--invpcid requires SmartOS rshyve");
     anyhow::ensure!(
@@ -570,6 +574,7 @@ fn run(
         &machine,
         num_cpus,
         build.api_version,
+        None,
         None,
         log,
     )

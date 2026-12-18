@@ -197,6 +197,7 @@ pub fn spawn_vcpu_fleet(
     num_cpus: u32,
     api_version: u32,
     msr_handler: Option<Arc<dyn MsrHandler>>,
+    vcpu_home: Option<i32>,
     log: &Logger,
 ) -> io::Result<VcpuFleet> {
     info!(log, "starting vCPU threads");
@@ -205,7 +206,12 @@ pub fn spawn_vcpu_fleet(
         .map(|_| Arc::new(VcpuMetrics::new()))
         .collect();
 
-    let ctx = VcpuThreadCtx::from_machine(machine, api_version, msr_handler);
+    let ctx = VcpuThreadCtx::from_machine(
+        machine,
+        api_version,
+        msr_handler,
+        vcpu_home,
+    );
     let (sender, events) = mpsc::channel();
     let threads = VcpuThreads::new();
 
