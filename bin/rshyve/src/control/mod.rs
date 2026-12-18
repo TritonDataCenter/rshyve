@@ -42,6 +42,7 @@ mod dispatch;
 mod handover;
 mod import_status;
 mod listener;
+mod metrics;
 mod migrate;
 mod protocol;
 mod reap;

@@ -33,64 +33,6 @@ pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// It still holds its slot until then.
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn render_metrics(
-    uptime: u64,
-    cpus: &[(u32, Arc<vmm_core::metrics::VcpuMetrics>)],
-    prometheus: bool,
-    sample: impl Fn(i32) -> Option<Vec<(&'static str, u64)>>,
-) -> String {
-    use std::fmt::Write;
-    let mut out = format!("# HELP vmm_uptime_seconds VMM uptime\n# TYPE vmm_uptime_seconds gauge\nvmm_uptime_seconds {uptime}\n");
-    let mut vcpus = Vec::new();
-    let mut kernel = std::collections::BTreeMap::new();
-    for (id, metrics) in cpus {
-        let stats = sample(*id as i32);
-        if prometheus {
-            out.push_str(&metrics.to_prometheus(*id as i32));
-            for (name, value) in stats.into_iter().flatten() {
-                writeln!(
-                    out,
-                    "vmm_kernel_vcpu_{name}_total{{vcpu=\"{id}\"}} {value}"
-                )
-                .unwrap();
-            }
-        } else {
-            vcpus.push(metrics.to_json(*id as i32));
-            if let Some(stats) = stats {
-                kernel.insert(
-                    *id,
-                    stats
-                        .into_iter()
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                );
-            }
-        }
-    }
-    if prometheus {
-        return out;
-    }
-    format!(
-        r#"{{"success":true,"uptime_secs":{},"vcpus":[{}],"kernel":{}}}"#,
-        uptime,
-        vcpus.join(","),
-        serde_json::to_string(&kernel).unwrap()
-    )
-}
-
-#[test]
-fn metrics_preserve_sparse_ids_and_omit_failed_samples() {
-    let cpus = [(0, Arc::default()), (4, Arc::default())];
-    let read = |id| (id == 4).then(|| vec![("exits", 27)]);
-    let json: serde_json::Value =
-        serde_json::from_str(&render_metrics(3, &cpus, false, read)).unwrap();
-    assert_eq!(json["kernel"]["4"]["exits"], 27);
-    assert!(json["kernel"].get("0").is_none());
-    assert_eq!(json["vcpus"][1]["vcpu"], 4);
-    let text = render_metrics(3, &cpus, true, read);
-    assert!(text.contains("vmm_kernel_vcpu_exits_total{vcpu=\"4\"} 27"));
-    assert_eq!(text.matches("vmm_kernel_").count(), 1);
-}
-
 /// A running control listener.
 ///
 /// Holding this keeps the accept loop alive, and dropping it closes it.
@@ -387,45 +329,14 @@ fn handle_connection(
             Ok(cmd) => {
                 info!(log, "control command"; "command" => cmd.name());
 
-                // The metrics commands answer with raw text, not a
-                // serialized `Response`.
-                let raw = match &cmd {
-                    Command::Metrics | Command::MetricsPrometheus => {
-                        let mut cpus: Vec<_> = ctrl
-                            .vcpu_metrics
-                            .iter()
-                            .cloned()
-                            .enumerate()
-                            .map(|(i, v)| (i as u32, v))
-                            .collect();
-                        if let Some(slots) = &ctrl.hotplug.cpu {
-                            cpus.extend(slots.added_metrics());
-                        }
-                        Some(render_metrics(
-                            ctrl.start_time.elapsed().as_secs(),
-                            &cpus,
-                            matches!(cmd, Command::MetricsPrometheus),
-                            |id| {
-                                #[cfg(not(target_os = "freebsd"))]
-                                {
-                                    ctrl.hdl.kernel_counters(id).ok()
-                                }
-                                #[cfg(target_os = "freebsd")]
-                                {
-                                    let _ = id;
-                                    None
-                                }
-                            },
-                        ))
+                let mut out = match cmd {
+                    Command::Metrics => {
+                        super::metrics::response(ctrl, false, log)?
                     }
-                    _ => None,
-                };
-
-                let mut out = if let Some(raw) = raw {
-                    raw.into_bytes()
-                } else {
-                    let response = dispatch(ctrl, cmd);
-                    serde_json::to_vec(&response)?
+                    Command::MetricsPrometheus => {
+                        super::metrics::response(ctrl, true, log)?
+                    }
+                    other => serde_json::to_vec(&dispatch(ctrl, other))?,
                 };
                 out.push(b'\n');
                 write_response(stream, &out, WRITE_TIMEOUT)?;

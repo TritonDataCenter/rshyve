@@ -411,7 +411,9 @@ hot-added CPUs. The JSON field `kernel` maps decimal vCPU IDs to counters.
 Prometheus uses `vmm_kernel_vcpu_<name>_total{vcpu="0"}`. Names are
 `exits`, `migrations`, `invvpid_done`, `invvpid_saved`, `ipi_sent`,
 `ipi_received`, `hlt`, `rdmsr` and `wrmsr`. Missing counters or failed
-samples are omitted. Existing `vcpus` exit counts cover returns to userspace.
+samples are omitted. A failed kernel read emits a warning limited to
+one per minute per process. Only a complete descriptor lookup is cached,
+and each request reads fresh values. Existing `vcpus` exit counts cover returns to userspace.
 Kernel exits include events handled internally. Take two samples in the
 same VM and divide each difference by the elapsed time. The migration
 counter includes first entry and forced resets of the last CPU.
