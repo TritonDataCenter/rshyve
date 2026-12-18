@@ -38,7 +38,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use vmm_core::cpuid::CpuBaseline;
 use vmm_core::hdl::VmmHdl;
 use vmm_core::mem::MemCtx;
 use vmm_devices::lifecycle::{
@@ -52,7 +51,7 @@ use crate::codec::{
     ProtocolSelect, PAGE_BATCH_FLAG_ZSTD,
 };
 use crate::converge::Precopy;
-use crate::cpu;
+use crate::cpu_profile::CpuProfile;
 use crate::cutover::{Cutover, Gated};
 use crate::late::Owners;
 use crate::limits::{BATCH_SIZE, MAX_SERIALIZED_BYTES, ZSTD_LEVEL};
@@ -140,7 +139,7 @@ pub type HypervExportFn =
 pub struct SourceConfig {
     pub num_cpus: u32,
     pub mem_size: u64,
-    pub cpu_baseline: CpuBaseline,
+    pub cpu_profile: CpuProfile,
     /// Every device that carries migration state. The destination
     /// compares topology before it accepts a page.
     pub devices: Vec<DeviceIdentity>,
@@ -419,7 +418,7 @@ fn run_inner<S: Transport>(
             mem_size: config.mem_size,
             devices,
             platform,
-            cpu_features: Some(cpu::local_features(config.cpu_baseline)),
+            cpu_features: Some(config.cpu_profile.for_peer(&sel.protocol)?),
             xsave: xsave.clone(),
             wall_clock_ns: Some(crate::clock::now_ns()?),
             hyperv: Some(config.hyperv),

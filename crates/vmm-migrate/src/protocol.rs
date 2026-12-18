@@ -10,6 +10,9 @@
 
 /// Protocol identifier for the RON migration format.
 ///
+/// v16 compares the CPUID table programmed into the guest. Older
+/// peers compare masked physical hosts and cannot verify VMX controls.
+///
 /// v15 carries the shadow doorbell pages a driver gave an NVMe
 /// controller. A build before it takes no Doorbell Buffer Config, and
 /// would resume the guest waiting for doorbell writes its driver no
@@ -72,7 +75,8 @@
 /// v4 named the store under each NVMe namespace. v3 carried held NVMe
 /// completions and the namespace shape. v2 carried the CQ
 /// interrupt-enable bit. v1 put device identity on the wire.
-pub const PROTOCOL_RON: &str = "vmm-migrate-ron/15";
+pub const PROTOCOL_RON: &str = "vmm-migrate-ron/16";
+pub const PROTOCOL_RON_V16: &str = "vmm-migrate-ron/16";
 
 /// The version that added an NVMe controller's shadow doorbells. A
 /// literal, so a later bump of [`PROTOCOL_RON`] does not move it.
@@ -111,8 +115,9 @@ pub const PROTOCOL_RON_V7: &str = "vmm-migrate-ron/7";
 pub const PROTOCOL_RON_V6: &str = "vmm-migrate-ron/6";
 
 /// What a source offers, newest first.
-pub const SOURCE_OFFER: [&str; 9] = [
+pub const SOURCE_OFFER: [&str; 10] = [
     PROTOCOL_RON,
+    PROTOCOL_RON_V15,
     PROTOCOL_RON_V14,
     PROTOCOL_RON_V13,
     PROTOCOL_RON_V12,
@@ -483,7 +488,7 @@ mod tests {
     fn an_nvme_disk_moves_only_on_v15() {
         let with = devices(&["virtio-net", NVME_KIND]);
         assert_eq!(protocol_blocker(PROTOCOL_RON, &with, &[]), None);
-        assert_eq!(PROTOCOL_RON, PROTOCOL_RON_V15);
+        assert_eq!(protocol_blocker(PROTOCOL_RON_V15, &with, &[]), None);
         for old in [PROTOCOL_RON_V14, PROTOCOL_RON_V13, PROTOCOL_RON_V6] {
             let why = protocol_blocker(old, &with, &[]).expect(old);
             assert!(why.contains(NVME_KIND), "{why}");

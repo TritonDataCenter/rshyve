@@ -361,7 +361,7 @@ pub(super) fn migrate_source(
     let config = vmm_migrate::source::SourceConfig {
         num_cpus: ctrl.num_cpus,
         mem_size: ctrl.mem_size as u64,
-        cpu_baseline: ctrl.cpu_baseline,
+        cpu_profile: ctrl.cpu_profile,
         devices: ctrl.migrate_identities(),
         platform: crate::platform::identities(&ctrl.registry),
         deadlines: vmm_migrate::wire::Deadlines::default(),
@@ -703,7 +703,7 @@ pub(super) fn migrate_dest(
     let config = vmm_migrate::destination::DestConfig {
         num_cpus: ctrl.num_cpus,
         mem_size: ctrl.mem_size as u64,
-        cpu_baseline: ctrl.cpu_baseline,
+        cpu_profile: ctrl.cpu_profile,
         devices: ctrl.migrate_identities(),
         platform: crate::platform::identities(&ctrl.registry),
         deadlines: vmm_migrate::wire::Deadlines::default(),

@@ -18,7 +18,7 @@ use vmm_core::cpuid::{query_masked_features, CpuBaseline};
 /// Contains the key CPUID leaf values that affect guest instruction
 /// compatibility. The destination must support all features the source
 /// exposes to the guest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuFeatures {
     /// CPUID leaf 1 ECX (SSE3, SSE4.1, SSE4.2, AVX, FMA, etc.)
     pub leaf1_ecx: u32,
@@ -34,7 +34,7 @@ pub struct CpuFeatures {
     pub xcr0: u32,
 }
 
-/// What this host exposes to a guest under `baseline`.
+/// Masked physical host features used by legacy peers and snapshots.
 pub fn local_features(baseline: CpuBaseline) -> CpuFeatures {
     let (leaf1_ecx, leaf1_edx, leaf7_ebx, leaf7_ecx, leaf7_edx, xcr0) =
         query_masked_features(baseline);

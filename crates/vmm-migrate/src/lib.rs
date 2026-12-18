@@ -12,6 +12,7 @@ pub mod clock;
 pub mod codec;
 pub mod connect;
 mod converge;
+pub mod cpu_profile;
 pub mod cutover;
 pub mod destination;
 pub mod gate;

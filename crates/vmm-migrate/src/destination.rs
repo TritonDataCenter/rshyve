@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use vmm_core::cpuid::CpuBaseline;
+use crate::cpu_profile::CpuProfile;
 use vmm_core::hdl::VmmHdl;
 use vmm_core::mem::MemCtx;
 use vmm_devices::lifecycle::{
@@ -72,7 +72,7 @@ pub type HypervRestoreFn = Box<dyn Fn(&HypervMigrateState) -> bool + Send>;
 pub struct DestConfig {
     pub num_cpus: u32,
     pub mem_size: u64,
-    pub cpu_baseline: CpuBaseline,
+    pub cpu_profile: CpuProfile,
     /// Every local device that carries migration state. The payload's
     /// identity set must equal this.
     pub devices: Vec<DeviceIdentity>,
@@ -164,6 +164,13 @@ fn run_inner<S: Transport>(
         chan.send(&Message::Error(err.clone()))?;
         return Err(err);
     }
+    let features = match config.cpu_profile.for_peer(protocol) {
+        Ok(features) => features,
+        Err(err) => {
+            chan.send(&Message::Error(err.clone()))?;
+            return Err(err);
+        }
+    };
     let gate = hooks.gate.as_ref();
     chan.send_uncommitted(
         gate,
@@ -176,7 +183,9 @@ fn run_inner<S: Transport>(
     let checked = XsaveLayout::local(hdl)
         .map_err(MigrateError::from)
         .and_then(|local| {
-            check_preamble(&preamble, config, &local, log)?;
+            check_preamble(
+                &preamble, config, &local, &features, protocol, log,
+            )?;
             check_enlightenments(&preamble, config.hyperv, cpu::host_is_amd())?;
             let skew = check_clock(&preamble, protocol, log)?;
             Ok((local, skew))
@@ -292,6 +301,8 @@ fn check_preamble(
     preamble: &MigrationPreamble,
     config: &DestConfig,
     local_xsave: &XsaveLayout,
+    features: &cpu::CpuFeatures,
+    protocol: &str,
     log: &slog::Logger,
 ) -> Result<(), MigrateError> {
     // Both sides report their boot topology, so CPUs or memory that the
@@ -322,7 +333,8 @@ fn check_preamble(
     xsave_plan(preamble, local_xsave)
         .check()
         .map_err(MigrateError::PreambleMismatch)?;
-    let gap = cpu::missing(src, &cpu::local_features(config.cpu_baseline));
+    crate::cpu_profile::check_controls(src, features, protocol)?;
+    let gap = cpu::missing(src, features);
     if gap.is_empty() {
         slog::info!(log, "CPU feature check passed");
         return Ok(());

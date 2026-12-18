@@ -12,7 +12,9 @@ One driver serves both transports: a Unix socket inside a bhyve zone,
 where `/dev/poll` is unavailable and the GZ agent bridges to the peer,
 and a TCP socket elsewhere.
 
-The protocol identifier is `vmm-migrate-ron/15`. v15 adds the two
+The protocol identifier is `vmm-migrate-ron/16`. v16 checks guest CPU features.
+
+v15 adds the two
 pages a driver gives an NVMe controller with Doorbell Buffer Config,
 its shadow doorbells. A driver that has named them stops writing most
 doorbell registers, and a build before v15 takes no such command and
@@ -36,7 +38,7 @@ zstd or as LZ4, and v10 with or without the wall clock, under one
 version string. So to a v8 to v10 peer the source sends the VRAM in
 both forms, and from one the destination takes either form and no wall
 clock. v11 was never released: the virtio-gpu work (PR #15) held it
-before v12, and moved to v13. A source offers v15, v14, v13, v12, v10,
+before v12, and moved to v13. A source offers v16, v15, v14, v13, v12, v10,
 v9, v8, v7 and v6, and a destination takes the newest it reads. Each end then
 checks that the chosen version carries everything this VM has, and
 refuses an older peer at the protocol choice, before the pause. v10
@@ -334,11 +336,13 @@ the two differ only where a host spells the path otherwise.
 
 ## CPU Feature Compatibility
 
-The destination compares the whole effective guest CPUID contract:
+On v16, the destination compares these programmed guest features when both backends use explicit CPUID tables.
 CPUID leaf 1 ECX and EDX, leaf 7 subleaf 0 EBX, ECX and EDX, and the
-XCR0 component mask. Both ends report what they expose to a guest after
-their own `--cpu-baseline` mask, because that is what the guest saw and
-what it will see.
+low 32 bits of the XCR0 component mask. INVPCID and x2APIC must match
+in both directions, even with the mismatch override. A backend without
+a CPUID table uses its masked host features. Older protocols retain the
+masked host comparison. Guests configured with either optional control
+require v16 at both ends.
 
 A destination missing any bit the source exposes is refused. The guest
 may already have executed such an instruction and would take #UD in
