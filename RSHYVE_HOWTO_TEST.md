@@ -311,8 +311,10 @@ on **each** active backing store. Guest `fstrim` counts include space
 that was already free. Snapshots can retain blocks and reservations
 can hide changes in pool availability. Use fresh disks without either.
 
-For the in-flight virtio pause and reset checks, use a writable ZFS
-directory as `TMPDIR` on illumos and require two passing tests.
+The in-flight virtio pause and reset tests require the illumos ZFS
+file discard path. CI checks that both names appear in the illumos
+test inventory via `tools/test-parity.expected`. To run them, set
+`TMPDIR` to a writable ZFS directory on illumos and require two passes.
 
 ```sh
 cargo test --locked -p vmm_virtio --lib discard_in_flight -- --ignored
