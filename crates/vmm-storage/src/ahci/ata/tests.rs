@@ -51,12 +51,22 @@ fn get(c: &AhciCtrl, addr: u64, len: usize) -> Vec<u8> {
     data
 }
 fn submit(c: &AhciCtrl, op: u8, count: u16, write: bool, prds: &[(u64, u32)]) {
+    issue(c, op, 0, count, write, prds);
+}
+fn issue(
+    c: &AhciCtrl,
+    op: u8,
+    feature: u8,
+    count: u16,
+    write: bool,
+    prds: &[(u64, u32)],
+) {
     let mut hdr = [0; 32];
     hdr[0] = 5 | if write { 64 } else { 0 };
     hdr[2] = prds.len() as u8;
     hdr[8..16].copy_from_slice(&CT.to_le_bytes());
     let mut table = vec![0; 128 + 16 * prds.len()];
-    table[0..3].copy_from_slice(&[0x27, 0x80, op]);
+    table[0..4].copy_from_slice(&[0x27, 0x80, op, feature]);
     table[7] = 0x40;
     table[12..14].copy_from_slice(&count.to_le_bytes());
     for (entry, (addr, len)) in
@@ -152,4 +162,36 @@ fn reset_revokes_dma_and_holds_new_commands_until_the_worker_returns() {
     submit(&c, 0x20, 1, false, &[(DATA, 512)]);
     assert_eq!(wait(&c), TFD_OK);
     assert_eq!(get(&c, DATA, 512), [0xab; 512]);
+}
+
+#[test]
+fn durable_flush_preserves_a_paused_write_until_resume() {
+    let (c, file) = controller(false);
+    c.pause();
+    put(&c, DATA, &[0xa5; 512]);
+    submit(&c, 0x35, 1, true, &[(DATA, 512)]);
+    c.flush_backing(FlushIntent::Durable).unwrap();
+    assert!(c.is_quiesced());
+    assert_eq!(c.read_dword(AHCI_OFFSET + PX_CI), 1);
+    assert_eq!(*c.completion_count.lock().unwrap(), 0);
+    assert_eq!(&std::fs::read(file.path()).unwrap()[..512], &[0; 512]);
+
+    c.resume();
+    assert_eq!(wait(&c), TFD_OK);
+    assert_eq!(c.read_dword(AHCI_OFFSET + PX_CI), 0);
+    assert_eq!(*c.completion_count.lock().unwrap(), 1);
+    assert_eq!(&std::fs::read(file.path()).unwrap()[..512], &[0xa5; 512]);
+}
+
+#[test]
+fn identify_tracks_cache_changes_after_set_features_completes() {
+    let (c, _file) = controller(false);
+    for (feature, enabled) in [(0x82, false), (0x02, true)] {
+        issue(&c, ATA_SETFEATURES, feature, 0, false, &[]);
+        assert_eq!(wait(&c), TFD_OK);
+        submit(&c, ATA_ATA_IDENTIFY, 0, false, &[(DATA, 512)]);
+        assert_eq!(wait(&c), TFD_OK);
+        assert_ne!(get(&c, DATA + 82 * 2, 1)[0] & 0x20, 0);
+        assert_eq!(get(&c, DATA + 85 * 2, 1)[0] & 0x20 != 0, enabled);
+    }
 }
