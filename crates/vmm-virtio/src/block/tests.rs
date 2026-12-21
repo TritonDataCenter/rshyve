@@ -89,6 +89,7 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
     let device: Arc<dyn Lifecycle> = Arc::new(VirtioBlock {
         capacity: 0,
         sector_size: 512,
+        physical_exp: 0,
         read_only: true,
         can_discard: false,
         num_queues: 0,
@@ -564,6 +565,32 @@ fn cfg_read_blk_size() {
     // blk_size at offset 0x14
     let val = blk.cfg_read(0x14, 4);
     assert_eq!(val, 512);
+}
+
+/// VirtIO 1.3 sec 5.2.4: `physical_block_exp` is at 0x18, and only
+/// VIRTIO_BLK_F_TOPOLOGY makes it valid.
+#[test]
+fn a_physical_block_size_reaches_the_guest() {
+    for (logical, physical, exp) in [
+        (512, None, 0),
+        (512, Some(512), 0),
+        (512, Some(4096), 3),
+        (4096, Some(65536), 4),
+    ] {
+        let file = tempfile::tempfile().expect("create tempfile");
+        file.set_len(1 << 20).expect("set file length");
+        let opts = VirtioBlockOpts {
+            sector_size: logical,
+            physical_size: physical,
+            ..Default::default()
+        };
+        let blk = VirtioBlock::new(file, &opts, Arc::new(PhysMap::new()), 1)
+            .expect("create VirtioBlock");
+        let offered = blk.device_features() & bits::VIRTIO_BLK_F_TOPOLOGY != 0;
+        assert_eq!(offered, exp != 0, "{logical}/{physical:?}");
+        assert_eq!(blk.cfg_read(0x18, 1), exp, "{logical}/{physical:?}");
+        assert_eq!(blk.cfg_read(0x14, 4), logical);
+    }
 }
 
 #[test]

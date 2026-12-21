@@ -100,7 +100,11 @@ struct VirtioBlkReqHdr {
 #[derive(Debug, Clone)]
 pub struct VirtioBlockOpts {
     pub disk: DiskOptions,
+    /// The logical block size.
     pub sector_size: u32,
+    /// The physical block size, a power of two and at least the logical
+    /// one. `None` tells the guest nothing about it.
+    pub physical_size: Option<u32>,
     /// Number of virtqueues. `None` means "caller decides" (typically
     /// `min(num_vcpus, 4)`). Capped at 8: a zvol has one SPA sync
     /// pipeline, so more queues add worker threads and no throughput.
@@ -115,6 +119,7 @@ impl Default for VirtioBlockOpts {
         Self {
             disk: DiskOptions::default(),
             sector_size: 512,
+            physical_size: None,
             num_queues: None,
             serial: None,
         }
@@ -165,6 +170,8 @@ impl Taken<'_> {
 pub struct VirtioBlock {
     capacity: u64,
     sector_size: u32,
+    /// Logical blocks per physical block, as a power of two.
+    physical_exp: u8,
     read_only: bool,
     can_discard: bool,
     num_queues: u16,
@@ -392,6 +399,11 @@ impl VirtioBlock {
         Ok(Self {
             capacity,
             sector_size: opts.sector_size,
+            physical_exp: opts
+                .physical_size
+                .and_then(|p| p.checked_div(opts.sector_size))
+                .and_then(u32::checked_ilog2)
+                .map_or(0, |exp| exp as u8),
             read_only,
             can_discard: limits.can_discard,
             num_queues,
@@ -819,6 +831,9 @@ impl VirtioDevice for VirtioBlock {
         if self.sector_size != 512 {
             f |= bits::VIRTIO_BLK_F_BLK_SIZE;
         }
+        if self.physical_exp != 0 {
+            f |= bits::VIRTIO_BLK_F_TOPOLOGY;
+        }
         if !self.read_only {
             f |= bits::VIRTIO_BLK_F_WRITE_ZEROES;
             if self.can_discard {
@@ -847,6 +862,9 @@ impl VirtioDevice for VirtioBlock {
         config[0x0C..0x10].copy_from_slice(&SEG_MAX.to_le_bytes());
         // blk_size
         config[0x14..0x18].copy_from_slice(&self.sector_size.to_le_bytes());
+        // topology: physical_block_exp. The first logical block is
+        // aligned, and a zero I/O size gives the guest no hint.
+        config[0x18] = self.physical_exp;
         config[0x22..0x24].copy_from_slice(&self.num_queues.to_le_bytes());
         // DISCARD and WRITE_ZEROES limits (VirtIO 1.3 sec 5.2.4). Linux
         // reads a zero here as "no limit" (drivers/block/virtio_blk.c),

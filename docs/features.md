@@ -255,17 +255,18 @@ firehyve -c 2 -m 512M \
 ### virtio-blk (both)
 
 ```
--s <slot>,virtio-blk,<path>[,ro][,nodelete][,sectorsize=N][,num-queues=N][,ser=<id>|,serial=<id>]
+-s <slot>,virtio-blk,<path>[,ro][,nodelete][,sectorsize=L[/P]][,num-queues=N][,ser=<id>|,serial=<id>]
 ```
 
 - Defaults: writable, 512-byte logical blocks, and one queue per vCPU,
   at most 4.
-- `sectorsize=N`: a power of two from 512 to 65536. It sets the logical
-  block size that the guest sees (`VIRTIO_BLK_F_BLK_SIZE`). Capacity is
-  always in 512-byte sectors.
+- `sectorsize=L[/P]`: powers of two from 512 to 65536, P not less than L.
+  L is the logical block size that the guest sees
+  (`VIRTIO_BLK_F_BLK_SIZE`). A P larger than L is the physical block size
+  (`VIRTIO_BLK_F_TOPOLOGY`). Capacity is always in 512-byte sectors. Any
+  other value is refused, as C bhyve refuses it.
 - `num-queues=N`: 1 to 8. More than one queue offers `VIRTIO_BLK_F_MQ`.
-- An out-of-range or unparsable `sectorsize` or `num-queues` is ignored
-  with no message.
+- An out-of-range or unparsable `num-queues` is ignored with no message.
 - `ro`: the file is opened read-only, `VIRTIO_BLK_F_RO` is set, a write
   gets an I/O error, and neither DISCARD nor WRITE_ZEROES is offered.
 - Writable disks offer WRITE_ZEROES, which always writes zeros. On SmartOS,

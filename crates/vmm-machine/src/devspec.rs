@@ -86,12 +86,16 @@ fn disk_option(opts: &mut DiskOptions, opt: &str) -> bool {
 }
 
 /// Parse a virtio-blk config:
-/// `path[,nodelete][,ro][,sectorsize=N][,num-queues=N][,ser=S|,serial=S]`.
+/// `path[,nodelete][,ro][,sectorsize=L[/P]][,num-queues=N][,ser=S|,serial=S]`.
 ///
 /// Unknown options are ignored so an older binary still boots a config
-/// written for a newer one. A path cannot contain a comma, so the split
-/// is unambiguous.
-pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
+/// written for a newer one. A `sectorsize` this cannot give the guest is
+/// refused, as C bhyve refuses it: the guest would find its partition
+/// table on a disk with other sectors than the ones it was written for.
+/// A path cannot contain a comma, so the split is unambiguous.
+pub fn parse_blk_config(
+    config: &str,
+) -> anyhow::Result<(&str, VirtioBlockOpts)> {
     let mut opts = VirtioBlockOpts::default();
     let mut path = config;
     // C bhyve's virtio-blk reads `serial=` before `ser=`.
@@ -105,11 +109,8 @@ pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
             }
             match opt {
                 s if s.starts_with("sectorsize=") => {
-                    if let Ok(sz) = s["sectorsize=".len()..].parse::<u32>() {
-                        if sz.is_power_of_two() && (512..=65536).contains(&sz) {
-                            opts.sector_size = sz;
-                        }
-                    }
+                    (opts.sector_size, opts.physical_size) =
+                        parse_sector_size(&s["sectorsize=".len()..])?;
                 }
                 s if s.starts_with("num-queues=") => {
                     if let Ok(n) = s["num-queues=".len()..].parse::<u16>() {
@@ -130,7 +131,31 @@ pub fn parse_blk_config(config: &str) -> (&str, VirtioBlockOpts) {
     }
     opts.serial = opts.serial.or(ser);
 
-    (path, opts)
+    Ok((path, opts))
+}
+
+/// `<logical>[/<physical>]`, C bhyve's `sectorsize=` value.
+fn parse_sector_size(value: &str) -> anyhow::Result<(u32, Option<u32>)> {
+    let size = |text: &str| {
+        text.parse::<u32>()
+            .ok()
+            .filter(|n| n.is_power_of_two() && (512..=65536).contains(n))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "sectorsize '{value}': '{text}' is not a power of two \
+                     from 512 to 65536"
+                )
+            })
+    };
+    let Some((logical, physical)) = value.split_once('/') else {
+        return Ok((size(value)?, None));
+    };
+    let (logical, physical) = (size(logical)?, size(physical)?);
+    anyhow::ensure!(
+        physical >= logical,
+        "sectorsize '{value}': the physical size is less than the logical one"
+    );
+    Ok((logical, Some(physical)))
 }
 
 /// What a viona config asks for.
@@ -530,7 +555,8 @@ mod tests {
 
     #[test]
     fn blk_config_path_only() {
-        let (path, opts) = parse_blk_config("/dev/zvol/rdsk/tank/disk0");
+        let (path, opts) =
+            parse_blk_config("/dev/zvol/rdsk/tank/disk0").expect("a path");
         assert_eq!(path, "/dev/zvol/rdsk/tank/disk0");
         assert!(!opts.disk.read_only);
         assert_eq!(opts.sector_size, 512);
@@ -541,7 +567,8 @@ mod tests {
     fn blk_config_options() {
         let (path, opts) = parse_blk_config(
             "/tmp/d.img,ro,nodelete,sectorsize=4096,num-queues=2",
-        );
+        )
+        .expect("a valid config");
         assert_eq!(path, "/tmp/d.img");
         assert!(opts.disk.read_only);
         assert!(opts.disk.nodelete);
@@ -553,26 +580,58 @@ mod tests {
     /// wins wherever it stands.
     #[test]
     fn blk_config_takes_a_serial() {
-        let (_, opts) = parse_blk_config("/d.img");
+        let (_, opts) = parse_blk_config("/d.img").expect("valid");
         assert_eq!(opts.serial, None);
-        let (path, opts) = parse_blk_config("/d.img,ser=disk0,ro");
+        let (path, opts) =
+            parse_blk_config("/d.img,ser=disk0,ro").expect("valid");
         assert_eq!(path, "/d.img");
         assert!(opts.disk.read_only);
         assert_eq!(opts.serial.as_deref(), Some("disk0"));
-        let (_, opts) = parse_blk_config("/d.img,serial=a,ser=b");
+        let (_, opts) =
+            parse_blk_config("/d.img,serial=a,ser=b").expect("valid");
         assert_eq!(opts.serial.as_deref(), Some("a"));
-        let (_, opts) = parse_blk_config("/d.img,ser=b,serial=a");
+        let (_, opts) =
+            parse_blk_config("/d.img,ser=b,serial=a").expect("valid");
         assert_eq!(opts.serial.as_deref(), Some("a"));
     }
 
     #[test]
     fn blk_config_rejects_out_of_range_values() {
-        // Values outside the accepted range leave the defaults in place
-        // rather than handing a bad geometry to the guest.
-        let (_, opts) =
-            parse_blk_config("/tmp/d.img,sectorsize=777,num-queues=99");
-        assert_eq!(opts.sector_size, 512);
+        let (_, opts) = parse_blk_config("/tmp/d.img,num-queues=99")
+            .expect("a count out of range is passed over");
         assert_eq!(opts.num_queues, None);
+        for bad in [
+            "",
+            "x",
+            "0",
+            "256",
+            "777",
+            "131072",
+            "512/",
+            "/4096",
+            "512/x",
+            "512/777",
+            "4096/512",
+            "512/4096/4096",
+        ] {
+            let config = format!("/tmp/d.img,sectorsize={bad}");
+            assert!(parse_blk_config(&config).is_err(), "{bad}");
+        }
+    }
+
+    /// The form vmadm passes for a disk whose physical blocks are larger
+    /// than its logical ones.
+    #[test]
+    fn blk_config_takes_a_physical_sector_size() {
+        let sizes = |value: &str| {
+            let config = format!("/d.img,sectorsize={value},ro");
+            let (_, opts) = parse_blk_config(&config).expect("a valid size");
+            assert!(opts.disk.read_only);
+            (opts.sector_size, opts.physical_size)
+        };
+        assert_eq!(sizes("512/4096"), (512, Some(4096)));
+        assert_eq!(sizes("4096/4096"), (4096, Some(4096)));
+        assert_eq!(sizes("4096"), (4096, None));
     }
 
     #[test]
