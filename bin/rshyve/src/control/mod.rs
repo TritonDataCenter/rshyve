@@ -156,7 +156,8 @@ impl VmRunState {
 
 /// Shared VM state, readable from any thread without locking.
 pub struct VmController {
-    run: run_state::RunControl,
+    /// Shared with the thread that bounds a pause release.
+    run: Arc<run_state::RunControl>,
     hdl: Arc<VmmHdl>,
     /// The pause `Command::Pause` and a migration take.
     ///
@@ -252,10 +253,10 @@ impl VmController {
         let name = vm_name.to_string();
         let pause_gate = hotplug.pause_gate(&hdl);
         Arc::new(Self {
-            run: run_state::RunControl::with_topology(
+            run: Arc::new(run_state::RunControl::with_topology(
                 VmRunState::Running,
                 hotplug.topology(),
-            ),
+            )),
             hdl,
             pause_gate,
             physmap,
@@ -530,10 +531,14 @@ impl VmController {
     }
 
     fn retry_release(&self) {
+        let run = Arc::clone(&self.run);
         reap::reap(
             reap::CADENCE,
-            || self.run.must_reap(),
-            || self.force_suspend(SuspendHow::Halt),
+            reap::Pause {
+                must_reap: || self.run.must_reap(),
+                release: || self.force_suspend(SuspendHow::Halt),
+                still_held: move || run.try_must_reap(),
+            },
             |stuck| self.release_stuck.store(stuck, Ordering::Release),
             vmm_machine::terminate_wedged,
             &self.log,

@@ -271,8 +271,9 @@ it and the VM stays `stopping`:
 {"success":true,"state":"stopping",...,"release_stuck":true}
 ```
 
-The field goes as soon as the pause is given back. If releases keep
-failing for 5 minutes, the VMM logs why and ends itself the way the
+The field goes as soon as the pause is given back. If the pause is still
+held 5 minutes after the first of these tries began, one that hangs
+included, the VMM logs why and ends itself the way the
 SIGTERM watchdog does, so the zone's restart policy and the instance's
 autodestruct clean up.
 

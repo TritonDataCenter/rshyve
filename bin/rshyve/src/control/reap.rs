@@ -4,6 +4,7 @@
 
 //! Retrying a pause release that nobody else will retry.
 
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +16,8 @@ pub(super) struct Cadence {
     pub(super) fast_tries: u32,
     pub(super) fast: Duration,
     pub(super) slow: Duration,
-    /// How long releases may keep failing before the process ends.
+    /// How long the pause may stay held, from the first try on, before
+    /// the process ends.
     pub(super) give_up_after: Duration,
 }
 
@@ -35,10 +37,23 @@ const RELEASE_GIVE_UP: Duration = Duration::from_secs(300);
 /// How often a wait between retries looks for a release made elsewhere.
 const REAP_POLL: Duration = Duration::from_millis(250);
 
+/// How long the deadline waits for a lock on the pause to come free. A
+/// stop that is about to succeed holds it for less, and a release hung
+/// in its ioctl holds it for good.
+const BUSY_GRACE: Duration = Duration::from_secs(2);
+const BUSY_POLL: Duration = Duration::from_millis(20);
+
 type GiveUp = Box<dyn FnOnce() + Send>;
+/// Whether the pause is still held, or `None` while its lock is taken.
+type StillHeld = Box<dyn Fn() -> Option<bool> + Send>;
+
+struct Charge {
+    still_held: StillHeld,
+    give_up: GiveUp,
+}
 
 enum Arm {
-    Armed(GiveUp),
+    Armed(Charge),
     Disarmed,
     Fired,
 }
@@ -46,48 +61,64 @@ enum Arm {
 type Shared = (Mutex<Arm>, Condvar);
 
 /// Runs `give_up` once its clock runs out, from a thread of its own,
-/// unless dropped first.
+/// unless dropped first or the pause is no longer held.
 ///
 /// WHY a thread: a release can hang in its ioctl, and a check made by
 /// the reaper between releases would then never run.
 struct Deadline {
     shared: Arc<Shared>,
-    at: Option<Instant>,
+    at: Instant,
+    watched: bool,
 }
 
 impl Deadline {
-    fn new(give_up: GiveUp) -> Self {
+    fn new(after: Duration, charge: Charge) -> Self {
         Self {
-            shared: Arc::new((Mutex::new(Arm::Armed(give_up)), Condvar::new())),
-            at: None,
+            shared: Arc::new((Mutex::new(Arm::Armed(charge)), Condvar::new())),
+            at: Instant::now() + after,
+            watched: false,
         }
     }
 
-    /// Start the clock on the first call; return the time left.
-    fn start(&mut self, after: Duration, log: &Logger) -> Duration {
-        let at = *self.at.get_or_insert_with(|| {
-            let at = Instant::now() + after;
-            let shared = Arc::clone(&self.shared);
-            let spawned = thread::Builder::new()
-                .name("release-deadline".into())
-                .spawn(move || watch(&shared, at));
-            if let Err(e) = spawned {
-                // The reaper still fires it between releases.
-                error!(log, "no timer for the release deadline";
-                    "error" => %e);
+    /// Start the timer thread, unless it runs. False when the host has no
+    /// thread for it.
+    fn watch(&mut self, spawn: Spawn<'_>, log: &Logger) -> bool {
+        if !self.watched {
+            let (shared, at) = (Arc::clone(&self.shared), self.at);
+            match spawn(Box::new(move || watch(&shared, at))) {
+                Ok(()) => self.watched = true,
+                Err(e) => error!(log, "no timer for the release deadline";
+                    "error" => %e),
             }
-            at
-        });
-        at.saturating_duration_since(Instant::now())
+        }
+        self.watched
+    }
+
+    fn left(&self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
     }
 
     fn fire(&self) {
         fire(&self.shared);
     }
 
+    /// The deadline ran: the process is ending, or the pause was already
+    /// gone.
     fn fired(&self) -> bool {
         matches!(*lock(&self.shared), Arm::Fired)
     }
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+/// How the deadline gets its thread. A function, so that a test can have
+/// a host with no thread left.
+type Spawn<'a> = &'a dyn Fn(Work) -> io::Result<()>;
+
+fn spawn_timer(work: Work) -> io::Result<()> {
+    thread::Builder::new()
+        .name("release-deadline".into())
+        .spawn(work)
+        .map(drop)
 }
 
 impl Drop for Deadline {
@@ -121,62 +152,121 @@ fn watch(shared: &Shared, at: Instant) {
     }
 }
 
-/// Run `give_up` unless it ran or was disarmed.
+/// Run `give_up`, unless it ran, was disarmed, or the pause is gone. The
+/// reaper sees a release made elsewhere only when it looks, so one made
+/// just before the deadline must not end the process.
 fn fire(shared: &Shared) {
     let mut arm = lock(shared);
     if !matches!(*arm, Arm::Armed(_)) {
         return;
     }
-    if let Arm::Armed(give_up) = std::mem::replace(&mut *arm, Arm::Fired) {
+    if let Arm::Armed(charge) = std::mem::replace(&mut *arm, Arm::Fired) {
         drop(arm);
-        give_up();
+        if held_for_good(&charge.still_held) {
+            (charge.give_up)();
+        }
     }
+}
+
+fn held_for_good(still_held: &StillHeld) -> bool {
+    let until = Instant::now() + BUSY_GRACE;
+    loop {
+        match still_held() {
+            Some(held) => return held,
+            None if Instant::now() >= until => return true,
+            None => thread::sleep(BUSY_POLL),
+        }
+    }
+}
+
+/// What [`reap`] works on.
+pub(super) struct Pause<M, R, H> {
+    pub(super) must_reap: M,
+    pub(super) release: R,
+    /// `must_reap` for the deadline's thread, which must not wait for a
+    /// lock that a hung release holds: `None` while it is taken.
+    pub(super) still_held: H,
 }
 
 /// Retry `release` while `must_reap`. `stuck` is told when the fast
 /// tries are spent, and again when the retries end. `give_up` runs once
-/// `give_up_after` has passed since the first failed release, even when
-/// a release is still hung; in production it does not return.
+/// the pause has been held for `give_up_after` from here, even when a
+/// release is hung, the first one included; in production it does not
+/// return.
 pub(super) fn reap<E: std::fmt::Display>(
     cadence: Cadence,
-    must_reap: impl Fn() -> bool,
-    release: impl Fn() -> Result<(), E>,
+    pause: Pause<
+        impl Fn() -> bool,
+        impl Fn() -> Result<(), E>,
+        impl Fn() -> Option<bool> + Send + 'static,
+    >,
     stuck: impl Fn(bool),
     give_up: impl FnOnce() + Send + 'static,
     log: &Logger,
 ) {
+    reap_with(&spawn_timer, cadence, pause, stuck, give_up, log);
+}
+
+/// The same, over a caller-supplied spawn for the deadline's thread.
+fn reap_with<E: std::fmt::Display>(
+    spawn: Spawn<'_>,
+    cadence: Cadence,
+    pause: Pause<
+        impl Fn() -> bool,
+        impl Fn() -> Result<(), E>,
+        impl Fn() -> Option<bool> + Send + 'static,
+    >,
+    stuck: impl Fn(bool),
+    give_up: impl FnOnce() + Send + 'static,
+    log: &Logger,
+) {
+    let Pause {
+        must_reap,
+        release,
+        still_held,
+    } = pause;
     let mut deadline = {
         let log = log.clone();
         let secs = cadence.give_up_after.as_secs();
-        Deadline::new(Box::new(move || {
+        let give_up = Box::new(move || {
             error!(log, "a held pause would not release; ending the \
                 process so the node gets the guest's memory back";
-                "failing_secs" => secs);
+                "held_secs" => secs);
             give_up();
-        }))
+        });
+        let still_held = Box::new(still_held);
+        Deadline::new(
+            cadence.give_up_after,
+            Charge {
+                still_held,
+                give_up,
+            },
+        )
     };
     let mut attempt: u64 = 0;
     loop {
+        if !must_reap() {
+            break;
+        }
         if deadline.fired() {
             // The status keeps saying why until the process ends.
             return;
         }
-        if !must_reap() {
-            break;
-        }
         attempt += 1;
-        match release() {
-            Ok(()) => break,
-            Err(e) => error!(log, "failed to release a held pause";
-                "attempt" => attempt, "error" => %e),
-        }
-        let left = deadline.start(cadence.give_up_after, log);
-        if left.is_zero() {
-            if !must_reap() {
-                break;
+        // A release can hang for good, so none starts before the thread
+        // that would end it. With no thread to be had, the deadline is
+        // still checked below.
+        if deadline.watch(spawn, log) {
+            match release() {
+                Ok(()) => break,
+                Err(e) => error!(log, "failed to release a held pause";
+                    "attempt" => attempt, "error" => %e),
             }
+        }
+        let left = deadline.left();
+        if left.is_zero() {
             deadline.fire();
-            return;
+            continue;
         }
         let wait = if attempt < u64::from(cadence.fast_tries) {
             cadence.fast
@@ -217,6 +307,18 @@ mod tests {
         give_up_after: Duration::from_secs(3600),
     };
 
+    /// A pause whose deadline finds it as `must_reap` does.
+    fn pause<M, R>(
+        must_reap: M,
+        release: R,
+    ) -> Pause<M, R, impl Fn() -> Option<bool> + Send + 'static> {
+        Pause {
+            must_reap,
+            release,
+            still_held: || Some(true),
+        }
+    }
+
     fn never() {
         panic!("gave up");
     }
@@ -225,51 +327,35 @@ mod tests {
         Logger::root(slog::Discard, slog::o!())
     }
 
+    const HANG: Duration = Duration::from_secs(10);
+
     #[test]
     fn a_release_is_retried_past_the_fast_tries() {
         let calls = AtomicUsize::new(0);
-        reap(
-            NOW,
-            || true,
-            || match calls.fetch_add(1, Ordering::AcqRel) {
-                0..=7 => Err("EBUSY"),
-                _ => Ok(()),
-            },
-            |_| {},
-            never,
-            &discard(),
-        );
+        let release = || match calls.fetch_add(1, Ordering::AcqRel) {
+            0..=7 => Err("EBUSY"),
+            _ => Ok(()),
+        };
+        reap(NOW, pause(|| true, release), |_| {}, never, &discard());
         assert_eq!(calls.load(Ordering::Acquire), 9);
     }
 
     #[test]
     fn the_retries_end_once_nothing_is_left() {
         let calls = AtomicUsize::new(0);
-        let checks = AtomicUsize::new(0);
-        reap(
-            NOW,
-            || checks.fetch_add(1, Ordering::AcqRel) < 3,
-            || {
-                calls.fetch_add(1, Ordering::AcqRel);
-                Err("EBUSY")
-            },
-            |_| {},
-            never,
-            &discard(),
-        );
+        let release = || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Err("EBUSY")
+        };
+        let held = || calls.load(Ordering::Acquire) < 3;
+        reap(NOW, pause(held, release), |_| {}, never, &discard());
         assert_eq!(calls.load(Ordering::Acquire), 3);
     }
 
     #[test]
     fn nothing_is_released_when_nothing_is_held() {
-        reap(
-            NOW,
-            || false,
-            || -> Result<(), &str> { panic!("released") },
-            |_| {},
-            never,
-            &discard(),
-        );
+        let release = || -> Result<(), &str> { panic!("released") };
+        reap(NOW, pause(|| false, release), |_| {}, never, &discard());
     }
 
     #[test]
@@ -278,13 +364,13 @@ mod tests {
         // why.
         let calls = AtomicUsize::new(0);
         let reports = Mutex::new(Vec::new());
+        let release = || match calls.fetch_add(1, Ordering::AcqRel) {
+            0..=3 => Err("EBUSY"),
+            _ => Ok(()),
+        };
         reap(
             NOW,
-            || true,
-            || match calls.fetch_add(1, Ordering::AcqRel) {
-                0..=3 => Err("EBUSY"),
-                _ => Ok(()),
-            },
+            pause(|| true, release),
             |stuck| reports.lock().expect("reports").push(stuck),
             never,
             &discard(),
@@ -295,87 +381,162 @@ mod tests {
     #[test]
     fn a_release_that_fails_for_too_long_ends_the_process() {
         let reports = Mutex::new(Vec::new());
-        let gave_up = Arc::new(AtomicBool::new(false));
-        let calls = AtomicUsize::new(0);
-        let flag = Arc::clone(&gave_up);
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let release = || {
+            thread::sleep(Duration::from_millis(1));
+            Err("EBUSY")
+        };
         reap(
             Cadence {
                 give_up_after: Duration::from_millis(50),
                 ..NOW
             },
-            || true,
-            || {
-                calls.fetch_add(1, Ordering::AcqRel);
-                thread::sleep(Duration::from_millis(5));
-                Err("EBUSY")
-            },
+            pause(|| true, release),
             |stuck| reports.lock().expect("reports").push(stuck),
-            move || flag.store(true, Ordering::Release),
+            move || gave_up_tx.send(()).expect("gave up"),
             &discard(),
         );
-        assert!(gave_up.load(Ordering::Acquire));
-        assert!(calls.load(Ordering::Acquire) > 2);
+        gave_up.recv_timeout(HANG).expect("the process ended");
         // The status keeps saying why until the process ends.
-        assert_eq!(*reports.lock().expect("reports"), [true]);
-    }
-
-    #[test]
-    fn a_hung_release_still_ends_the_process() {
-        let (gave_up_tx, gave_up) = mpsc::channel();
-        let (unblock, blocked) = mpsc::channel::<()>();
-        let blocked = Mutex::new(blocked);
-        let reports = Mutex::new(Vec::new());
-        let calls = AtomicUsize::new(0);
-        thread::scope(|s| {
-            let reaper = s.spawn(|| {
-                reap(
-                    Cadence {
-                        give_up_after: Duration::from_millis(50),
-                        ..NOW
-                    },
-                    || true,
-                    || {
-                        if calls.fetch_add(1, Ordering::AcqRel) > 0 {
-                            let _ = blocked.lock().expect("blocked").recv();
-                        }
-                        Err("EBUSY")
-                    },
-                    |stuck| reports.lock().expect("reports").push(stuck),
-                    move || gave_up_tx.send(()).expect("gave up"),
-                    &discard(),
-                );
-            });
-            gave_up
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the deadline fired under a hung release");
-            assert!(!reaper.is_finished(), "the release returned");
-            drop(unblock);
-        });
-        assert_eq!(calls.load(Ordering::Acquire), 2);
         assert!(!reports.lock().expect("reports").contains(&false));
     }
 
+    /// The very first release can be the one that hangs.
+    #[test]
+    fn a_hung_release_still_ends_the_process() {
+        for fails_first in [0, 1] {
+            let (gave_up_tx, gave_up) = mpsc::channel();
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let blocked = Mutex::new(blocked);
+            let reports = Mutex::new(Vec::new());
+            let calls = AtomicUsize::new(0);
+            thread::scope(|s| {
+                let reaper = s.spawn(|| {
+                    let release = || {
+                        if calls.fetch_add(1, Ordering::AcqRel) >= fails_first {
+                            let _ = blocked.lock().expect("blocked").recv();
+                        }
+                        Err("EBUSY")
+                    };
+                    reap(
+                        Cadence {
+                            give_up_after: Duration::from_millis(50),
+                            ..NOW
+                        },
+                        pause(|| true, release),
+                        |stuck| reports.lock().expect("reports").push(stuck),
+                        move || gave_up_tx.send(()).expect("gave up"),
+                        &discard(),
+                    );
+                });
+                gave_up
+                    .recv_timeout(HANG)
+                    .expect("the deadline fired under a hung release");
+                drop(unblock);
+                reaper.join().expect("the reaper");
+            });
+            assert!(!reports.lock().expect("reports").contains(&false));
+        }
+    }
+
+    /// The deadline drops what would end the process, and never runs it.
     #[test]
     fn a_release_that_works_disarms_the_deadline() {
-        let gave_up = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&gave_up);
+        let (gave_up_tx, gave_up) = mpsc::channel::<()>();
         let calls = AtomicUsize::new(0);
+        let release = || match calls.fetch_add(1, Ordering::AcqRel) {
+            0 => Err("EBUSY"),
+            _ => Ok(()),
+        };
         reap(
+            NOW,
+            pause(|| true, release),
+            |_| {},
+            move || gave_up_tx.send(()).expect("gave up"),
+            &discard(),
+        );
+        assert_eq!(
+            gave_up.recv_timeout(HANG),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    fn charge(
+        still_held: impl Fn() -> Option<bool> + Send + 'static,
+    ) -> (Shared, mpsc::Receiver<()>) {
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let charge = Charge {
+            still_held: Box::new(still_held),
+            give_up: Box::new(move || gave_up_tx.send(()).expect("gave up")),
+        };
+        ((Mutex::new(Arm::Armed(charge)), Condvar::new()), gave_up)
+    }
+
+    /// The reaper has not looked yet, and the deadline runs out.
+    #[test]
+    fn a_pause_released_just_before_the_deadline_ends_nothing() {
+        let (shared, gave_up) = charge(|| Some(false));
+        watch(&shared, Instant::now());
+        assert_eq!(gave_up.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        // The stop that releases it holds the lock as the time runs out.
+        let looks = AtomicUsize::new(0);
+        let (shared, gave_up) =
+            charge(move || match looks.fetch_add(1, Ordering::AcqRel) {
+                0 => None,
+                _ => Some(false),
+            });
+        watch(&shared, Instant::now());
+        assert_eq!(gave_up.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    /// A release hung in its ioctl never gives the lock back.
+    #[test]
+    fn a_lock_that_stays_taken_does_not_stop_the_deadline() {
+        let (shared, gave_up) = charge(|| None);
+        watch(&shared, Instant::now());
+        assert_eq!(gave_up.try_recv(), Ok(()));
+    }
+
+    /// Nothing would end a release that hung with no thread to time it.
+    #[test]
+    fn no_release_starts_without_its_timer() {
+        let refusals = AtomicUsize::new(0);
+        let released = AtomicBool::new(false);
+        let spawn = |work: Work| {
+            if refusals.fetch_add(1, Ordering::AcqRel) < 3 {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            spawn_timer(work)
+        };
+        let release = || -> Result<(), &str> {
+            assert_eq!(refusals.load(Ordering::Acquire), 4);
+            released.store(true, Ordering::Release);
+            Ok(())
+        };
+        let pause = pause(|| true, release);
+        reap_with(&spawn, NOW, pause, |_| {}, never, &discard());
+        assert!(released.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_host_with_no_thread_left_still_reaches_the_deadline() {
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let release = || -> Result<(), &str> { panic!("released") };
+        reap_with(
+            &|_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Cadence {
+                fast: Duration::from_millis(5),
+                slow: Duration::from_millis(5),
                 give_up_after: Duration::from_millis(50),
                 ..NOW
             },
-            || true,
-            || match calls.fetch_add(1, Ordering::AcqRel) {
-                0 => Err("EBUSY"),
-                _ => Ok(()),
-            },
+            pause(|| true, release),
             |_| {},
-            move || flag.store(true, Ordering::Release),
+            move || gave_up_tx.send(()).expect("gave up"),
             &discard(),
         );
-        thread::sleep(Duration::from_millis(200));
-        assert!(!gave_up.load(Ordering::Acquire));
+        assert_eq!(gave_up.try_recv(), Ok(()));
     }
 
     #[test]
@@ -393,8 +554,7 @@ mod tests {
                     slow: Duration::from_secs(30),
                     ..NOW
                 },
-                || held.load(Ordering::Acquire),
-                || Err("EBUSY"),
+                pause(|| held.load(Ordering::Acquire), || Err("EBUSY")),
                 |_| {},
                 never,
                 &discard(),
