@@ -242,12 +242,7 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
         self.device.set_features(state.features);
         // The guest does this in the feature register handler, which a
         // restore does not call. See step 2 of the module doc.
-        let event_idx = state.features & bits::VIRTIO_F_RING_EVENT_IDX != 0;
-        let indirect = state.features & bits::VIRTIO_F_RING_INDIRECT_DESC != 0;
-        for q in &mut vs.queues {
-            q.set_event_idx(event_idx);
-            q.set_indirect_supported(indirect);
-        }
+        vs.apply_features();
 
         for qs in &state.queues {
             let idx = usize::from(qs.queue_idx);
