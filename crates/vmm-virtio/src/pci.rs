@@ -910,6 +910,10 @@ impl<D: VirtioDevice + Lifecycle> Lifecycle for VirtioPciDevice<D> {
     ) -> Result<(), vmm_devices::lifecycle::DeviceStateError> {
         self.device.resume_rings_after_migration()
     }
+
+    fn refused_rings(&self) -> Vec<u16> {
+        Lifecycle::refused_rings(&self.device)
+    }
 }
 
 #[cfg(test)]

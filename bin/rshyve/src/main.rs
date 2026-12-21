@@ -203,10 +203,8 @@ fn run_migration_destination(
     let for_resume: Vec<Arc<dyn vmm_devices::Lifecycle>> =
         registry.lifecycle_devices();
     let for_attach = for_resume.clone();
-    // Set before the attach failure returns, so the import status stops
-    // saying the import holds the guest before this process exits.
-    let attach_gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let gave_up = Arc::clone(&attach_gave_up);
+    let import = control::BootImport::new().map_err(anyhow::Error::msg)?;
+    let for_gave_up = Arc::clone(&import);
     let (pause_vm, resume_vm) = vmm_migrate::hdl_pause_hooks(machine.hdl());
     let hooks = vmm_migrate::destination::DestHooks {
         restore: Box::new(move |bdf, state| {
@@ -235,7 +233,7 @@ fn run_migration_destination(
             };
             for dev in for_attach.iter().filter(|d| !d.backing_attached()) {
                 if let Err(e) = dev.attach_backing(&how) {
-                    gave_up.store(true, std::sync::atomic::Ordering::Release);
+                    for_gave_up.attach_gave_up();
                     return Err(format!("{}: {e}", dev.type_name()));
                 }
             }
@@ -258,66 +256,28 @@ fn run_migration_destination(
         }),
         pause_vm,
         resume_vm,
-        // No control plane exists yet to cancel this import.
-        gate: Box::new(vmm_migrate::NoStop),
+        gate: import.gate(),
     };
-
-    let status = Arc::new(std::sync::Mutex::new(
-        vmm_migrate::MigrationStatus::default(),
-    ));
-    let memctx = vmm_core::mem::MemCtx::new(machine.physmap().clone());
-    let hdl = machine.hdl().clone();
 
     // Held until the import returns; the full control socket binds the
     // same path once the guest runs.
     let import_status = match control_socket {
-        Some(path) => {
-            let phase = Arc::clone(&status);
-            Some(
-                control::spawn_import_status(
-                    path,
-                    move || {
-                        if attach_gave_up
-                            .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            return vmm_migrate::MigrationPhase::Error;
-                        }
-                        phase
-                            .lock()
-                            .map_or(vmm_migrate::MigrationPhase::Error, |s| {
-                                s.phase
-                            })
-                    },
-                    log.clone(),
-                )
-                .with_context(|| {
-                    format!("serve the import status at {}", path.display())
-                })?,
+        Some(path) => Some(
+            control::spawn_import_status(
+                path,
+                Arc::clone(&import),
+                log.clone(),
             )
-        }
+            .with_context(|| {
+                format!("serve the import status at {}", path.display())
+            })?,
+        ),
         None => None,
     };
 
-    // One driver over either stream. A Unix socket is the only kind
-    // that works inside a bhyve zone, where /dev/poll is unavailable;
-    // the GZ agent bridges it to the peer.
-    if listen_addr.starts_with('/') || listen_addr.ends_with(".sock") {
-        let stream = connect_migration_socket(listen_addr, log)?;
-        vmm_migrate::destination::run_destination(
-            stream, hdl, &memctx, config, hooks, status, log,
-        )
-        .context("migration import failed")?;
-    } else {
-        let listener = std::net::TcpListener::bind(listen_addr)
-            .with_context(|| format!("bind {listen_addr}"))?;
-        info!(log, "waiting for migration"; "addr" => listen_addr);
-        let (stream, peer) = listener.accept().context("accept failed")?;
-        info!(log, "migration connection"; "peer" => %peer);
-        vmm_migrate::destination::run_destination(
-            stream, hdl, &memctx, config, hooks, status, log,
-        )
-        .context("migration import failed")?;
-    }
+    let memctx = vmm_core::mem::MemCtx::new(machine.physmap().clone());
+    let hdl = machine.hdl().clone();
+    import.take_guest(listen_addr, hdl, &memctx, config, hooks, log)?;
 
     // The run state was restored per vCPU during the import. A vCPU in
     // HLT or INIT stays there and the kernel resumes it when needed.
@@ -330,28 +290,6 @@ fn run_migration_destination(
         l.stop();
     }
     Ok(import_status)
-}
-
-/// Connect to the agent's socket, waiting for it to appear.
-///
-/// The agent and the VMM start together, so the socket may not exist
-/// for the first moments.
-fn connect_migration_socket(
-    path: &str,
-    log: &Logger,
-) -> anyhow::Result<std::os::unix::net::UnixStream> {
-    const RETRIES: u32 = 30;
-    info!(log, "connecting to migration socket"; "path" => path);
-    for _ in 0..RETRIES {
-        match std::os::unix::net::UnixStream::connect(path) {
-            Ok(stream) => {
-                info!(log, "connected to migration socket");
-                return Ok(stream);
-            }
-            Err(_) => thread::sleep(std::time::Duration::from_millis(500)),
-        }
-    }
-    anyhow::bail!("no migration socket at {path} after {RETRIES} tries")
 }
 
 /// What the control socket leaves behind for the rest of `run`.

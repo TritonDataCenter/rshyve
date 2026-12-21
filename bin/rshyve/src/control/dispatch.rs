@@ -47,6 +47,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
                 ctrl.release_stuck(),
                 rings.tainted(),
                 rings.leaks(),
+                ctrl.refused_rings(),
             );
             r.vm_name = Some(ctrl.vm_name.clone());
             r.num_cpus = Some(ctrl.num_cpus);
@@ -344,6 +345,7 @@ fn status_response(
     stuck: bool,
     tainted: Option<String>,
     leaks: u32,
+    refused: serde_json::Map<String, serde_json::Value>,
 ) -> Response {
     let mut data = serde_json::Map::new();
     match state {
@@ -363,6 +365,9 @@ fn status_response(
     }
     if leaks > 0 {
         data.insert("ring_devices_leaked".into(), leaks.into());
+    }
+    if !refused.is_empty() {
+        data.insert("rings_refused".into(), refused.into());
     }
     let mut response = Response::in_state(state);
     response.data =
@@ -616,6 +621,10 @@ mod tests {
             log,
         );
         CpuSlots::new(engine, cpus)
+    }
+
+    fn no_rings() -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
     }
 
     fn line(response: Response) -> String {
@@ -1029,7 +1038,13 @@ mod tests {
 
     #[test]
     fn status_distinguishes_guest_shutdown_from_a_suspend() {
-        let response = status_response(VmRunState::PoweringOff, false, None, 0);
+        let response = status_response(
+            VmRunState::PoweringOff,
+            false,
+            None,
+            0,
+            no_rings(),
+        );
         assert_eq!(
             line(response),
             r#"{"success":true,"state":"stopping","shutdown_phase":"guest"}"#
@@ -1039,14 +1054,32 @@ mod tests {
     #[test]
     fn status_reports_a_stuck_release_beside_the_state() {
         // `data` is flattened into the line.
-        let stuck = status_response(VmRunState::Stopping, true, None, 0);
+        let stuck =
+            status_response(VmRunState::Stopping, true, None, 0, no_rings());
         assert_eq!(
             line(stuck),
             r#"{"success":true,"state":"stopping","release_stuck":true,"shutdown_phase":"suspend"}"#
         );
 
-        let fine = status_response(VmRunState::Running, false, None, 0);
+        let fine =
+            status_response(VmRunState::Running, false, None, 0, no_rings());
         assert_eq!(line(fine), r#"{"success":true,"state":"running"}"#);
+    }
+
+    #[test]
+    fn status_names_the_rings_the_kernel_would_not_run() {
+        let refused = [("0:6:0".to_string(), serde_json::json!([0, 1]))];
+        let r = status_response(
+            VmRunState::Running,
+            false,
+            None,
+            0,
+            refused.into_iter().collect(),
+        );
+        assert_eq!(
+            line(r),
+            r#"{"success":true,"state":"running","rings_refused":{"0:6:0":[0,1]}}"#
+        );
     }
 
     #[test]
@@ -1056,6 +1089,7 @@ mod tests {
             false,
             Some("viona ring 1".into()),
             2,
+            no_rings(),
         );
         assert_eq!(
             line(r),

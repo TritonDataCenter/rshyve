@@ -228,6 +228,17 @@ impl VirtioViona {
 }
 
 impl Lifecycle for VirtioViona {
+    fn refused_rings(&self) -> Vec<u16> {
+        let Ok(inner) = self.inner.try_lock() else {
+            return Vec::new();
+        };
+        (0u16..)
+            .zip(&inner.ring_state)
+            .filter(|(_, state)| **state == RingState::Error)
+            .map(|(ring, _)| ring)
+            .collect()
+    }
+
     fn type_name(&self) -> &'static str {
         vmm_devices::lifecycle::NET_KIND
     }

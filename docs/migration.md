@@ -258,8 +258,7 @@ sockets only after 30 seconds, because a send has no deadline on
 illumos. A stop on the destination after it told the source it was
 ready still ends the destination, and the guest does not start there.
 If the source committed, it stays paused, and the guest runs on
-neither host until an operator acts on the source. The source has no
-way yet to take the guest back.
+neither host until `migrate-resume-source` or a stop on the source.
 
 On either side the pause is given back, and teardown starts, only when
 the migration thread ends, so teardown never runs under it. A release
@@ -635,10 +634,30 @@ committed and stays paused. It refuses another `migrate-dest`, which
 would overwrite that copy. A plain `resume` is safe. A failure after the
 commit whose devices would not park again ends `faulted`.
 
-These states, and the stop and cancel handling above, apply only to a
-`migrate-dest` sent on the control socket. An import started at boot
-with `--migrate-listen` has no control plane yet: a stop does not
-cancel it, and a failed import fails the start.
+An import started at boot with `--migrate-listen` differs in one way: a
+failed import ends the process, and its error says which of the three it
+was. The guest did not run there. A stopped process is what lets the
+orchestrator give the guest back to the source, which a paused
+destination would not prove.
+
+The import's control socket takes `stop` as well as `status` and
+`migrate-status`. A stop before the destination said it was ready
+cancels the import, and the source keeps the guest. After that the
+source may have committed, so the handover finishes first and the guest
+does not start: a stop then ends the guest on both hosts.
+
+A source that committed and never heard the destination start stays
+paused in `migrating`. Once you are sure that the destination did not
+run the guest and is gone, `{"command":"migrate-resume-source"}` runs it
+on the source again, with or without a gate. See
+[migration-gate.md](migration-gate.md#source-order).
+
+A resume that leaves a NIC ring the kernel would not start again shows
+in `status` and `migrate-status`:
+`"rings_refused":{"0:6:0":[0,1]}` names the device and its rings. The VM
+runs, and that queue is dead until the guest's driver resets the device.
+A paused VM has no ring running: the pause stops them before
+`VM_PAUSE`.
 
 The destination VM should be destroyed by the caller.
 
