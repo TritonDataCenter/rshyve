@@ -150,7 +150,8 @@ fn get_log_page_stops_at_the_end_of_the_prp1_page() {
     });
     assert_eq!(cqe.status(), Status::SUCCESS);
 
-    let expect = build_log_page(LID_SMART).expect("SMART log");
+    let expect =
+        build_log_page(LID_SMART, &[0; IDENT_CTRL_SIZE]).expect("SMART log");
     assert_eq!(h.read_guest(prp1, 256), expect[..256]);
     assert_eq!(h.read_guest(prp2, 256), expect[256..]);
     // The page after PRP1's is untouched.
@@ -412,6 +413,66 @@ fn create_io_queue_larger_than_the_controller_allows_is_rejected() {
         ..Sqe::default()
     });
     assert_eq!(cqe.status(), Status::of(SC_INVALID_QUEUE_SIZE | SC_DNR));
+}
+
+/// NVMe 1.4c section 5.1.1: bit 0 clear means the command was aborted.
+#[test]
+fn abort_says_the_command_was_not_aborted() {
+    let mut h = Harness::new();
+    h.enable();
+    let cqe = h.admin(Sqe {
+        opcode: ADMIN_OPC_ABORT,
+        cdw10: 7 << 16,
+        ..Sqe::default()
+    });
+    assert_eq!((cqe.status(), cqe.dw0), (Status::SUCCESS, 1));
+}
+
+/// NVMe 1.4c figure 251: FRMW bits 3:1 count the slots, 1 to 7. The slot
+/// log names the revision that Identify does.
+#[test]
+fn the_firmware_slot_agrees_with_identify() {
+    let mut h = Harness::new();
+    h.enable();
+    let (ident, log) = (0x20000, 0x22000);
+    for sqe in [
+        Sqe {
+            opcode: ADMIN_OPC_IDENTIFY,
+            prp1: ident,
+            cdw10: u32::from(IDENTIFY_CNS_CONTROLLER),
+            ..Sqe::default()
+        },
+        Sqe {
+            opcode: ADMIN_OPC_GET_LOG_PAGE,
+            prp1: log,
+            cdw10: u32::from(LID_FIRMWARE_SLOT) | 127 << 16,
+            ..Sqe::default()
+        },
+    ] {
+        assert_eq!(h.admin(sqe).status(), Status::SUCCESS);
+    }
+    assert_eq!(h.read_guest(ident + 260, 1), [0x03]);
+    assert_eq!(h.read_guest(ident + 64, 8), *b"1.0     ");
+    assert_eq!(h.read_guest(log, 1), [1], "slot 1 is active");
+    assert_eq!(h.read_guest(log + 8, 8), *b"1.0     ");
+}
+
+/// A guest that turned the cache off would stop flushing.
+#[test]
+fn the_write_cache_cannot_be_turned_off() {
+    let mut h = Harness::new();
+    h.enable();
+    let mut set = |on: u32| {
+        h.admin(Sqe {
+            opcode: ADMIN_OPC_SET_FEATURES,
+            cdw10: u32::from(FEAT_VOLATILE_WC),
+            cdw11: on,
+            ..Sqe::default()
+        })
+        .status()
+    };
+    assert_eq!(set(1), Status::SUCCESS);
+    assert_eq!(set(0), Status::of(SC_FEATURE_NOT_CHANGEABLE | SC_DNR));
 }
 
 #[test]

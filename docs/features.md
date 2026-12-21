@@ -308,11 +308,21 @@ namespace has 512-byte logical blocks and a volatile write cache.
 - Admin commands: Identify (CNS 0 and 1, the active namespace list and
   the namespace descriptor list, CNS 2 and 3, and the NVM controller
   page, CNS 6 with CSI 0), Create and Delete I/O SQ
-  and CQ, Get and Set Features, Abort (always "not found"), and Get Log
+  and CQ, Get and Set Features, Abort (always "not aborted"), and Get Log
   Page for Error Information (zeros), SMART (a temperature of 300 K and
-  100% spare) and Firmware Slot. Other log pages return Invalid Log
-  Page. The temperature thresholds read 343 K, as in C bhyve. Set
-  Features Temperature Threshold is accepted and not kept.
+  100% spare) and Firmware Slot (one read-only slot, holding the revision
+  Identify reports). Other log pages return Invalid Log Page.
+- Set Features keeps only the queue counts. A Set of Volatile Write
+  Cache that turns the cache off is refused with Feature Not Changeable,
+  because the store's cache stays on. Arbitration, Power Management,
+  Temperature Threshold, Error Recovery, Interrupt Coalescing, Interrupt
+  Vector Configuration, Write Atomicity and Asynchronous Event
+  Configuration are accepted and not kept: Get Features goes on giving
+  343 K for the over temperature threshold, as in C bhyve, and 0 for the
+  others.
+- The controller holds one Asynchronous Event Request (`AERL=0`). NVMe
+  recommends four, but an older build refuses a migration that carries
+  more than one.
 - READ, WRITE and FLUSH are supported. On SmartOS a writable ZFS file
   or raw zvol with unmap support also offers Dataset Management deallocate
   (`ONCS=0x04`). The controller makes no readback promise (`DLFEAT=0`).

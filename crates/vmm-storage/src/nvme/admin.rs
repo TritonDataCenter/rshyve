@@ -228,12 +228,12 @@ impl NvmeController {
                 Self::admin_set_features(st, cdw10, cdw11)
             }
             ADMIN_OPC_ABORT => {
-                // Abort always succeeds with CDW0 bit 0 clear: the command
-                // was not found and not aborted.
-                (SC_SUCCESS, 0)
+                // The command runs to its own completion. Bit 0 clear
+                // would tell the driver that it was aborted.
+                (SC_SUCCESS, ABORT_NOT_ABORTED)
             }
             ADMIN_OPC_GET_LOG_PAGE => {
-                Self::admin_get_log_page(mem, prp1, prp2, cdw10)
+                Self::admin_get_log_page(st, mem, prp1, prp2, cdw10)
             }
             ADMIN_OPC_DBBUF_CONFIG => {
                 self.admin_dbbuf_config(st, mem, prp1, prp2)
@@ -252,6 +252,7 @@ impl NvmeController {
     /// extended data bit. This one leaves LPA zero, so a host asks for
     /// at most 4096 dwords at offset 0.
     fn admin_get_log_page(
+        st: &NvmeState,
         mem: &MemCtx,
         prp1: u64,
         prp2: u64,
@@ -259,7 +260,7 @@ impl NvmeController {
     ) -> (u16, u32) {
         let lid = (cdw10 & 0xFF) as u8;
         let dwords = ((cdw10 >> 16) & 0xFFF) as usize + 1;
-        let Some(log) = build_log_page(lid) else {
+        let Some(log) = build_log_page(lid, &st.ctrl_ident) else {
             return (SC_INVALID_LOG_PAGE | SC_DNR, 0);
         };
 
@@ -632,7 +633,15 @@ impl NvmeController {
             FEAT_VOLATILE_WC if !st.volatile_write_cache => {
                 (SC_INVALID_FIELD | SC_DNR, 0)
             }
+            // The cache cannot be turned off here. A guest told that it
+            // was would stop sending flushes and take each completed
+            // write as durable.
+            FEAT_VOLATILE_WC if cdw11 & 1 == 0 => {
+                (SC_FEATURE_NOT_CHANGEABLE | SC_DNR, 0)
+            }
             FEAT_VOLATILE_WC => (SC_SUCCESS, 0),
+            // Accepted and not kept. Each tunes work this controller
+            // does not do, and Get Features goes on giving its default.
             FEAT_TEMP_THRESHOLD | FEAT_ERROR_RECOVERY | FEAT_POWER_MGMT
             | FEAT_ARBITRATION | FEAT_INTR_COALESCING
             | FEAT_INTR_VECTOR_CFG | FEAT_WRITE_ATOMICITY

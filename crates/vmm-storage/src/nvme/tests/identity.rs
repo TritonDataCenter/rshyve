@@ -456,12 +456,22 @@ fn the_subnqn_is_c_bhyve_s() {
     assert!(seen.subnqn[want.len()..].iter().all(|&b| b == 0));
 }
 
-/// The SUBNQN field holds 255 bytes and a NUL, as snprintf() leaves it.
+/// An NQN is at most 223 bytes. The name gives way, never the address,
+/// or two controllers of one VM would name one subsystem.
 #[test]
-fn a_long_name_is_cut_to_the_subnqn_field() {
-    let long = "x".repeat(300);
-    let seen =
-        identify_as(NvmeIdentity::for_vm(&long, Bdf::new_unchecked(0, 4, 3)));
-    assert_eq!(seen.subnqn[255], 0);
-    assert!(seen.subnqn[..255].iter().all(|&b| b != 0));
+fn a_long_name_is_cut_and_its_subnqn_keeps_the_address() {
+    // 'é' is two bytes, so a cut by bytes alone would split one.
+    for name in ["n".repeat(300), "é".repeat(150)] {
+        let mut seen = Vec::new();
+        for func in [0, 1] {
+            let id =
+                NvmeIdentity::for_vm(&name, Bdf::new_unchecked(0, 4, func));
+            let len = id.subnqn.iter().position(|&b| b == 0).expect("a NUL");
+            assert!((222..=223).contains(&len), "{len} bytes");
+            let nqn = std::str::from_utf8(&id.subnqn[..len]).expect("UTF-8");
+            assert!(nqn.ends_with(&format!("-0-4-{func}")), "{nqn}");
+            seen.push(nqn.to_string());
+        }
+        assert_ne!(seen[0], seen[1]);
+    }
 }

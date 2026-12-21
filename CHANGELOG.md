@@ -25,11 +25,17 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- An NVMe disk refuses a Set Features that turns its volatile write
+  cache off. It reported success and left the cache on, so a guest could
+  stop flushing writes that were not yet durable.
 
 ### Fixed
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- NVMe answers follow NVMe 1.4c in more places: Abort says that the
+  command was not aborted, Identify reports one read-only firmware slot,
+  the slot log holds its revision, and a SUBNQN is at most 223 bytes.
 
 ### Security
 
