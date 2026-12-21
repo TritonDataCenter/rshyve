@@ -2940,6 +2940,7 @@ dependencies = [
  "vmm_config",
  "vmm_core",
  "vmm_devices",
+ "vmm_devices_testsupport",
  "vmm_hid",
  "vmm_hyperv",
  "vmm_machine",
@@ -4098,6 +4099,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "usdt",
+ "vmm_devices_testsupport",
 ]
 
 [[package]]
@@ -4141,6 +4143,7 @@ dependencies = [
  "usdt",
  "vmm_core",
  "vmm_devices",
+ "vmm_devices_testsupport",
 ]
 
 [[package]]
@@ -4191,6 +4194,7 @@ dependencies = [
  "uuid",
  "vmm_core",
  "vmm_devices",
+ "vmm_devices_testsupport",
  "vmm_storage",
 ]
 
@@ -4209,6 +4213,7 @@ dependencies = [
  "tungstenite",
  "vmm_core",
  "vmm_devices",
+ "vmm_devices_testsupport",
  "vmm_vmstate",
  "zstd",
 ]
@@ -4247,6 +4252,7 @@ dependencies = [
  "usdt",
  "vmm_core",
  "vmm_devices",
+ "vmm_devices_testsupport",
 ]
 
 [[package]]

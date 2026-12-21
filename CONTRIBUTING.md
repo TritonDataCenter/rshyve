@@ -148,6 +148,12 @@ Drive a guest-facing path through `PhysMap::new_anon` and the real
 register or queue entry points, the way the existing device tests do. Do
 not assert on source text.
 
+A packaging build runs the tests too, with `--release` and a `TMPDIR` of
+its own. A test that binds a Unix socket makes its directory with
+`tempfile::tempdir_in(vmm_devices_testsupport::socket_root())`, because a
+socket path holds about 100 bytes. A test that looks for a `debug!` record
+allows for a release build, where slog leaves those out.
+
 ## Commits and pull requests
 
 One commit per logical change. Imperative subject, 60 characters or less,

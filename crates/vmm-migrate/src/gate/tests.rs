@@ -57,7 +57,8 @@ impl StopGate for Stop {
 fn agent(
     answer: &'static [u8],
 ) -> (tempfile::TempDir, PathBuf, thread::JoinHandle<Vec<String>>) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("gate.sock");
     let listener = UnixListener::bind(&path).expect("bind");
     let t = thread::spawn(move || {
@@ -148,7 +149,8 @@ fn a_closed_gate_is_an_abort() {
 
 #[test]
 fn no_agent_is_an_abort() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let status = status();
     let e = wait(
         &dir.path().join("none.sock"),
@@ -164,7 +166,8 @@ fn no_agent_is_an_abort() {
 
 #[test]
 fn a_silent_agent_is_an_abort_at_the_budget() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("gate.sock");
     let _listener = UnixListener::bind(&path).expect("bind");
     let status = status();
@@ -184,7 +187,8 @@ fn a_silent_agent_is_an_abort_at_the_budget() {
 
 #[test]
 fn a_stop_frees_the_wait_as_a_cancel() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("gate.sock");
     let _listener = UnixListener::bind(&path).expect("bind");
     let stop = Arc::new(Stop::default());

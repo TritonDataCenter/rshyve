@@ -24,4 +24,5 @@ tungstenite = "0.21"
 zstd = "0.13"
 
 [dev-dependencies]
+vmm_devices_testsupport.workspace = true
 tempfile = "3"

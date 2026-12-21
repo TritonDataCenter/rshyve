@@ -23,5 +23,6 @@ usdt = { workspace = true, features = ["asm"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
 [dev-dependencies]
+vmm_devices_testsupport.workspace = true
 ron.workspace = true
 tempfile = "3"

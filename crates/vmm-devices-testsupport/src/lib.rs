@@ -2,18 +2,42 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Test support shared by the device crates.
+//! Test support shared by the workspace's crates.
 //!
 //! This is a dev-dependency, never a dependency. A `#[cfg(test)]` item
 //! does not exist when its crate is built as a dependency, and a cargo
 //! feature here would unify into a release graph.
 //!
-//! Each device crate lists `vmm_devices_testsupport.workspace = true`
+//! Each crate that uses it lists `vmm_devices_testsupport.workspace = true`
 //! in its own `[dev-dependencies]`.
 
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+/// The longest `TMPDIR` that leaves room for a socket below it.
+///
+/// `sun_path` holds 108 bytes on illumos and Linux and 104 on macOS and
+/// the BSDs, and a test adds a directory or two and a name.
+const SOCKET_ROOT_MAX: usize = 56;
+
+/// Where a test makes the directory for a Unix socket: `TMPDIR`, or
+/// `/tmp` when a packaging build gives a `TMPDIR` too long to bind under.
+///
+/// Pass it to `tempfile::tempdir_in`. A test with no socket keeps
+/// `TMPDIR`, which can name the filesystem that the test needs.
+pub fn socket_root() -> PathBuf {
+    short_root(std::env::temp_dir())
+}
+
+fn short_root(dir: PathBuf) -> PathBuf {
+    if dir.as_os_str().len() <= SOCKET_ROOT_MAX {
+        dir
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
 
 /// Deadline that [`assert_query_non_blocking`] enforces.
 ///

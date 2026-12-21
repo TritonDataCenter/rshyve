@@ -43,7 +43,8 @@ fn console_in_tempdir(
     physmap: Arc<PhysMap>,
 ) -> (tempfile::TempDir, VirtioConsole) {
     let _guard = bind_lock();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let sock = dir.path().join("console.sock");
     let console = VirtioConsole::new(&sock, physmap, test_logger())
         .expect("create console");

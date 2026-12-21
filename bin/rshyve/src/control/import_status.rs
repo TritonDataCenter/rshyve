@@ -373,7 +373,8 @@ mod tests {
 
     #[test]
     fn a_client_reads_the_phase_over_the_socket() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let path = dir.path().join("rs.sock");
         let phase = Arc::new(std::sync::Mutex::new(MigrationPhase::Finish));
         let read = Arc::clone(&phase);
@@ -408,7 +409,8 @@ mod tests {
     #[test]
     fn a_file_left_at_the_path_does_not_block_the_bind() {
         // A received zone root can hold anything at the socket path.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let path = dir.path().join("rs.sock");
         std::fs::write(&path, b"planted").expect("plant");
         let home = resolved_parent(&path).expect("home");
@@ -419,7 +421,8 @@ mod tests {
     #[test]
     fn a_parent_swapped_for_a_link_is_refused() {
         // The zone root recv replaced the directory with a link.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let sockdir = dir.path().join("run");
         std::fs::create_dir(&sockdir).expect("dir");
         let path = sockdir.join("rs.sock");
@@ -434,7 +437,8 @@ mod tests {
 
     #[test]
     fn a_socket_another_listener_owns_is_not_taken_for_ours() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let path = dir.path().join("rs.sock");
         let home = resolved_parent(&path).expect("home");
         let mine = bind(&path, &home).expect("bind");
@@ -448,7 +452,8 @@ mod tests {
     fn a_connection_from_another_process_is_not_the_probe() {
         // A peer that queued first and relays the probe's bytes still
         // has its own pid.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let path = dir.path().join("rs.sock");
         let home = resolved_parent(&path).expect("home");
         let listener = bind(&path, &home).expect("bind");
@@ -461,7 +466,8 @@ mod tests {
 
     #[test]
     fn a_parent_that_is_a_link_is_refused_at_the_first_bind() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).expect("dir");
         let link = dir.path().join("run");
@@ -487,7 +493,8 @@ mod tests {
 
     #[test]
     fn a_directory_left_at_the_path_does_not_block_the_bind() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("tempdir");
         let path = dir.path().join("rs.sock");
         std::fs::create_dir_all(path.join("inner")).expect("plant");
         let home = resolved_parent(&path).expect("home");

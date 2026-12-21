@@ -51,5 +51,6 @@ slog-term.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+vmm_devices_testsupport.workspace = true
 rustix = { version = "1", features = ["net"] }
 tempfile = "3"
