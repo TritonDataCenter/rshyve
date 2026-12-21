@@ -136,7 +136,10 @@ none of them, and the ACPI tables do not change.
 ```
 
 Add `bootindex=N` to a disk spec to set the firmware boot order
-(rshyve).
+(rshyve). `N` is 1 to 255 and the lowest boots first. Once any disk has
+one, the firmware drops the boot entries of the PCI devices that have none,
+as it does under C bhyve and QEMU, so give one to every disk the guest
+may boot from. With none set the firmware picks its own order.
 
 ### NVMe disk names
 

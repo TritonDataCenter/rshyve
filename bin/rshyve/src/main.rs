@@ -1258,8 +1258,8 @@ mod tests {
         let specs = vec!["5,ahci-cd,/x.iso,bootindex=1".to_string()];
 
         assert_eq!(
-            bootorder::build_bootorder(&specs).unwrap(),
-            b"/pci@i0cf8/pci@5,0\n"
+            bootorder::build_bootorder(&specs).unwrap().unwrap(),
+            b"/pci@i0cf8/pci@5,0\n\0"
         );
     }
 }

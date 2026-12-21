@@ -59,12 +59,12 @@ fn fw_cfg_cpu_counts(cfg: &acpi::AcpiConfig) -> (Vec<u8>, Vec<u8>) {
 /// table-loader protocol and legacy GPA), SMBIOS tables, and boot order.
 ///
 /// `bootorder` arrives already encoded, so this crate never parses `-s`
-/// device specifications.
+/// device specifications. `None` leaves the order to the firmware.
 pub fn setup_fwcfg_and_acpi(
     machine: &Machine,
     opts: &VmOpts,
     power_button: acpi::PowerButton,
-    bootorder: Vec<u8>,
+    bootorder: Option<Vec<u8>>,
     tpm_acpi: Option<acpi::TpmAcpi>,
     log: &Logger,
 ) -> anyhow::Result<(Arc<FwCfg>, AcpiTables)> {
@@ -123,8 +123,10 @@ pub fn setup_fwcfg_and_acpi(
         "commands" => loader_cmds,
     );
 
-    fwcfg.insert_named("bootorder", bootorder);
-    info!(log, "boot order configured via fw_cfg");
+    if let Some(bootorder) = bootorder {
+        fwcfg.insert_named("bootorder", bootorder);
+        info!(log, "boot order configured via fw_cfg");
+    }
 
     // Threading the same TPM description here keeps the BIOS-scan and
     // UEFI views in sync.
