@@ -154,6 +154,13 @@ name it passes, `SYSbhyve-<zone did>`, comes from a host-local
 counter. Without `-U` the VM name is used. `eui64=` reports the given
 EUI-64 and no NGUID, as C bhyve does.
 
+A MantaBlock disk takes its NGUID from the volume's UUID, and not from
+the VM or the address. Another volume attached at the same address is a
+new disk to the guest, and one volume keeps its name when it moves to
+another address or VM. The serial number and SUBNQN still name the
+controller. 0.9.0 named these disks by address too, so a guest first
+started there sees each one renamed once, at its next cold boot.
+
 A guest names its disks after these (illumos takes a disk's devid
 from the NGUID, else the EUI-64; Linux's WWID prefers the NGUID too),
 so a VM moved between C bhyve and this VMM sees its NVMe disks
@@ -181,7 +188,7 @@ whose first field is a path is the file disk it always was.
 | `allow-volatile` | Take an engine whose writes are not durable when they complete. For tests and measurement |
 | `spin-us=<n>` | How long each queue's completion thread polls after its last completion before it sleeps, 0 to 10000 µs. Default 50. While I/O comes faster than this, the thread keeps one CPU busy; a sleep costs about 15 µs of latency on the next completion |
 | `ser=<serial>` | The controller's serial number in place of `NVME-<slot>-<func>`, cut to 20 bytes and space-padded, as in C bhyve. Also taken after a file path |
-| `eui64=<n>` | A namespace EUI-64, reported with no NGUID in place of the NGUID made from the VM UUID and address, as C bhyve reports it, read as C's `strtoull(n, NULL, 0)` reads it (`0x` hex, leading `0` octal) and reported most significant byte first, so `eui64=0x0102030405060708` reads back as `01:02:...:08`. C bhyve on x86 reports the bytes reversed. `0` is no value, as in C bhyve, and keeps the made NGUID. Also taken after a file path |
+| `eui64=<n>` | A namespace EUI-64, reported with no NGUID in place of the made NGUID, as C bhyve reports it, read as C's `strtoull(n, NULL, 0)` reads it (`0x` hex, leading `0` octal) and reported most significant byte first, so `eui64=0x0102030405060708` reads back as `01:02:...:08`. C bhyve on x86 reports the bytes reversed. `0` is no value, as in C bhyve, and keeps the made NGUID. Also taken after a file path |
 
 The namespace has 4 KiB logical blocks. It reports no volatile write
 cache when the engine says every write is durable when it completes.

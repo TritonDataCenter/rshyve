@@ -8,7 +8,8 @@
 //! An illumos guest takes a disk's devid from its NGUID, else its
 //! EUI-64, else its model and serial; Linux takes a disk's WWID from
 //! the NGUID before the EUI-64 too. Every controller of a VM gets an
-//! NGUID of its own, and the same one on every host the VM runs on.
+//! NGUID of its own, and the same one on every host the VM runs on. A
+//! volume with a UUID gives its NGUID to whichever controller holds it.
 //!
 //! The serial, model, firmware revision and SUBNQN take C bhyve's
 //! forms (`usr/src/cmd/bhyve/common/pci_nvme.c`). The namespace IDs do
@@ -110,6 +111,21 @@ impl NvmeIdentity {
         self
     }
 
+    /// Name the namespace after the volume it holds, not the address it
+    /// is at, so that another volume there is another disk to the guest.
+    ///
+    /// The same form as [`Self::for_vm`]'s, with 16 more bits of the
+    /// MD5, here of the UUID's bytes, where that has the address.
+    pub fn with_volume(mut self, volume: &[u8; 16]) -> Self {
+        let hash = Md5::digest(volume);
+        let block = OUI_FREEBSD_NVME_LOW.to_be_bytes();
+        self.nguid[..8].copy_from_slice(&hash[2..10]);
+        self.nguid[8..12].copy_from_slice(&block[2..6]);
+        self.nguid[12..14].copy_from_slice(&hash[0..2]);
+        self.nguid[14..].copy_from_slice(&hash[10..12]);
+        self
+    }
+
     /// C bhyve's `eui64=`, which C bhyve reports with no NGUID, so
     /// neither does this. Zero is no value, as it is there.
     ///
@@ -164,6 +180,34 @@ mod tests {
                 0xFC, 0x20, 0x0D, 0xB4, 0x00, 0x23
             ]
         );
+    }
+
+    /// The disk's name follows the volume between VMs and addresses, and
+    /// another volume at one address has another. Expected value from
+    /// Python's hashlib.
+    #[test]
+    fn a_volume_names_the_disk_wherever_it_is() {
+        const VOLUME: [u8; 16] = [
+            0x6f, 0x1c, 0x3a, 0x52, 0x6a, 0x51, 0x4c, 0x5e, 0x9d, 0x3b, 0x0b,
+            0x8f, 0x8e, 0x0c, 0x2a, 0x11,
+        ];
+        let at = |vm, dev| NvmeIdentity::for_vm(vm, bdf(dev, 0));
+        let one = at("a", 4).with_volume(&VOLUME);
+        assert_eq!(
+            one.nguid,
+            [
+                0xDA, 0x9E, 0x4F, 0x40, 0xF9, 0x4D, 0x26, 0x4E, 0x58, 0x9C,
+                0xFC, 0x20, 0x2B, 0xF2, 0x1E, 0x78
+            ]
+        );
+        assert_eq!(at("b", 5).with_volume(&VOLUME).nguid, one.nguid);
+        let mut other = VOLUME;
+        other[15] ^= 1;
+        assert_ne!(at("a", 4).with_volume(&other).nguid, one.nguid);
+        // Only the namespace is the volume's. The rest names the
+        // controller.
+        assert_eq!(one.serial, at("a", 4).serial);
+        assert_eq!(one.subnqn, at("a", 4).subnqn);
     }
 
     /// The made identity has no EUI-64: one that can't be globally
