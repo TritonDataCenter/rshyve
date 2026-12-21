@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use manta_block_ring::control::{Attach, AttachOk, Message, ATTACH_DURABLE};
-use manta_block_ring::layout::{LAYOUT_VERSION, PAGE};
+use manta_block_ring::layout::{LAYOUT_VERSION, PAGE, SQE_BYTES};
 use manta_block_ring::{Geometry, OpId, Sqe};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use vmm_storage::nvme::backend::{BlockOp, BlockStatus};
@@ -23,6 +23,7 @@ use vmm_storage::nvme::backend::{BlockOp, BlockStatus};
 use super::control::answer_pings;
 use super::{job, pattern, setup_queues, Calls, Engine, TJob, BLOCKS, GEN};
 use crate::conn::Conn;
+use crate::copy::{between, Stage};
 use crate::{Config, Ring};
 
 const DEPTH: u32 = 8;
@@ -560,4 +561,43 @@ fn a_slow_replay_across_queues_fails_at_the_bound_not_after() {
     assert!(lab.ring.is_lost());
     // Queue 1 never published its replays.
     assert!(engines[1].take(8).is_empty());
+}
+
+/// A replay carries the bytes the write names and no others: the rest of
+/// its pages can hold an earlier request's data.
+#[test]
+fn a_replay_copies_only_the_bytes_a_write_names() {
+    let g = geometry();
+    let area = BUF_PAGES as usize * PAGE;
+    // (first page, blocks, byte_off, byte_len), as an SQE carries them.
+    for (page, blocks, off, len) in [
+        (3, 2, 0, 0),
+        (3, 1, 512, 1024),
+        (3, 6, 3584, 5 * PAGE as u32),
+        (0, 1, 0, 512),
+    ] {
+        let region = || {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(g.region_len() as u64).unwrap();
+            super::map(&file, g)
+        };
+        let (old, new) = (region(), region());
+        assert!(old.write_buffer_at(0, 0, &vec![0xAA; area]));
+        let mut e = Sqe::decode(&[0; SQE_BYTES]);
+        (e.buf_page, e.blocks) = (page, blocks);
+        (e.byte_off, e.byte_len) = (off, len);
+        between(&old, &new, 0, &e, &mut Stage::new()).unwrap();
+
+        let from = page as usize * PAGE + usize::from(off);
+        let n = if len == 0 {
+            blocks as usize * PAGE
+        } else {
+            len as usize
+        };
+        let mut want = vec![0; area];
+        want[from..from + n].fill(0xAA);
+        let mut got = vec![0; area];
+        assert!(new.read_buffer_at(0, 0, &mut got));
+        assert!(got == want, "{page} {blocks} {off} {len}");
+    }
 }

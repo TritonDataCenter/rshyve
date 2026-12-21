@@ -9,7 +9,7 @@
 //! stays in L1, so the data still crosses memory once each way.
 
 use manta_block_ring::layout::PAGE;
-use manta_block_ring::Region;
+use manta_block_ring::{Region, Sqe};
 use vmm_storage::nvme::backend::BlockStatus;
 
 use crate::job::Job;
@@ -146,19 +146,34 @@ pub(crate) fn from_ring_bytes<J: Job>(
     Ok(())
 }
 
-/// Write data of a replay, from the old region into the same pages of
+/// The buffer bytes write `e` names on queue `q`. The rest of a sub-block
+/// write's pages can hold what an earlier request left there.
+fn named_by(q: u16, e: &Sqe) -> Bytes {
+    let page = e.buf_page as usize * PAGE;
+    let (off, len) = match e.byte_len {
+        0 => (0, e.blocks as usize * PAGE),
+        len => (usize::from(e.byte_off), len as usize),
+    };
+    Bytes {
+        q,
+        buf: page + off,
+        at: 0,
+        len,
+    }
+}
+
+/// Write data of a replay, from the old region into the same bytes of
 /// the new one.
 pub(crate) fn between(
     old: &Region,
     new: &Region,
-    span: Span,
+    q: u16,
+    e: &Sqe,
     stage: &mut Stage,
 ) -> Result<(), BlockStatus> {
-    for (page, _, len) in span.steps() {
+    for (at, _, len) in named_by(q, e).steps() {
         let buf = &mut stage.0[..len];
-        if !old.read_buffer(span.q, page, buf)
-            || !new.write_buffer(span.q, page, buf)
-        {
+        if !old.read_buffer_at(q, at, buf) || !new.write_buffer_at(q, at, buf) {
             return Err(BlockStatus::Internal);
         }
     }
