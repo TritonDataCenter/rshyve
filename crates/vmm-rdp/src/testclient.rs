@@ -14,9 +14,12 @@ use ironrdp_connector::{
 };
 use ironrdp_dvc::pdu::{
     CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus,
-    DrdynvcClientPdu, DrdynvcServerPdu,
+    DataPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu,
 };
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_egfx::pdu::{
+    CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu,
+};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::input::fast_path::{
     FastPathInput, FastPathInputEvent, KeyboardFlags,
@@ -31,7 +34,7 @@ use ironrdp_pdu::rdp::headers::{
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 use ironrdp_pdu::Action;
 use ironrdp_tls::TlsStream;
-use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed};
+use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, Upgraded};
 use tokio::net::TcpStream;
 
 /// Every wait of a test gives up after this.
@@ -48,7 +51,7 @@ impl NetworkClient for NoNetwork {
 
 /// A logged-in client.
 pub(crate) struct Client {
-    framed: TokioFramed<TlsStream<TcpStream>>,
+    framed: Framed,
     user_channel: u16,
     /// The static channel that carries the dynamic ones.
     drdynvc: u16,
@@ -121,7 +124,7 @@ fn config(password: &str) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: true,
         rdp_version: RdpVersion::V10_12,
     }
 }
@@ -150,6 +153,34 @@ pub(crate) async fn dial(addr: SocketAddr) -> TcpStream {
         .expect("never listened")
 }
 
+type Framed = TokioFramed<TlsStream<TcpStream>>;
+
+/// Connect to `addr` and go as far as TLS.
+async fn upgrade(
+    addr: SocketAddr,
+    password: &str,
+) -> Result<(Upgraded, ClientConnector, Framed), String> {
+    let stream = dial(addr).await;
+    let local = stream.local_addr().expect("local address");
+    let mut connector = ClientConnector::new(config(password), local)
+        .with_static_channel(DrdynvcClient::new());
+    let mut framed = TokioFramed::new(stream);
+    let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let (tls, _) =
+        ironrdp_tls::upgrade(framed.into_inner_no_leftover(), "localhost")
+            .await
+            .map_err(|e| e.to_string())?;
+    let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
+    Ok((upgraded, connector, TokioFramed::new(tls)))
+}
+
+/// A client that completed the TLS handshake and goes no further.
+pub(crate) async fn secure(addr: SocketAddr) -> Framed {
+    upgrade(addr, "").await.expect("the TLS handshake").2
+}
+
 impl Client {
     /// Log in as the one user with `password`; the error if refused.
     pub(crate) async fn login(
@@ -165,20 +196,7 @@ impl Client {
         addr: SocketAddr,
         password: &str,
     ) -> Result<Self, String> {
-        let stream = dial(addr).await;
-        let local = stream.local_addr().expect("local address");
-        let mut connector = ClientConnector::new(config(password), local)
-            .with_static_channel(DrdynvcClient::new());
-        let mut framed = TokioFramed::new(stream);
-        let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
-            .await
-            .map_err(|e| format!("{e:?}"))?;
-        let (tls, _) =
-            ironrdp_tls::upgrade(framed.into_inner_no_leftover(), "localhost")
-                .await
-                .map_err(|e| e.to_string())?;
-        let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
-        let mut framed = TokioFramed::new(tls);
+        let (upgraded, connector, mut framed) = upgrade(addr, password).await?;
         let outcome = ironrdp_tokio::connect_finalize(
             upgraded,
             connector,
@@ -288,11 +306,85 @@ impl Client {
         self.framed.write_all(&bytes).await.expect("send");
     }
 
+    /// Open EGFX as the macOS client does, and read to the end of the
+    /// first frame.
+    pub(crate) async fn egfx_frame(&mut self) {
+        let id = self.open("Microsoft::Windows::RDS::Graphics").await;
+        let caps =
+            CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
+            }]);
+        let caps =
+            ironrdp_core::encode_vec(&GfxPdu::CapabilitiesAdvertise(caps))
+                .expect("encode caps");
+        self.send(&DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            id, caps,
+        ))))
+        .await;
+
+        let mut zgfx = ironrdp_graphics::zgfx::Decompressor::new();
+        let mut message = Vec::new();
+        let mut total = 0;
+        loop {
+            let seen = self.next(PATIENCE).await.expect("no frame");
+            let part = match seen {
+                Seen::Dynamic(DrdynvcServerPdu::Data(part)) => part,
+                Seen::Closed => panic!("closed before a frame"),
+                _ => continue,
+            };
+            if part.channel_id() != id {
+                continue;
+            }
+            match part {
+                DrdynvcDataPdu::DataFirst(first) => {
+                    total = first.length() as usize;
+                    message = first.into_data();
+                }
+                DrdynvcDataPdu::Data(data) => {
+                    message.extend(data.into_data());
+                }
+                other => panic!("compressed by drdynvc: {other:?}"),
+            }
+            if message.len() < total {
+                continue;
+            }
+            total = 0;
+            let mut pdu = Vec::new();
+            zgfx.decompress(&std::mem::take(&mut message), &mut pdu)
+                .expect("unwrap");
+            if let GfxPdu::EndFrame(_) =
+                ironrdp_core::decode(&pdu).expect("an EGFX PDU")
+            {
+                return;
+            }
+        }
+    }
+
     /// Send `pdu` on the channel that carries the dynamic ones.
     pub(crate) async fn send(&mut self, pdu: &DrdynvcClientPdu) {
         const FIRST_AND_LAST: u32 = 0b11;
         let data = ironrdp_core::encode_vec(pdu).expect("encode");
         self.send_chunk(data.len(), FIRST_AND_LAST, &data).await;
+    }
+
+    /// Read until the server closes the connection. The reason it gave,
+    /// if any.
+    pub(crate) async fn until_closed(&mut self) -> Option<ErrorInfo> {
+        let mut why = None;
+        let drain = async {
+            loop {
+                match self.next(PATIENCE).await.expect("the server went quiet")
+                {
+                    Seen::Closed => return,
+                    Seen::Error(e) => why = Some(e),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, drain)
+            .await
+            .expect("the server never closed the connection");
+        why
     }
 
     /// Whether the connection is still open after `wait`.

@@ -42,7 +42,7 @@ use vmm_devices::display::{
     changed_tiles, DisplaySource, DisplayWaker, FramePace, Pixels, Rect, TILE,
 };
 
-use crate::bridge::OutboundBacklog;
+use crate::peer::{self, Peer};
 use crate::progressive::ProgressiveEncoder;
 
 /// DTrace probes for the frames the worker sends.
@@ -104,8 +104,8 @@ pub(crate) struct Egfx {
 struct State {
     /// The current connection's pipeline, once IronRDP built one.
     pipeline: Option<GfxServerHandle>,
-    /// Where the server loop takes EGFX output from.
-    sender: Option<UnboundedSender<ServerEvent>>,
+    /// The connection itself, which is logged in.
+    peer: Option<Arc<Peer>>,
     /// The surface showing the display: id, width, height.
     surface: Option<(u16, u16, u16)>,
     /// Damage not yet sent, held back by the client's flow control.
@@ -114,24 +114,21 @@ struct State {
     /// Counts connections, so an update notices a new one and starts
     /// its encoder over, and drops a frame planned for the last one.
     connection: u64,
-    /// The connection's output not yet written to the client.
-    backlog: Option<Arc<OutboundBacklog>>,
 }
 
 impl State {
-    /// Start over for a connection with `pipeline` and `backlog`, or
-    /// for none: the client has no surface, and a frame planned for the
-    /// last one is dropped.
-    fn new_connection(
-        &mut self,
-        pipeline: Option<GfxServerHandle>,
-        backlog: Option<Arc<OutboundBacklog>>,
-    ) {
-        self.pipeline = pipeline;
-        self.backlog = backlog;
+    /// Start over for `peer`, or for no one: the client has no surface,
+    /// and a frame planned for the last one is dropped.
+    fn new_connection(&mut self, peer: Option<Arc<Peer>>) {
+        self.pipeline = peer.as_ref().and_then(|p| p.pipeline());
+        self.peer = peer;
         self.surface = None;
         self.pending = None;
         self.connection += 1;
+    }
+
+    fn over_cap(&self) -> bool {
+        self.peer.as_ref().is_some_and(|p| p.backlog.over_cap())
     }
 }
 
@@ -213,12 +210,11 @@ impl Egfx {
         Arc::new(Self {
             state: Mutex::new(State {
                 pipeline: None,
-                sender: None,
+                peer: None,
                 surface: None,
                 pending: None,
                 started: Instant::now(),
                 connection: 0,
-                backlog: None,
             }),
             render: Mutex::new(Render {
                 encoder: ProgressiveEncoder::new(),
@@ -327,9 +323,14 @@ impl Egfx {
         })
     }
 
+    /// Show the display to `peer`, which logged in.
+    pub(crate) fn log_in(&self, peer: &Arc<Peer>) {
+        self.lock().new_connection(Some(Arc::clone(peer)));
+    }
+
     /// Whether the client has more unread than the cap allows.
     fn over_cap(&self) -> bool {
-        self.lock().backlog.as_ref().is_some_and(|b| b.over_cap())
+        self.lock().over_cap()
     }
 
     /// Whether the EGFX channel is ready to carry the display.
@@ -515,11 +516,7 @@ impl Egfx {
                 true
             }
             // The damage waits for the client to read what it has.
-            Ok(Some(_))
-                if st.backlog.as_ref().is_some_and(|b| b.over_cap()) =>
-            {
-                false
-            }
+            Ok(Some(_)) if st.over_cap() => false,
             Ok(Some(data)) => {
                 let len = data.len();
                 let ms = st.started.elapsed().as_millis() as u32;
@@ -535,8 +532,8 @@ impl Egfx {
                     .is_some();
                 if queued {
                     st.pending = None;
-                    if let Some(backlog) = &st.backlog {
-                        backlog.queued(len);
+                    if let Some(peer) = &st.peer {
+                        peer.backlog.queued(len);
                     }
                 }
                 queued
@@ -557,8 +554,7 @@ impl Egfx {
         if messages.is_empty() {
             return;
         }
-        let (Some(channel), Some(sender)) =
-            (gfx.channel_id(), st.sender.as_ref())
+        let (Some(channel), Some(peer)) = (gfx.channel_id(), st.peer.as_ref())
         else {
             return;
         };
@@ -570,7 +566,7 @@ impl Egfx {
             Ok(messages) => {
                 // The receiver goes with the connection; a send after it
                 // ends has nowhere to go and nothing to do.
-                let _ = sender.send(ServerEvent::Egfx(
+                let _ = peer.send(ServerEvent::Egfx(
                     EgfxServerMessage::SendMessages { messages },
                 ));
             }
@@ -582,7 +578,7 @@ impl Egfx {
             Err(e) => {
                 slog::warn!(self.log, "EGFX output not framed; ending the connection";
                     "error" => format!("{e:?}"));
-                let _ = sender.send(ServerEvent::Quit(
+                let _ = peer.send(ServerEvent::Quit(
                     "EGFX output not framed".to_string(),
                 ));
             }
@@ -661,16 +657,16 @@ fn clip(r: Rect, bounds: Rect) -> Option<Rect> {
     })
 }
 
-/// Hands IronRDP a pipeline per connection, and keeps its handle.
+/// Hands IronRDP a pipeline per connection. It gets the display only by
+/// [`Egfx::log_in`].
 pub(crate) struct Factory {
     egfx: Arc<Egfx>,
-    /// The connection's output not yet written to the client.
-    backlog: Arc<OutboundBacklog>,
+    peer: Arc<Peer>,
 }
 
 impl Factory {
-    pub(crate) fn new(egfx: Arc<Egfx>, backlog: Arc<OutboundBacklog>) -> Self {
-        Self { egfx, backlog }
+    pub(crate) fn new(egfx: Arc<Egfx>, peer: Arc<Peer>) -> Self {
+        Self { egfx, peer }
     }
 
     fn handler(&self) -> Handler {
@@ -679,33 +675,31 @@ impl Factory {
         }
     }
 
-    /// A new connection: a new pipeline, and nothing sent to it yet.
     fn pipeline(&self) -> GfxServerHandle {
         let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(
             Box::new(self.handler()),
         )));
-        self.egfx.lock().new_connection(
-            Some(Arc::clone(&handle)),
-            Some(Arc::clone(&self.backlog)),
-        );
+        self.peer.set_pipeline(Arc::clone(&handle));
         handle
     }
 }
 
 /// Each connection's server owns one, so the pipeline ends with the
 /// connection even when the client never closed its EGFX channel, and a
-/// frame planned for it is dropped.
+/// frame planned for it is dropped. A client that never logged in had
+/// nothing to end.
 impl Drop for Factory {
     fn drop(&mut self) {
         let mut st = self.egfx.lock();
-        st.new_connection(None, None);
-        st.sender = None;
+        if peer::is(st.peer.as_ref(), &self.peer) {
+            st.new_connection(None);
+        }
     }
 }
 
 impl ServerEventSender for Factory {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
-        self.egfx.lock().sender = Some(sender);
+        self.peer.set_events(sender);
     }
 }
 
@@ -761,7 +755,7 @@ pub(crate) mod tests {
     use vmm_devices::display::Rect;
 
     use super::*;
-    use crate::bridge::OUTPUT_BACKLOG_CAP;
+    use crate::bridge::{OutboundBacklog, OUTPUT_BACKLOG_CAP};
     use crate::testsupport::FakeDisplay;
 
     const CHANNEL: u32 = 3;
@@ -777,6 +771,15 @@ pub(crate) mod tests {
         backlog: Arc<OutboundBacklog>,
     }
 
+    impl Factory {
+        /// The pipeline of a client that logged in.
+        fn logged_in(&self) -> GfxServerHandle {
+            let handle = self.pipeline();
+            self.egfx.log_in(&self.peer);
+            handle
+        }
+    }
+
     impl Harness {
         pub(crate) fn new() -> Self {
             Self::logged(slog::Logger::root(slog::Discard, slog::o!()))
@@ -786,11 +789,13 @@ pub(crate) mod tests {
         fn logged(log: slog::Logger) -> Self {
             let egfx = Egfx::new(log);
             let backlog = Arc::new(OutboundBacklog::new());
-            let mut factory =
-                Factory::new(Arc::clone(&egfx), Arc::clone(&backlog));
+            let mut factory = Factory::new(
+                Arc::clone(&egfx),
+                Peer::new(Arc::clone(&backlog)),
+            );
             let (tx, events) = ServerEvent::create_channel();
             factory.set_sender(tx);
-            let handle = factory.pipeline();
+            let handle = factory.logged_in();
             Self {
                 egfx,
                 factory,
@@ -999,6 +1004,24 @@ pub(crate) mod tests {
         assert!((1..=3).contains(&more), "{more} frames");
     }
 
+    /// Another client on its way in, or turned away, does not touch the
+    /// picture of the one that is logged in.
+    #[test]
+    fn a_client_that_did_not_log_in_leaves_the_picture_alone() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        h.egfx.update(&display);
+        let other = Factory::new(
+            Arc::clone(&h.egfx),
+            Peer::new(Arc::new(OutboundBacklog::new())),
+        );
+        let _pipeline = other.pipeline();
+        assert_eq!(h.paint(&display, 1), 1, "while it logs in");
+        drop(other);
+        assert_eq!(h.paint(&display, 1), 1, "after it left");
+    }
+
     /// The next client on the display starts with flow control.
     #[test]
     fn a_suspension_ends_with_its_connection() {
@@ -1007,7 +1030,7 @@ pub(crate) mod tests {
         let display = FakeDisplay::new(200, 100);
         h.egfx.update(&display);
         h.ack(0, QueueDepth::Suspend);
-        let handle = h.factory.pipeline();
+        let handle = h.factory.logged_in();
         h.handle = handle;
         h.ready();
         assert_eq!(h.paint(&display, 10), 3);
@@ -1127,7 +1150,7 @@ pub(crate) mod tests {
         let mut render = h.egfx.render.lock().unwrap();
         let frame = h.egfx.plan(&mut render, &display).expect("a frame");
         let encoded = encode(&mut render, &frame, &display);
-        let _next = h.factory.pipeline();
+        let _next = h.factory.logged_in();
         let mut st = h.egfx.lock();
         let mut gfx = h.handle.lock().unwrap();
         assert!(!h.egfx.queue(&mut st, &mut gfx, &frame, encoded));
@@ -1235,10 +1258,11 @@ pub(crate) mod tests {
         drop(factory);
 
         let backlog = Arc::new(OutboundBacklog::new());
-        let mut factory = Factory::new(Arc::clone(&egfx), Arc::clone(&backlog));
+        let mut factory =
+            Factory::new(Arc::clone(&egfx), Peer::new(Arc::clone(&backlog)));
         let (tx, _events) = ServerEvent::create_channel();
         factory.set_sender(tx);
-        let handle = factory.pipeline();
+        let handle = factory.logged_in();
         ready(&handle);
         assert_eq!(egfx.update(&FakeDisplay::new(64, 48)), Some(true));
         assert!(backlog.bytes() > 0, "the frame counts against its own");
@@ -1325,7 +1349,7 @@ pub(crate) mod tests {
             thread::sleep(MS * 10);
         }
         // A new connection, not yet ready, replaces the client's.
-        let _next = h.factory.pipeline();
+        let _next = h.factory.logged_in();
         while display.paced.lock().unwrap().last() != Some(&None) {
             assert!(Instant::now() < deadline, "the pace was never withdrawn");
             thread::sleep(MS * 10);
@@ -1591,7 +1615,7 @@ pub(crate) mod tests {
         h.ready();
         let display = FakeDisplay::new(256, 128);
         h.egfx.update(&display);
-        let next = h.factory.pipeline();
+        let next = h.factory.logged_in();
         ready(&next);
         h.egfx.update(&display);
         assert_eq!(tiles_sent(&h), 8);
@@ -1603,7 +1627,7 @@ pub(crate) mod tests {
         let h = Harness::new();
         h.ready();
         assert!(h.egfx.active());
-        let _handle = h.factory.pipeline();
+        let _handle = h.factory.logged_in();
         assert!(!h.egfx.active());
     }
 }
