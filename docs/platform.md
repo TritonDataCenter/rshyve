@@ -141,8 +141,11 @@ tools/check-needed.sh target/release/rshyve
 ```
 
 The script fails if a `NEEDED` entry names a library that a stock
-platform image does not supply, or if the recorded platform OpenSSL
-version is newer than the oldest supported image.
+platform image does not supply, if the recorded platform OpenSSL version
+is newer than the oldest supported image, or if the binary does not ask
+for address space randomization (`DT_SUNW_ASLR`). The platform's default
+leaves randomization off, so each binary is linked with `-z aslr`, as C
+bhyve is.
 `tools/remote-build.sh build` runs it on every build.
 
 ### OpenSSL and the vTPM

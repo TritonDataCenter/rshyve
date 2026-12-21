@@ -17,4 +17,11 @@ fn main() {
     println!("cargo:rerun-if-changed={BUILD_REV_SRC}");
 
     emit_build_info();
+
+    // Sets DT_SUNW_ASLR, as C bhyve's link does. The platform turns
+    // address space randomization on only for a process that asks. Only
+    // the illumos linker knows the option.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("illumos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-z,aslr");
+    }
 }
