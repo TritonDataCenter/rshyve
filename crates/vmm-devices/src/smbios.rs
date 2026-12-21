@@ -236,11 +236,14 @@ pub fn generate_smbios(
 // String references in formatted data use 1-based indices.
 
 /// Start a structure with header bytes. Returns the buffer.
-fn start_struct(stype: u8, formatted_len: usize, handle: u16) -> Vec<u8> {
-    let length = (4 + formatted_len) as u8; // header(4) + formatted data
-    let mut buf = Vec::with_capacity(formatted_len + 64);
+///
+/// The length byte stays 0 until `finalize_struct` measures the
+/// formatted area. A length counted by hand and 2 short once made guests
+/// read the Type 1 strings too early.
+fn start_struct(stype: u8, handle: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
     buf.push(stype);
-    buf.push(length);
+    buf.push(0);
     buf.extend_from_slice(&handle.to_le_bytes());
     buf
 }
@@ -251,9 +254,10 @@ fn push_string(strings: &mut Vec<String>, s: &str) -> u8 {
     strings.len() as u8
 }
 
-/// Finalize a structure by appending the string section with double-NUL
-/// termination.
+/// Finalize a structure: set its length byte from what was written, then
+/// append the string section with double-NUL termination.
 fn finalize_struct(buf: &mut Vec<u8>, strings: &[String]) {
+    buf[1] = u8::try_from(buf.len()).expect("fixed-size formatted area");
     if strings.is_empty() {
         // No strings: two NUL bytes required
         buf.push(0);
@@ -284,9 +288,7 @@ fn build_type0(handle: &mut u16) -> Vec<u8> {
     let version_idx = push_string(&mut strings, "14.0");
     let date_idx = push_string(&mut strings, "03/31/2026");
 
-    // Formatted area: 20 bytes after header
-    let formatted_len = 20;
-    let mut buf = start_struct(SMBIOS_TYPE_BIOS, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_BIOS, h);
 
     buf.push(vendor_idx); // vendor string
     buf.push(version_idx); // version string
@@ -345,9 +347,7 @@ fn build_type1(config: &SmbiosConfig, handle: &mut u16) -> Vec<u8> {
     let family = config.family.as_deref().unwrap_or("Virtual Machine");
     let family_idx = push_string(&mut strings, family);
 
-    // Formatted area: 21 bytes after header
-    let formatted_len = 21;
-    let mut buf = start_struct(SMBIOS_TYPE_SYSTEM, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_SYSTEM, h);
 
     buf.push(mfr_idx); // manufacturer
     buf.push(prod_idx); // product name
@@ -419,9 +419,7 @@ fn build_type2(chassis_handle: u16, handle: &mut u16) -> Vec<u8> {
     let asset_idx = push_string(&mut strings, "None");
     let loc_idx = push_string(&mut strings, "None");
 
-    // Formatted area: 11 bytes after header
-    let formatted_len = 11;
-    let mut buf = start_struct(SMBIOS_TYPE_BOARD, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_BOARD, h);
 
     buf.push(mfr_idx); // manufacturer
     buf.push(prod_idx); // product name
@@ -450,9 +448,7 @@ fn build_type3(handle: &mut u16) -> Vec<u8> {
     let asset_idx = push_string(&mut strings, "None");
     let sku_idx = push_string(&mut strings, "None");
 
-    // Formatted area: 17 bytes after header
-    let formatted_len = 17;
-    let mut buf = start_struct(SMBIOS_TYPE_CHASSIS, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_CHASSIS, h);
 
     buf.push(mfr_idx); // manufacturer
     buf.push(0x02); // type: unknown
@@ -488,9 +484,7 @@ fn build_type4(cpu_idx: u32, handle: &mut u16) -> Vec<u8> {
     let asset_idx = push_string(&mut strings, "None");
     let part_idx = push_string(&mut strings, "None");
 
-    // Formatted area: 38 bytes after the 4-byte header
-    let formatted_len = 38;
-    let mut buf = start_struct(SMBIOS_TYPE_PROCESSOR, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_PROCESSOR, h);
 
     buf.push(socket_idx); // socket designation
     buf.push(SMBIOS_PRT_CENTRAL); // processor type
@@ -525,9 +519,7 @@ fn build_type4(cpu_idx: u32, handle: &mut u16) -> Vec<u8> {
 fn build_type16(config: &SmbiosConfig, handle: &mut u16) -> Vec<u8> {
     let h = next_handle(handle);
 
-    // Formatted area: 11 bytes after header
-    let formatted_len = 11;
-    let mut buf = start_struct(SMBIOS_TYPE_MEMARRAY, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_MEMARRAY, h);
 
     buf.push(SMBIOS_MAL_SYSMB); // location: system board
     buf.push(SMBIOS_MAU_SYSTEM); // use: system memory
@@ -571,9 +563,7 @@ fn build_type17(
     let asset_idx = push_string(&mut strings, "None");
     let part_idx = push_string(&mut strings, "None");
 
-    // Formatted area: 24 bytes after header
-    let formatted_len = 24;
-    let mut buf = start_struct(SMBIOS_TYPE_MEMDEVICE, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_MEMDEVICE, h);
 
     buf.extend_from_slice(&memarray_handle.to_le_bytes()); // phys mem array handle
     buf.extend_from_slice(&0xFFFEu16.to_le_bytes()); // error info handle
@@ -615,9 +605,7 @@ fn build_type19(
 ) -> Vec<u8> {
     let h = next_handle(handle);
 
-    // Formatted area: 27 bytes after header
-    let formatted_len = 27;
-    let mut buf = start_struct(SMBIOS_TYPE_MEMARRAYMAP, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_MEMARRAYMAP, h);
 
     // generate_smbios refuses a zero size, so both ends are >= 1.
     let mem_bytes = config.memory_mb.saturating_mul(1024 * 1024);
@@ -649,9 +637,7 @@ fn build_type19(
 fn build_type32(handle: &mut u16) -> Vec<u8> {
     let h = next_handle(handle);
 
-    // Formatted area: 7 bytes (6 reserved + 1 status)
-    let formatted_len = 7;
-    let mut buf = start_struct(SMBIOS_TYPE_BOOT, formatted_len, h);
+    let mut buf = start_struct(SMBIOS_TYPE_BOOT, h);
 
     // 6 reserved bytes
     buf.extend_from_slice(&[0u8; 6]);
@@ -668,7 +654,7 @@ fn build_type127(handle: &mut u16) -> Vec<u8> {
     let h = next_handle(handle);
 
     // No formatted data beyond header
-    let mut buf = start_struct(SMBIOS_TYPE_EOT, 0, h);
+    let mut buf = start_struct(SMBIOS_TYPE_EOT, h);
     finalize_struct(&mut buf, &[]);
     buf
 }

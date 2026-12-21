@@ -281,3 +281,46 @@ fn a_table_that_would_reach_the_legacy_acpi_tables_is_refused() {
     let (_, tables) = smbios(&plain);
     assert!(tables.len() <= TEST_WINDOW);
 }
+
+/// Every structure's length and first string, as a guest finds them.
+///
+/// The lengths are the SMBIOS 2.8 ones for the fields each structure
+/// carries, written out here rather than taken from the builders.
+#[test]
+fn a_guest_finds_the_strings_where_the_length_says() {
+    let config = SmbiosConfig {
+        vm_name: "test".to_string(),
+        num_cpus: 1,
+        memory_mb: 256,
+        ..Default::default()
+    };
+    let (_, tables) = smbios(&config);
+
+    let mut seen = Vec::new();
+    let mut offset = 0;
+    while offset < tables.len() {
+        let (stype, len) = (tables[offset], tables[offset + 1]);
+        let start = offset + usize::from(len);
+        let text = &tables[start..];
+        let first = text.iter().position(|b| *b == 0).expect("a NUL");
+        let first = std::str::from_utf8(&text[..first]).expect("ASCII");
+        seen.push((stype, len, first.to_string()));
+        let end = text.windows(2).position(|w| w == [0, 0]).expect("an end");
+        offset = start + end + 2;
+    }
+
+    let expected = [
+        (SMBIOS_TYPE_BIOS, 0x18, "BHYVE"),
+        (SMBIOS_TYPE_SYSTEM, 0x1B, "Joyent"),
+        (SMBIOS_TYPE_BOARD, 0x0F, "SmartOS"),
+        (SMBIOS_TYPE_CHASSIS, 0x16, "SmartOS"),
+        (SMBIOS_TYPE_PROCESSOR, 0x2A, "CPU #0"),
+        (SMBIOS_TYPE_MEMARRAY, 0x0F, ""),
+        (SMBIOS_TYPE_MEMDEVICE, 0x1C, "DIMM 0"),
+        (SMBIOS_TYPE_MEMARRAYMAP, 0x1F, ""),
+        (SMBIOS_TYPE_BOOT, 0x0B, ""),
+        (SMBIOS_TYPE_EOT, 0x04, ""),
+    ]
+    .map(|(stype, len, first)| (stype, len, first.to_string()));
+    assert_eq!(seen, expected);
+}
