@@ -425,6 +425,50 @@ fn direct_and_indirect_descriptors_share_one_queue_size_budget() {
     );
 }
 
+/// VirtIO 1.3 sec 2.7.5.3 gives an indirect table no alignment.
+#[test]
+fn an_indirect_table_can_start_at_any_address() {
+    let q = VirtQueue::new(4);
+    for shift in 1..16u64 {
+        let physmap = PhysMap::new_anon(INDIRECT_TABLE_GPA, 0x1000)
+            .expect("create anonymous indirect table memory");
+        let table = INDIRECT_TABLE_GPA + shift;
+        let descs: [(u64, u32, u16, u16); 2] = [
+            (0x1122_3344_5566_7788, 0x99AA, bits::VRING_DESC_F_NEXT, 1),
+            (0x2000, 64, bits::VRING_DESC_F_WRITE, 0),
+        ];
+        let mut raw = Vec::new();
+        for (addr, len, flags, next) in descs {
+            raw.extend_from_slice(&addr.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(&flags.to_le_bytes());
+            raw.extend_from_slice(&next.to_le_bytes());
+        }
+        physmap
+            .lookup(table, raw.len())
+            .expect("mapped table")
+            .write_bytes(&raw)
+            .expect("write the table");
+
+        let bufs = q
+            .walk_indirect_table(&physmap, table, 32, q.size())
+            .unwrap_or_else(|| panic!("a table at offset {shift}"));
+        assert!(matches!(
+            bufs[..],
+            [
+                ChainBuf::Readable {
+                    addr: 0x1122_3344_5566_7788,
+                    len: 0x99AA
+                },
+                ChainBuf::Writable {
+                    addr: 0x2000,
+                    len: 64
+                },
+            ]
+        ));
+    }
+}
+
 #[test]
 fn indirect_len_not_multiple_of_16_rejected() {
     let q = VirtQueue::new(4);

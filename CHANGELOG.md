@@ -30,6 +30,9 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- A virtio device takes an indirect descriptor table at any address. It
+  refused one that was not 8-byte aligned, which VirtIO does not
+  require.
 
 ### Security
 
