@@ -54,6 +54,9 @@ pub(super) enum WorkerMsg {
     /// A pause or a drain began. It carries nothing: the worker reads
     /// the gate before every wait.
     Wake,
+    /// The device is halting. The worker leaves once it has run what
+    /// was queued before this.
+    Stop,
 }
 
 impl From<BlkIoRequest> for WorkerMsg {
@@ -62,13 +65,29 @@ impl From<BlkIoRequest> for WorkerMsg {
     }
 }
 
-/// The next request already queued, passing over wakes.
-fn queued(rx: &mpsc::Receiver<WorkerMsg>) -> Option<BlkIoRequest> {
+/// What a worker does next.
+enum Next {
+    Run(BlkIoRequest),
+    /// The device halted, or dropped its sender.
+    Leave,
+}
+
+/// The next step already queued, passing over wakes.
+///
+/// A worker parked for a pause asks this too. A dropped sender must end
+/// that park: a device goes away paused, and a worker that waited for
+/// the resume would hold the backing store open for ever.
+fn queued(rx: &mpsc::Receiver<WorkerMsg>) -> Option<Next> {
+    use std::sync::mpsc::TryRecvError;
+
     loop {
         match rx.try_recv() {
-            Ok(WorkerMsg::Io(req)) => return Some(req),
+            Ok(WorkerMsg::Io(req)) => return Some(Next::Run(req)),
             Ok(WorkerMsg::Wake) => {}
-            Err(_) => return None,
+            Ok(WorkerMsg::Stop) | Err(TryRecvError::Disconnected) => {
+                return Some(Next::Leave)
+            }
+            Err(TryRecvError::Empty) => return None,
         }
     }
 }
@@ -186,7 +205,8 @@ pub(super) fn needs_backend(rtype: u32) -> bool {
     )
 }
 
-/// Serve one queue's requests until the device drops its sender.
+/// Serve one queue's requests until the device halts or drops its
+/// sender.
 ///
 /// The worker owns a reference to the backing store for its whole
 /// life, so a syscall that is still running when the device goes away
@@ -197,13 +217,13 @@ pub(super) fn blk_io_worker(
     limits: DiskLimits,
     ctx: WorkerCtx,
 ) {
-    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    use std::sync::mpsc::RecvTimeoutError;
 
     let mut bounce = Bounce::new();
     let mut done = Pass::new();
-    // Carries the one request a batch drain had to hand back because it
-    // crossed a reset boundary.
-    let mut carried: Option<BlkIoRequest> = None;
+    // Carries the one step a batch drain had to hand back: a request
+    // that crossed a reset boundary, or the end of the worker.
+    let mut carried: Option<Next> = None;
     // Requests that came before the store opened. They wait for it
     // rather than vanish with their descriptors still owed.
     let mut waiting: std::collections::VecDeque<BlkIoRequest> =
@@ -211,60 +231,60 @@ pub(super) fn blk_io_worker(
 
     loop {
         let next = carried.take().or_else(|| {
-            disk.get().is_some().then(|| waiting.pop_front()).flatten()
+            disk.is_attached()
+                .then(|| waiting.pop_front().map(Next::Run))
+                .flatten()
         });
-        let req = match next {
-            Some(req) => req,
-            None => match rx.try_recv() {
-                Ok(WorkerMsg::Io(req)) => req,
-                Ok(WorkerMsg::Wake) => continue,
-                Err(TryRecvError::Disconnected) => return,
-                Err(TryRecvError::Empty) => {
-                    // Read before every wait. A hold that starts after
-                    // this read sends a wake, which ends the wait.
-                    if ctx.gate.is_paused() {
-                        carried = ctx.gate.park_if_paused_or(|| {
-                            #[cfg(test)]
-                            if ctx
-                                .parks
-                                .parked_skips_work
-                                .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                return None;
-                            }
-                            queued(&rx)
-                        });
-                        continue;
-                    }
-                    // A request held for a store that has not opened
-                    // is looked at again on a timer: nothing wakes the
-                    // worker when the store opens.
-                    #[cfg(test)]
-                    run_park(&ctx.parks.before_wait);
-                    let got = if waiting.is_empty() {
-                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                    } else {
-                        rx.recv_timeout(STORE_POLL)
-                    };
-                    match got {
-                        Ok(WorkerMsg::Io(req)) => req,
-                        Ok(WorkerMsg::Wake)
-                        | Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
+        let req = match next.or_else(|| queued(&rx)) {
+            Some(Next::Run(req)) => req,
+            Some(Next::Leave) => return,
+            None => {
+                // Read before every wait. A hold that starts after
+                // this read sends a wake, which ends the wait.
+                if ctx.gate.is_paused() {
+                    carried = ctx.gate.park_if_paused_or(|| {
+                        #[cfg(test)]
+                        if ctx
+                            .parks
+                            .parked_skips_work
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return None;
+                        }
+                        queued(&rx)
+                    });
+                    continue;
                 }
-            },
+                // A request held for a store that has not opened
+                // is looked at again on a timer: nothing wakes the
+                // worker when the store opens.
+                #[cfg(test)]
+                run_park(&ctx.parks.before_wait);
+                let got = if waiting.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(STORE_POLL)
+                };
+                match got {
+                    Ok(WorkerMsg::Io(req)) => req,
+                    Ok(WorkerMsg::Wake) | Err(RecvTimeoutError::Timeout) => {
+                        continue
+                    }
+                    Ok(WorkerMsg::Stop)
+                    | Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
         };
 
         // `notify_queue` dispatches nothing before the store opens, and
-        // an open store stays open.
+        // an open store stays open until every worker has left.
         let Some(disk) = disk.get() else {
             waiting.push_back(req);
             continue;
         };
         run_batch(
             &rx,
-            disk,
+            &disk,
             &limits,
             &ctx,
             &mut bounce,
@@ -310,7 +330,7 @@ fn run_batch(
     bounce: &mut Bounce,
     done: &mut Pass,
     first: BlkIoRequest,
-    carried: &mut Option<BlkIoRequest>,
+    carried: &mut Option<Next>,
 ) {
     let completion = Arc::clone(&first.completion);
     let tag = first.tag;
@@ -330,7 +350,7 @@ fn run_batch(
         match queued(rx) {
             // A reset installs a fresh completion, so a request from
             // the other side of one must start its own pass.
-            Some(more)
+            Some(Next::Run(more))
                 if more.tag == tag
                     && Arc::ptr_eq(&more.completion, &completion) =>
             {

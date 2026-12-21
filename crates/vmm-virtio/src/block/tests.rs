@@ -19,6 +19,7 @@ use crate::pci::intr::{IntrGate, IntrSession};
 mod barrier;
 mod bounce;
 mod get_id;
+mod halt;
 mod inflight;
 mod multiqueue;
 mod reset;
@@ -96,6 +97,7 @@ fn quiesce_query_is_non_blocking_with_active_worker() {
         features: AtomicU64::new(0),
         workers_per_queue: 0,
         io_txs: Vec::new().into(),
+        workers: Mutex::new(Vec::new()),
         next_worker: Vec::new(),
         physmap: Arc::new(PhysMap::new()),
         interrupt: Arc::new(IntrSlot::new()),

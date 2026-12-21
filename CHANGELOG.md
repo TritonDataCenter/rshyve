@@ -30,6 +30,9 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- A virtio-blk disk closes its backing store at VM stop and at unplug. A
+  zvol gets its write cache setting back, and `zfs destroy` of a
+  detached disk no longer fails with EBUSY.
 
 ### Security
 
