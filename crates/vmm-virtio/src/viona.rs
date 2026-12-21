@@ -479,6 +479,19 @@ impl VirtioViona {
     ) -> std::io::Result<()> {
         inner.link_ref().set_features(features)
     }
+
+    /// Take the last driver's features from the kernel at a device reset.
+    ///
+    /// They choose the receive header layout and the checksum and TSO
+    /// handling, and a driver that never writes its features would
+    /// inherit them. A refusal costs only that, because one that does
+    /// write them replaces them.
+    fn clear_kernel_features(inner: &VionaInner) {
+        if let Err(e) = Self::set_kernel_features(inner, 0) {
+            slog::warn!(inner.log(), "viona kept the last driver's features";
+                "error" => %e);
+        }
+    }
 }
 
 impl VirtioDevice for VirtioViona {
@@ -775,6 +788,7 @@ impl VirtioDevice for VirtioViona {
                     stopped.set_saved(ring, None);
                 }
                 inner.ring_state.fill(RingState::Init);
+                Self::clear_kernel_features(&inner);
                 return;
             }
 
@@ -791,6 +805,12 @@ impl VirtioDevice for VirtioViona {
                         break;
                     }
                 }
+            }
+            // Only once no worker runs: the features give the header
+            // layout a worker reads and writes. A link that is about to
+            // go keeps them.
+            if stuck.is_none() {
+                Self::clear_kernel_features(&inner);
             }
             stuck
         };

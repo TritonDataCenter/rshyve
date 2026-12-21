@@ -30,6 +30,9 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- A viona device reset clears the features in the kernel too, so a
+  driver that writes none does not get the last driver's header layout
+  and offloads.
 
 ### Security
 
