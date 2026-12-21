@@ -34,12 +34,21 @@ feature, or a security fix.
   picture when the guest changes the display size, as a reset does. The
   server waited for its acknowledgements after that, and the picture
   froze after three frames.
+- An RDP client that takes only 32x32 pointers gets its own pointer when
+  the guest's is larger, rather than one it may refuse.
+- An RDP click lands at the position it names, not at the last mouse
+  move.
 
 ### Security
 
 - The VMM workspace and both standalone guest tools now require
   `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649,
   RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- The RDP server is built on IronRDP 0.15 (`ironrdp-server`), which
+  takes `rsa` to 0.10.0 and `curve25519-dalek` to 5.1.0 and so clears
+  RUSTSEC-2023-0071 and RUSTSEC-2026-0620. The three patched copies of
+  IronRDP crates are gone: IronRDP now has those fixes or a setting for
+  each.
 
 ## 0.9.0 - 2026-12-01
 

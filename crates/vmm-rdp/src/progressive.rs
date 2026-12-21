@@ -336,10 +336,7 @@ impl ProgressiveEncoder {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_graphics::color_conversion::{ycbcr_to_rgba, YCbCrBuffer};
-    use ironrdp_graphics::progressive::decode_first_pass;
-    use ironrdp_graphics::{dwt, dwt_extrapolate};
-    use ironrdp_pdu::codecs::rfx::progressive::decode_progressive_stream;
+    use ironrdp_graphics::progressive::{DecodedTile, ProgressiveDecoder};
 
     use super::*;
 
@@ -358,69 +355,11 @@ mod tests {
         px
     }
 
-    /// A decoded tile: its grid position and 64x64 R, G, B, A pixels.
-    struct DecodedTile {
-        x_idx: u16,
-        y_idx: u16,
-        pixels: Vec<u8>,
-    }
-
-    /// Decode with IronRDP's stream parser, first-pass decoder and
-    /// inverse wavelet, and classic RemoteFX's colour conversion.
-    /// IronRDP's ProgressiveDecoder is not used: it converts back from
-    /// unscaled YCbCr, the counterpart of the conversion this encoder
-    /// must not use.
-    fn decode(stream: &[u8], _width: u16, _height: u16) -> Vec<DecodedTile> {
-        let blocks = decode_progressive_stream(stream).expect("a valid stream");
-        let mut tiles = Vec::new();
-        for block in &blocks {
-            let ProgressiveBlock::Region(region) = block else {
-                continue;
-            };
-            let rex = region.uses_reduce_extrapolate();
-            for tile in &region.tiles {
-                let ProgressiveTile::Simple(t) = tile else {
-                    panic!("only simple tiles are sent");
-                };
-                let mut planes = [[0i16; 4096]; 3];
-                let data = [t.y_data, t.cb_data, t.cr_data];
-                let quant = [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr];
-                for c in 0..3 {
-                    let mut sign = [0i8; 4096];
-                    decode_first_pass(
-                        data[c],
-                        &region.quant_vals[usize::from(quant[c])],
-                        &ComponentCodecQuant::LOSSLESS,
-                        rex,
-                        &mut planes[c],
-                        &mut sign,
-                    )
-                    .expect("RLGR decodes");
-                    let mut temp = [0i16; 4096];
-                    if rex {
-                        dwt_extrapolate::decode(&mut planes[c], &mut temp);
-                    } else {
-                        dwt::decode(&mut planes[c], &mut temp);
-                    }
-                }
-                let mut pixels = vec![0u8; 4096 * 4];
-                ycbcr_to_rgba(
-                    YCbCrBuffer {
-                        y: &planes[0],
-                        cb: &planes[1],
-                        cr: &planes[2],
-                    },
-                    &mut pixels,
-                )
-                .expect("colour conversion");
-                tiles.push(DecodedTile {
-                    x_idx: t.x_idx,
-                    y_idx: t.y_idx,
-                    pixels,
-                });
-            }
-        }
-        tiles
+    /// Decode as a client does, with IronRDP's own decoder.
+    fn decode(stream: &[u8], width: u16, height: u16) -> Vec<DecodedTile> {
+        ProgressiveDecoder::new()
+            .decode_bitmap(1, 1, width, height, stream)
+            .expect("a valid stream")
     }
 
     /// The largest difference of any channel between the decoded tiles
