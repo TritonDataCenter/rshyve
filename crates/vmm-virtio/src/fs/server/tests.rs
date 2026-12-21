@@ -4,6 +4,7 @@
 
 //! Wire-format tests for the FUSE dispatcher.
 
+use super::super::passthrough::may_lack_write_privilege;
 use super::*;
 use fuse::linux_oflags as lx;
 
@@ -371,7 +372,17 @@ fn o_trunc_still_works_on_a_writable_share() {
     let srv = server_on(&dir, false);
     let nodeid = seeded_file(&dir, &srv);
     let flags = lx::O_WRONLY | lx::O_TRUNC;
-    assert_eq!(reply_error(&srv, &open_request(nodeid, flags)), 0);
+    let error = reply_error(&srv, &open_request(nodeid, flags));
+    // illumos procfs gives a descriptor no wider mode than it has, unless
+    // the caller is privileged. The refusal must leave the file alone.
+    if may_lack_write_privilege() && error == -libc::EACCES {
+        assert_eq!(
+            std::fs::read(dir.path().join("payload")).expect("read back"),
+            b"KEEP THIS DATA"
+        );
+        return;
+    }
+    assert_eq!(error, 0);
     assert!(std::fs::read(dir.path().join("payload"))
         .expect("read back")
         .is_empty());

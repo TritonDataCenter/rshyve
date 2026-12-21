@@ -25,6 +25,9 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- A writable virtio-fs share warns at startup when the VMM does not run
+  as root. illumos then refuses the guest each write to a file that
+  exists.
 
 ### Fixed
 

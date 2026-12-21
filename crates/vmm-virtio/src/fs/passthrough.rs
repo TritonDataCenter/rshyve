@@ -53,7 +53,7 @@ use self::tables::{
     DirSnapshot, FileType, Handle, HandleTable, Inode, InodeTable,
 };
 
-pub use self::sys::{raise_fd_limit, validate_name};
+pub use self::sys::{may_lack_write_privilege, raise_fd_limit, validate_name};
 pub use self::tables::PtLimits;
 
 // ---------------------------------------------------------------------------

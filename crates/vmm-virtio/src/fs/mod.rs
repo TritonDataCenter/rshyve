@@ -162,6 +162,12 @@ impl VirtioFs {
                 "virtio-fs could not raise the fd limit"; "error" => %error
             ),
         }
+        if !opts.read_only && passthrough::may_lack_write_privilege() {
+            slog::warn!(log, "virtio-fs: this VMM does not run as root, so the \
+                guest may be refused each write to a file that exists; run it \
+                as root or export the share with ro";
+                "path" => %opts.path.display());
+        }
         let pt = Passthrough::new(&opts.path, opts.read_only).map_err(|e| {
             anyhow::anyhow!(
                 "open passthrough root '{}': {}",
