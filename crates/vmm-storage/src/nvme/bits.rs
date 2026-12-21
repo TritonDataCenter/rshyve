@@ -449,12 +449,16 @@ pub const IDENT_NS_NGUID: std::ops::Range<usize> = 104..120;
 /// Where Identify Namespace holds the EUI64 (bytes 120-127).
 pub const IDENT_NS_EUI64: std::ops::Range<usize> = 120..128;
 
-/// The physical block and best write size a namespace reports, in bytes.
+/// The block and write sizes a namespace reports, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NsHints {
-    /// The atomic unit and preferred write, deallocate granularity and
-    /// alignment.
+    /// The preferred write and deallocate granularity and alignment.
     pub physical_bytes: u32,
+    /// The size up to which the store writes an aligned block whole or
+    /// not at all, a power loss included. `None` when the store does not
+    /// promise one: a guest that trusts this drops its own protection
+    /// against torn writes, so a block size alone must not set it.
+    pub atomic_bytes: Option<u32>,
     /// The optimal write size.
     pub optimal_write_bytes: u32,
 }
@@ -511,15 +515,19 @@ pub fn build_identify_namespace(
                 .to_le_bytes()
         };
         let phys = lbas(h.physical_bytes);
-        // NSFEAT bit 1: NAWUN, NAWUPF and NACWU hold; bit 4: NPWG to NOWS.
-        data[24] = (1 << 1) | (1 << 4);
-        // NAWUN, NAWUPF; NACWU stays 0.
-        data[34..36].copy_from_slice(&phys);
-        data[36..38].copy_from_slice(&phys);
-        // NABSN, NABSPF: atomic writes do not cross a physical block;
-        // NABO stays 0.
-        data[40..42].copy_from_slice(&phys);
-        data[44..46].copy_from_slice(&phys);
+        // NSFEAT bit 4: NPWG to NOWS hold.
+        data[24] = 1 << 4;
+        if let Some(atomic) = h.atomic_bytes.map(lbas) {
+            // NSFEAT bit 1: NAWUN, NAWUPF and NACWU hold.
+            data[24] |= 1 << 1;
+            // NAWUN, NAWUPF; NACWU stays 0.
+            data[34..36].copy_from_slice(&atomic);
+            data[36..38].copy_from_slice(&atomic);
+            // NABSN, NABSPF: an atomic write does not cross a boundary of
+            // its own size; NABO stays 0.
+            data[40..42].copy_from_slice(&atomic);
+            data[44..46].copy_from_slice(&atomic);
+        }
         // NPWG, NPWA, NPDG, NPDA, NOWS.
         data[64..66].copy_from_slice(&phys);
         data[66..68].copy_from_slice(&phys);
@@ -680,6 +688,7 @@ mod tests {
     fn a_512e_namespace_reports_its_4k_physical_block() {
         let hints = NsHints {
             physical_bytes: 4096,
+            atomic_bytes: Some(4096),
             optimal_write_bytes: 32 * 4096,
         };
         let d = build_identify_namespace(
@@ -714,6 +723,22 @@ mod tests {
         assert_eq!((d[24], d[33]), (0x12, 0));
         assert_eq!(u16_at(&d, 36), 0);
         assert_eq!(u16_at(&d, 72), 31);
+        // A block size is no promise of atomic writes.
+        let d = build_identify_namespace(
+            1000,
+            512,
+            false,
+            Some(NsHints {
+                atomic_bytes: None,
+                ..hints
+            }),
+            false,
+            [0; 16],
+            [0; 8],
+        );
+        assert_eq!(d[24], 0x10);
+        assert!(d[34..46].iter().all(|&b| b == 0));
+        assert_eq!(u16_at(&d, 64), 7);
         // No hints: none of it.
         let d = build_identify_namespace(
             1000, 512, false, None, false, [0; 16], [0; 8],

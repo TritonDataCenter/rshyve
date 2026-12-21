@@ -60,6 +60,13 @@ pub struct RingShape {
     pub zeroing: bool,
 }
 
+/// What a MantaBlock engine writes whole or not at all: each 4 KiB block
+/// of the volume.
+///
+/// The engine's own guarantee, stated here because AttachOk has no field
+/// for it. An engine or a protocol version without it must not get here.
+const ATOMIC_BYTES: u32 = 4096;
+
 /// The text form's version. A new field takes a new version.
 const SHAPE_V1: &str = "1";
 
@@ -102,6 +109,7 @@ impl RingShape {
             },
             hints: Some(NsHints {
                 physical_bytes: 4096,
+                atomic_bytes: Some(ATOMIC_BYTES),
                 optimal_write_bytes: self.part_blocks * 4096,
             }),
             ..NvmeConfig::default()

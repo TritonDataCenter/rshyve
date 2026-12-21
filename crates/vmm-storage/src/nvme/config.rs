@@ -70,7 +70,7 @@ pub struct NvmeConfig {
     pub volatile_write_cache: bool,
     pub msi_policy: MsiPolicy,
     pub deallocation: Deallocation,
-    /// The physical block and optimal write size to report.
+    /// The physical block, atomic and optimal write sizes to report.
     pub hints: Option<super::bits::NsHints>,
 }
 
