@@ -24,10 +24,12 @@ const UQ_GR: u32 = 3;
 /// Golomb-Rice mode: shrink after a non-zero value.
 const DQ_GR: u32 = 3;
 
-/// Bits written most significant first.
+/// Bits written most significant first, a 32-bit word at a time.
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
-    acc: u8,
+    /// The low `used` bits are pending; the bits above them are stale.
+    acc: u64,
+    /// Always below 32 between calls.
     used: u32,
 }
 
@@ -40,35 +42,48 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    fn bit(&mut self, bit: bool) {
-        self.acc = (self.acc << 1) | u8::from(bit);
-        self.used += 1;
-        if self.used == 8 {
-            self.out.push(self.acc);
-            (self.acc, self.used) = (0, 0);
-        }
-    }
-
-    fn repeat(&mut self, count: u32, bit: bool) {
-        for _ in 0..count {
-            self.bit(bit);
-        }
-    }
-
-    /// The low `count` bits of `value`, most significant first.
+    /// The low `count` bits of `value`, most significant first. `count`
+    /// is at most 32, and `value` has no bits above them.
+    #[inline(always)]
     fn bits(&mut self, count: u32, value: u32) {
-        for i in (0..count).rev() {
-            self.bit(value >> i & 1 == 1);
+        debug_assert!(count <= 32 && u64::from(value) >> count == 0);
+        self.acc = (self.acc << count) | u64::from(value);
+        self.used += count;
+        if self.used >= 32 {
+            self.used -= 32;
+            let word = (self.acc >> self.used) as u32;
+            self.out.extend_from_slice(&word.to_be_bytes());
         }
+    }
+
+    fn bit(&mut self, bit: bool) {
+        self.bits(1, u32::from(bit));
+    }
+
+    /// `count` ones, then a zero.
+    #[inline(always)]
+    fn unary(&mut self, mut count: u32) {
+        while count >= 32 {
+            self.bits(32, u32::MAX);
+            count -= 32;
+        }
+        self.bits(count + 1, ((1u64 << (count + 1)) - 2) as u32);
     }
 
     /// Pad the last byte with zeros.
-    fn finish(mut self) {
-        if self.used > 0 {
-            self.acc <<= 8 - self.used;
-            self.out.push(self.acc);
-        }
+    fn finish(self) {
+        let word = ((self.acc << (32 - self.used)) as u32).to_be_bytes();
+        let bytes = self.used.div_ceil(8) as usize;
+        self.out.extend_from_slice(&word[..bytes]);
     }
+}
+
+/// How many zeros `input` starts with, looked for four at a time.
+#[inline(always)]
+fn leading_zeros(input: &[i16]) -> usize {
+    let (fours, _) = input.as_chunks::<4>();
+    let whole = fours.iter().take_while(|c| **c == [0; 4]).count() * 4;
+    whole + input[whole..].iter().take_while(|v| **v == 0).count()
 }
 
 /// Append the RLGR1 code for `input` to `out`.
@@ -81,8 +96,7 @@ pub(crate) fn encode(input: &[i16], out: &mut Vec<u8>) {
         let k = kp >> LS_GR;
         if k != 0 {
             // Run-length mode: a run of zeros, then the value ending it.
-            let mut zeros =
-                input[i..].iter().take_while(|v| **v == 0).count() as u32;
+            let mut zeros = leading_zeros(&input[i..]) as u32;
             i += zeros as usize;
             let mut k = k;
             while zeros >= 1 << k {
@@ -124,8 +138,7 @@ pub(crate) fn encode(input: &[i16], out: &mut Vec<u8>) {
 fn golomb_rice(w: &mut BitWriter<'_>, krp: &mut u32, value: u32) {
     let kr = *krp >> LS_GR;
     let quotient = value >> kr;
-    w.repeat(quotient, true);
-    w.bit(false);
+    w.unary(quotient);
     w.bits(kr, value & ((1 << kr) - 1));
     if quotient == 0 {
         *krp = krp.saturating_sub(2);
