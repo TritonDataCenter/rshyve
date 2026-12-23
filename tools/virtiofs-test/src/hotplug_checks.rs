@@ -76,9 +76,10 @@ fn wait_for_hotplug(
     onlined: &mut BTreeSet<String>,
 ) -> (Snapshot, Duration) {
     let start = Instant::now();
-    // The guest kernel has CONFIG_MEMORY_HOTPLUG_DEFAULT_ONLINE, so a
-    // new block should online itself within half the deadline. After
-    // that the guest onlines it, and the report names the path used.
+    // The guest kernel has CONFIG_MHP_DEFAULT_ONLINE_TYPE_ONLINE_AUTO,
+    // so a new block should online itself within half the deadline.
+    // After that the guest onlines it, and the report names the path
+    // used.
     let hand_online_at = spec.timeout / 2;
 
     loop {
