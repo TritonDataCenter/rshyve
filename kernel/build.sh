@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-KERNEL_VERSION="${1:-6.12.13}"
+KERNEL_VERSION="${1:-6.12.118}"
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXTRA_CONFIG="${KERNEL_EXTRA_CONFIG:-}"
@@ -33,7 +33,7 @@ OUT_SUFFIX="${KERNEL_OUT_SUFFIX:-}"
 # tested. The digests are kernel.org's own, from sha256sums.asc for the
 # release. Adding a version means adding its line here first.
 declare -A KERNEL_SHA256=(
-    [6.12.13]=f3ebdeea9e555b4cface44e29670056f4024541e6bd222fbcf776c818974fbba
+    [6.12.118]=08308460320e852ac0745b2be3c7ae1cd81bdad713506ed7d817ba1ec9e1a5a5
 )
 WANT_SHA256="${KERNEL_SHA256[$KERNEL_VERSION]:-}"
 if [ -z "$WANT_SHA256" ]; then
@@ -112,7 +112,7 @@ make ARCH=x86_64 olddefconfig
 
 echo '=== Config summary ==='
 grep -c '=y' .config | xargs printf 'Static options: %s\n'
-grep -c '=m' .config | xargs printf 'Module options: %s (should be 0)\n'
+grep -c '=m\$' .config | xargs printf 'Module options: %s (should be 0)\n'
 
 # The resolved config. A candidate until the compile succeeds, so a
 # failed run cannot dirty the tracked copy; the candidate stays behind
@@ -139,15 +139,22 @@ sh /build/check-config.sh /build/config-fastboot\${OUT_SUFFIX}.candidate /build 
     exit 1
 }
 
-# A kernel named sandbox runs hostile code. These two stay off whatever
-# fragment list a caller passed, so a short list cannot produce one.
+# A kernel named sandbox runs hostile code. Guest-local vsock stays off
+# and user namespaces stay shut at boot whatever fragment list a caller
+# passed, so a short list cannot produce one without either.
 if [ \"\${OUT_SUFFIX}\" = -sandbox ]; then
-    for sym in CONFIG_USER_NS CONFIG_VSOCKETS_LOOPBACK; do
-        if grep -q \"^\$sym=\" .config; then
-            echo \"BUILD-FAIL: \$sym is on in a sandbox kernel\"
-            exit 1
-        fi
-    done
+    if grep -q '^CONFIG_VSOCKETS_LOOPBACK=' .config; then
+        echo 'BUILD-FAIL: CONFIG_VSOCKETS_LOOPBACK is on in a sandbox kernel'
+        exit 1
+    fi
+    if ! grep -q '^CONFIG_CMDLINE=.*[\" ]sysctl\.user\.max_user_namespaces=0[\" ]' .config; then
+        echo 'BUILD-FAIL: a sandbox kernel must boot with user namespaces shut'
+        exit 1
+    fi
+    if ! grep -q '^CONFIG_PROC_SYSCTL=y' .config; then
+        echo 'BUILD-FAIL: without CONFIG_PROC_SYSCTL the kernel ignores sysctl. boot parameters'
+        exit 1
+    fi
 fi
 
 make ARCH=x86_64 -j\$(nproc) bzImage 2>&1 | tail -20
