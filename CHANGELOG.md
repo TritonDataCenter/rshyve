@@ -18,7 +18,7 @@ feature, or a security fix.
 
 ### Changed
 
-- The sandbox guest kernel is Linux 6.12.118, from 6.12.13, and builds
+- The sandbox guest kernel is Linux 6.12.123, from 6.12.13, and builds
   what Docker bridge networking and CI jobs need: user namespaces, cgroup
   BPF, CFS bandwidth, bridge netfilter, the xtables and nf_tables options
   Docker uses, and binfmt_misc. User namespaces are shut at boot; an image

@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-KERNEL_VERSION="${1:-6.12.118}"
+KERNEL_VERSION="${1:-6.12.123}"
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXTRA_CONFIG="${KERNEL_EXTRA_CONFIG:-}"
@@ -33,7 +33,7 @@ OUT_SUFFIX="${KERNEL_OUT_SUFFIX:-}"
 # tested. The digests are kernel.org's own, from sha256sums.asc for the
 # release. Adding a version means adding its line here first.
 declare -A KERNEL_SHA256=(
-    [6.12.118]=08308460320e852ac0745b2be3c7ae1cd81bdad713506ed7d817ba1ec9e1a5a5
+    [6.12.123]=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5
 )
 WANT_SHA256="${KERNEL_SHA256[$KERNEL_VERSION]:-}"
 if [ -z "$WANT_SHA256" ]; then

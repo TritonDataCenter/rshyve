@@ -42,7 +42,7 @@ permissions:
   contents: read
 
 env:
-  KERNEL_VERSION: "6.12.118"
+  KERNEL_VERSION: "6.12.123"
   # kernel/sandbox.config records why each fragment is here. Two rules
   # this list must keep:
   #
