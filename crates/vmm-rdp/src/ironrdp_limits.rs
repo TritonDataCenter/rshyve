@@ -21,8 +21,11 @@ const FLAG_FIRST: u32 = 0x1;
 /// How long a server that means to refuse something gets to do it.
 const REFUSAL: Duration = Duration::from_millis(500);
 
+/// The channel that carries the dynamic ones is static, but IronRDP takes
+/// its bound from theirs. No channel this server offers has the static
+/// bound for its own.
 #[test]
-fn a_static_channel_message_may_not_declare_more_than_the_bound() {
+fn a_drdynvc_message_may_not_declare_more_than_the_bound() {
     let addr = free_addr();
     let server = start(config(addr)).expect("start");
     run(async {

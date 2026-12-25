@@ -28,7 +28,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ironrdp_egfx::pdu::PixelFormat;
+use ironrdp_egfx::pdu::{
+    CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet, PixelFormat,
+};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_server::{
@@ -397,7 +399,13 @@ impl Egfx {
         if !gfx.is_ready() {
             return None;
         }
-        if render.connection != st.connection {
+        // A client can open the pipeline again during a session, as mstsc
+        // does when its decoder loses track. It has no surface then, and
+        // IronRDP numbers the next one from 0 again.
+        let lost = st
+            .surface
+            .is_some_and(|(id, _, _)| gfx.get_surface(id).is_none());
+        if lost || render.connection != st.connection {
             render.encoder = ProgressiveEncoder::new();
             render.connection = st.connection;
             render.sent_surface = None;
@@ -420,7 +428,7 @@ impl Egfx {
         };
 
         let surface_id = match st.surface {
-            Some((id, w, h)) if (w, h) == (width, height) => id,
+            Some((id, w, h)) if !lost && (w, h) == (width, height) => id,
             previous => {
                 if previous.is_some() {
                     // Deletes the old surface and resets the output, to
@@ -739,8 +747,24 @@ impl GraphicsPipelineHandler for Handler {
         slog::debug!(self.log, "EGFX client capabilities"; "caps" => format!("{pdu:?}"));
     }
 
-    fn on_ready(&mut self, negotiated: &ironrdp_egfx::pdu::CapabilitySet) {
+    fn on_ready(&mut self, negotiated: &CapabilitySet) {
         slog::info!(self.log, "EGFX ready"; "negotiated" => format!("{negotiated:?}"));
+    }
+
+    /// Every frame is RemoteFX Progressive, which a thin client and the
+    /// version 12 sets do not take. Such a client gets the bitmap path,
+    /// and must not be told that EGFX is open as well.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        match negotiated {
+            CapabilitySet::V8 { flags } => {
+                !flags.contains(CapabilitiesV8Flags::THIN_CLIENT)
+            }
+            CapabilitySet::V8_1 { flags } => {
+                !flags.contains(CapabilitiesV81Flags::THIN_CLIENT)
+            }
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
+            _ => true,
+        }
     }
 
     fn max_frames_in_flight(&self) -> u32 {
@@ -754,8 +778,8 @@ pub(crate) mod tests {
 
     use ironrdp_dvc::DvcProcessor;
     use ironrdp_egfx::pdu::{
-        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet,
-        FrameAcknowledgePdu, GfxPdu, QueueDepth,
+        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, FrameAcknowledgePdu,
+        GfxPdu, QueueDepth,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
     use vmm_devices::display::Rect;
@@ -1038,16 +1062,76 @@ pub(crate) mod tests {
     /// Open `handle`'s channel and negotiate version 10.7, as the macOS
     /// client does.
     fn ready(handle: &GfxServerHandle) {
+        handle.lock().unwrap().start(CHANNEL).expect("start");
+        advertise(handle, V10_7);
+        assert!(handle.lock().unwrap().is_ready());
+    }
+
+    const V10_7: CapabilitySet = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE,
+    };
+
+    /// Tell the server what the client takes, on an open channel.
+    fn advertise(handle: &GfxServerHandle, caps: CapabilitySet) {
         let caps = GfxPdu::CapabilitiesAdvertise(
-            CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::SMALL_CACHE,
-            }]),
+            CapabilitiesAdvertisePdu::from_typed(&[caps]),
         );
         let bytes = ironrdp_core::encode_vec(&caps).expect("encode caps");
         let mut gfx = handle.lock().unwrap();
-        gfx.start(CHANNEL).expect("start");
         gfx.process(CHANNEL, &bytes).expect("process caps");
-        assert!(gfx.is_ready());
+    }
+
+    /// mstsc and the macOS client advertise again on the open channel to
+    /// start their decoder over. They have no surface and no pixels then,
+    /// though the display did not change.
+    #[test]
+    fn a_client_that_advertises_again_gets_the_whole_display() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        assert_eq!(h.egfx.update(&display), Some(true));
+        assert_eq!(h.egfx.update(&display), None, "nothing changed");
+
+        advertise(&h.handle, V10_7);
+        assert!(h.surfaces().is_empty());
+        assert_eq!(h.egfx.update(&display), Some(true));
+        assert_eq!(h.surfaces(), [(200, 100)]);
+        let tiles = h.egfx.render.lock().unwrap().tiles_sent;
+        assert_eq!(tiles, 4 * 2, "every tile");
+    }
+
+    /// `active` keeps the bitmap path off, so it must stay false for a
+    /// client that would refuse each EGFX frame.
+    #[test]
+    fn a_client_that_takes_no_progressive_frame_is_left_to_the_bitmaps() {
+        let display = FakeDisplay::new(200, 100);
+        for (caps, taken) in [
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::THIN_CLIENT,
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::THIN_CLIENT
+                        | CapabilitiesV81Flags::AVC420_ENABLED,
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+                true,
+            ),
+        ] {
+            let h = Harness::new();
+            h.handle.lock().unwrap().start(CHANNEL).expect("start");
+            advertise(&h.handle, caps);
+            assert_eq!(h.egfx.active(), taken);
+            assert_eq!(h.egfx.update(&display), taken.then_some(true));
+        }
     }
 
     /// A display whose `read_rect` waits until the test lets it go, and
