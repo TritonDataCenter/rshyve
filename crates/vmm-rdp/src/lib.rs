@@ -48,6 +48,7 @@ use ironrdp_server::{
     Credentials, TlsIdentityCtx,
 };
 use tokio::sync::Notify;
+use vmm_core::ratelimit::TokenBucket;
 use vmm_devices::audio::AudioBroker;
 use vmm_devices::display::DisplaySource;
 use vmm_devices::InputBroker;
@@ -178,8 +179,12 @@ async fn serve(
 ) {
     let rt = tokio::runtime::Handle::current();
     let logins = peer::Logins::new();
+    let accepts = TokenBucket::new(ACCEPT_BURST, ACCEPT_EVERY);
     let mut failing = false;
     loop {
+        while !accepts.take() {
+            tokio::time::sleep(ACCEPT_POLL).await;
+        }
         let conn = loop {
             match listener.try_accept() {
                 Ok(Some(conn)) => {
@@ -197,6 +202,7 @@ async fn serve(
                 }
             }
         };
+        let from = conn.from();
         let conn = match connect(conn, &rt, log) {
             Ok(c) => c,
             Err(e) => {
@@ -204,14 +210,9 @@ async fn serve(
                 continue;
             }
         };
-        let (place, crowded) = logins.enter(&conn.peer).await;
+        let place = logins.enter(&conn.peer, from).await;
         let server = new_server(&conn, place);
         tokio::task::spawn_local(attend(conn, server, log.clone()));
-        if crowded {
-            // Else a flood of connections would cut a real login before
-            // it is done, and spend this thread on TLS handshakes.
-            tokio::time::sleep(CROWDED_GAP).await;
-        }
     }
 }
 
@@ -275,8 +276,11 @@ fn connect(
 /// How often the listener is checked for a new connection.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
-/// How long the next connection waits once one had to be cut for the last.
-const CROWDED_GAP: Duration = Duration::from_millis(500);
+/// How many connections are taken at once, and how often one more after
+/// that. Each can cost this thread a TLS handshake, or a password check,
+/// while it serves the session.
+const ACCEPT_BURST: u32 = 16;
+const ACCEPT_EVERY: Duration = Duration::from_millis(100);
 
 /// How long a wrong password goes unanswered.
 const REJECTED_HOLD: Duration = Duration::from_secs(1);

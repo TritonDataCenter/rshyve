@@ -10,6 +10,7 @@
 //! right, and the one before it has left.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -71,8 +72,11 @@ impl Peer {
         connection: impl std::future::Future<Output = T>,
     ) -> Option<T> {
         tokio::select! {
-            ended = connection => Some(ended),
+            // The cut first: a login that is both due and cut would end
+            // the session before it and then be dropped itself.
+            biased;
             () = self.cut.notified() => None,
+            ended = connection => Some(ended),
         }
     }
 
@@ -95,12 +99,14 @@ impl Peer {
 /// up to [`crate::PRE_LOGIN_BYTES`], for anyone who connects.
 pub(crate) const MAX_LOGINS: usize = 4;
 
-/// The clients that are logging in, oldest first. Past [`MAX_LOGINS`] the
-/// oldest gives way, as on the VNC server, so sockets that never speak do
-/// not keep anyone out.
+/// The clients that are logging in, oldest first, and where each is from.
+///
+/// Past [`MAX_LOGINS`] one gives way, so sockets that never speak do not
+/// keep anyone out. It is the oldest from the address with the most, so
+/// one host's sockets push out each other and no one else.
 pub(crate) struct Logins {
     places: Arc<Semaphore>,
-    waiting: Mutex<VecDeque<Arc<Peer>>>,
+    waiting: Mutex<VecDeque<(Option<IpAddr>, Arc<Peer>)>>,
 }
 
 impl Logins {
@@ -111,23 +117,39 @@ impl Logins {
         })
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<Peer>>> {
+    fn waiting(
+        &self,
+    ) -> std::sync::MutexGuard<'_, VecDeque<(Option<IpAddr>, Arc<Peer>)>> {
         self.waiting.lock().expect("rdp: logins lock")
     }
 
-    /// Let `peer` in. The oldest is cut to make room when there is none,
-    /// and is gone before this returns; whether one was.
+    /// Who gives way to a client from `next`.
+    fn gives_way(&self, next: Option<IpAddr>) -> Option<Arc<Peer>> {
+        let waiting = self.waiting();
+        let held = |from: Option<IpAddr>| {
+            waiting.iter().filter(|(f, _)| *f == from).count()
+                + usize::from(from == next)
+        };
+        let most = waiting.iter().map(|(from, _)| held(*from)).max()?;
+        waiting
+            .iter()
+            .find(|(from, _)| held(*from) == most)
+            .map(|(_, peer)| Arc::clone(peer))
+    }
+
+    /// Let `peer`, a client from `from`, in. One that gives way for it is
+    /// gone before this returns.
     pub(crate) async fn enter(
         self: &Arc<Self>,
         peer: &Arc<Peer>,
-    ) -> (Place, bool) {
+        from: Option<IpAddr>,
+    ) -> Place {
         let free = Arc::clone(&self.places).try_acquire_owned().ok();
-        let full = free.is_none();
         let permit = match free {
             Some(permit) => permit,
             None => {
-                if let Some(oldest) = self.waiting().front() {
-                    oldest.cut.notify_one();
+                if let Some(other) = self.gives_way(from) {
+                    other.cut.notify_one();
                 }
                 Arc::clone(&self.places)
                     .acquire_owned()
@@ -135,13 +157,12 @@ impl Logins {
                     .expect("rdp: the places are never closed")
             }
         };
-        self.waiting().push_back(Arc::clone(peer));
-        let place = Place {
+        self.waiting().push_back((from, Arc::clone(peer)));
+        Place {
             logins: Arc::clone(self),
             peer: Arc::clone(peer),
             _permit: permit,
-        };
-        (place, full)
+        }
     }
 }
 
@@ -156,7 +177,7 @@ impl Drop for Place {
     fn drop(&mut self) {
         self.logins
             .waiting()
-            .retain(|p| !Arc::ptr_eq(p, &self.peer));
+            .retain(|(_, p)| !Arc::ptr_eq(p, &self.peer));
     }
 }
 
@@ -244,6 +265,45 @@ mod tests {
             assert!(seat.take(&next).await);
             ours.borrow_mut().push("taken");
             assert_eq!(*ours.borrow(), ["gone", "taken"]);
+        });
+    }
+
+    /// The task of a connection may be polled only after both its login
+    /// and its cut came. It must not end a session on its way out.
+    #[test]
+    fn a_connection_that_is_cut_does_nothing_more() {
+        run(async {
+            let peer = peer();
+            peer.cut.notify_one();
+            let mut ran = false;
+            let ended = peer.run(async { ran = true }).await;
+            assert!(ended.is_none());
+            assert!(!ran);
+        });
+    }
+
+    #[test]
+    fn the_host_with_the_most_logins_gives_way() {
+        run(async {
+            let from = |n: u8| Some(IpAddr::from([192, 0, 2, n]));
+            let logins = Logins::new();
+            let peers = [peer(), peer(), peer(), peer(), peer(), peer()];
+            let mut places = Vec::new();
+            for (peer, host) in peers.iter().zip([1, 2, 2, 2]) {
+                places.push(logins.enter(peer, from(host)).await);
+            }
+            for next in [1, 2, 3] {
+                let goes = logins.gives_way(from(next));
+                assert!(is(goes.as_ref(), &peers[1]), "for {next}");
+            }
+
+            // No host stands out, so the oldest goes.
+            places.truncate(2);
+            for (peer, host) in peers[4..].iter().zip([3, 4]) {
+                places.push(logins.enter(peer, from(host)).await);
+            }
+            let goes = logins.gives_way(from(5));
+            assert!(is(goes.as_ref(), &peers[0]));
         });
     }
 

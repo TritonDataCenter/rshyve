@@ -28,8 +28,9 @@ feature, or a security fix.
 - A new RDP login takes the display from the client before it, once its
   password is right. That client is told that another one took over, if
   it still reads, and keys and buttons it held are released. Up to four
-  clients can be logging in at a time, and past that the oldest gives way,
-  so clients that connect and say nothing no longer keep the others out.
+  clients can be logging in at a time. Past that the host with the most
+  gives one up, so one host that connects and says nothing no longer keeps
+  the others out.
 
 ### Fixed
 

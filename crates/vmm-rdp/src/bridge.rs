@@ -8,7 +8,7 @@
 //! duplex that two plain threads keep filled.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -105,11 +105,25 @@ impl Conn {
         }
     }
 
-    fn shutdown(&self) -> io::Result<()> {
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.shutdown(Shutdown::Both),
-            Self::Unix(s) => s.shutdown(Shutdown::Both),
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
         }
+    }
+
+    /// The host the client is on, if it can be told: its address, or the
+    /// /64 it is in, as a host can use any address of that.
+    pub(crate) fn from(&self) -> Option<IpAddr> {
+        let Self::Tcp(s) = self else {
+            return None;
+        };
+        Some(match s.peer_addr().ok()?.ip().to_canonical() {
+            IpAddr::V6(ip) => {
+                IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64))
+            }
+            v4 => v4,
+        })
     }
 }
 
@@ -323,12 +337,12 @@ impl Closer {
 
 impl Drop for Closer {
     fn drop(&mut self) {
-        shutdown(&self.conn, &self.log);
+        shutdown(&self.conn, Shutdown::Both, &self.log);
     }
 }
 
-fn shutdown(conn: &Conn, log: &slog::Logger) {
-    match conn.shutdown() {
+fn shutdown(conn: &Conn, how: Shutdown, log: &slog::Logger) {
+    match conn.shutdown(how) {
         Err(e) if e.kind() != io::ErrorKind::NotConnected => {
             slog::debug!(log, "RDP socket shutdown failed"; "error" => %e);
         }
@@ -355,9 +369,9 @@ pub(crate) fn bridge(
     };
     let (ours, theirs) = tokio::io::duplex(BUF);
     let (mut from_peer, mut to_peer) = tokio::io::split(theirs);
-    // Dropped when the outbound thread leaves, so an inbound write the
+    // Set when a write to the client failed, so an inbound write the
     // server will never read stops waiting.
-    let (out_alive, mut out_gone) = tokio::sync::watch::channel(());
+    let (out_failed, mut failed) = tokio::sync::watch::channel(false);
     let mut inbound = conn.try_clone()?;
     let mut outbound = conn;
 
@@ -383,7 +397,7 @@ pub(crate) fn bridge(
                 let delivered = rt_in.block_on(async {
                     tokio::select! {
                         r = to_peer.write_all(&buf[..n]) => r.is_ok(),
-                        _ = out_gone.changed() => false,
+                        Ok(_) = failed.wait_for(|f| *f) => false,
                     }
                 });
                 if !delivered {
@@ -400,11 +414,15 @@ pub(crate) fn bridge(
     thread::Builder::new()
         .name("rdp-out".into())
         .spawn(move || {
-            let _alive = out_alive;
             let mut buf = vec![0; BUF];
-            loop {
+            let how = loop {
                 match rt_out.block_on(from_peer.read(&mut buf)) {
-                    Ok(0) | Err(_) => break,
+                    // The server said its last and still reads. A client
+                    // that is sending would take a socket closed on it for
+                    // a failure, lose what it was told and reconnect. The
+                    // closer shuts the rest.
+                    Ok(0) => break Shutdown::Write,
+                    Err(_) => break Shutdown::Both,
                     Ok(n) => {
                         writing.start();
                         let began = Instant::now();
@@ -413,7 +431,7 @@ pub(crate) fn bridge(
                         writing.stop();
                         if let Err(e) = wrote {
                             slog::debug!(log_out, "RDP client write failed"; "error" => %e);
-                            break;
+                            break Shutdown::Both;
                         }
                         backlog.written(n);
                         probes::rdp_write!(|| (
@@ -423,9 +441,10 @@ pub(crate) fn bridge(
                         ));
                     }
                 }
-            }
-            // Wakes the inbound thread out of its blocking read.
-            shutdown(&outbound, &log_out);
+            };
+            out_failed.send_replace(how == Shutdown::Both);
+            // `Both` wakes the inbound thread out of its blocking read.
+            shutdown(&outbound, how, &log_out);
         })?;
 
     Ok((ours, closer))
@@ -542,6 +561,38 @@ mod tests {
             "the stream did not end: {read:?}"
         );
         assert!(rest.len() <= 512, "{} bytes past the budget", rest.len());
+    }
+
+    /// The server's last words are often followed by input that was on its
+    /// way. Refusing that resets the connection, and the client never reads
+    /// them.
+    #[test]
+    fn a_client_still_sends_after_the_server_said_its_last() {
+        let rt = runtime();
+        let (_dir, mut client, mut server, closer) = connected(&rt);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        rt.block_on(async {
+            server.write_all(b"bye").await.expect("the last words");
+            server.shutdown().await.expect("shutdown");
+        });
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).expect("no reset");
+        assert_eq!(got, b"bye");
+
+        client.write_all(b"late").expect("still taken");
+        let mut late = [0; 4];
+        rt.block_on(server.read_exact(&mut late)).expect("read it");
+        assert_eq!(&late, b"late");
+
+        drop(server);
+        drop(closer);
+        let ended = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            client.write_all(b"x").is_err()
+        });
+        assert!(ended, "the closer left the socket open");
     }
 
     #[test]
