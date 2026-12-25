@@ -170,7 +170,13 @@ fn a_ring_the_guest_programs_under_a_hold_starts_with_the_gate() {
     VirtioDevice::queue_addr_set(&device, 0, &addressed_queue());
     VirtioDevice::reset(&device);
     VirtioDevice::queue_addr_set(&device, 1, &addressed_queue());
-    assert_eq!(steps_of(&steps), [], "a ring was programmed under the hold");
+    assert_eq!(
+        steps_of(&steps),
+        [Step::SetFeatures(0)],
+        "a ring was programmed under the hold"
+    );
+
+    clear(&steps);
 
     // The reset took the features too, so only the state goes back.
     drop(hold);

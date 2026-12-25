@@ -655,13 +655,17 @@ fn a_halted_device_refuses_a_deferred_poll() {
 fn a_reset_returns_every_ring_to_the_kernel() {
     // The guest writes 0 to the device status. No kick may reach a ring
     // until the driver programs it again, and the kernel worker must
-    // stop before the guest reuses that memory.
+    // stop before the guest reuses that memory. The last driver's
+    // features go once no worker uses them.
     let steps = Steps::default();
     let device = running_device(Arc::new(TestLink::new(&steps)));
 
     VirtioDevice::reset(&device);
 
-    assert_eq!(steps_of(&steps), [Step::RingReset(0), Step::RingReset(1)]);
+    assert_eq!(
+        steps_of(&steps),
+        [Step::RingReset(0), Step::RingReset(1), Step::SetFeatures(0)]
+    );
     let inner = device.inner.lock().expect("viona lock");
     assert_eq!(inner.negotiated_features, 0);
     assert_eq!(inner.ring_state, [RingState::Init; NET_NUM_QUEUES]);
