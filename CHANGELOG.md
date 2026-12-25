@@ -41,7 +41,7 @@ feature, or a security fix.
 - An RDP client that takes only 32x32 pointers gets its own pointer when
   the guest's is larger, rather than one it may refuse.
 - An RDP click lands at the position it names, not at the last mouse
-  move.
+  move, and the middle button of a plain RDP mouse works.
 
 ### Security
 
