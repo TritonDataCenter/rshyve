@@ -72,10 +72,10 @@ struct Deadline {
 }
 
 impl Deadline {
-    fn new(after: Duration, charge: Charge) -> Self {
+    fn new(at: Instant, charge: Charge) -> Self {
         Self {
             shared: Arc::new((Mutex::new(Arm::Armed(charge)), Condvar::new())),
-            at: Instant::now() + after,
+            at,
             watched: false,
         }
     }
@@ -179,8 +179,10 @@ fn held_for_good(still_held: &StillHeld) -> bool {
     }
 }
 
-/// The process's end, once a pause has been held for `after`.
+/// The process's end, once a pause has been held for `after` from
+/// `since`.
 fn deadline(
+    since: Instant,
     after: Duration,
     still_held: impl Fn() -> Option<bool> + Send + 'static,
     give_up: impl FnOnce() + Send + 'static,
@@ -195,7 +197,7 @@ fn deadline(
     });
     let still_held = Box::new(still_held);
     Deadline::new(
-        after,
+        since + after,
         Charge {
             still_held,
             give_up,
@@ -203,16 +205,17 @@ fn deadline(
     )
 }
 
-/// Make the first release of a stopping VM's pause, under the deadline
-/// that [`reap`] keeps for the ones after it. An error leaves the pause
-/// held, for [`reap`] to retry.
+/// Make the first release of a stopping VM's pause, begun at `since`,
+/// under the deadline that [`reap`] keeps for the ones after it. An error
+/// leaves the pause held, for [`reap`] to retry.
 pub(super) fn release_once(
+    since: Instant,
     release: impl FnOnce() -> anyhow::Result<()>,
     still_held: impl Fn() -> Option<bool> + Send + 'static,
     give_up: impl FnOnce() + Send + 'static,
     log: &Logger,
 ) -> anyhow::Result<()> {
-    let deadline = deadline(RELEASE_GIVE_UP, still_held, give_up, log);
+    let deadline = deadline(since, RELEASE_GIVE_UP, still_held, give_up, log);
     release_under(deadline, &spawn_timer, release, log)
 }
 
@@ -242,10 +245,11 @@ pub(super) struct Pause<M, R, H> {
 
 /// Retry `release` while `must_reap`. `stuck` is told when the fast
 /// tries are spent, and again when the retries end. `give_up` runs once
-/// the pause has been held for `give_up_after` from here, even when a
+/// the pause has been held for `give_up_after` from `since`, even when a
 /// release is hung, the first one included; in production it does not
 /// return.
 pub(super) fn reap<E: std::fmt::Display>(
+    since: Instant,
     cadence: Cadence,
     pause: Pause<
         impl Fn() -> Option<bool>,
@@ -256,12 +260,13 @@ pub(super) fn reap<E: std::fmt::Display>(
     give_up: impl FnOnce() + Send + 'static,
     log: &Logger,
 ) {
-    reap_with(&spawn_timer, cadence, pause, stuck, give_up, log);
+    reap_with(&spawn_timer, since, cadence, pause, stuck, give_up, log);
 }
 
 /// The same, over a caller-supplied spawn for the deadline's thread.
 fn reap_with<E: std::fmt::Display>(
     spawn: Spawn<'_>,
+    since: Instant,
     cadence: Cadence,
     pause: Pause<
         impl Fn() -> Option<bool>,
@@ -278,7 +283,7 @@ fn reap_with<E: std::fmt::Display>(
         still_held,
     } = pause;
     let mut deadline =
-        deadline(cadence.give_up_after, still_held, give_up, log);
+        deadline(since, cadence.give_up_after, still_held, give_up, log);
     let mut attempt: u64 = 0;
     loop {
         let held = must_reap();
@@ -379,7 +384,14 @@ mod tests {
             0..=7 => Err("EBUSY"),
             _ => Ok(()),
         };
-        reap(NOW, pause(|| true, release), |_| {}, never, &discard());
+        reap(
+            Instant::now(),
+            NOW,
+            pause(|| true, release),
+            |_| {},
+            never,
+            &discard(),
+        );
         assert_eq!(calls.load(Ordering::Acquire), 9);
     }
 
@@ -391,14 +403,28 @@ mod tests {
             Err("EBUSY")
         };
         let held = || calls.load(Ordering::Acquire) < 3;
-        reap(NOW, pause(held, release), |_| {}, never, &discard());
+        reap(
+            Instant::now(),
+            NOW,
+            pause(held, release),
+            |_| {},
+            never,
+            &discard(),
+        );
         assert_eq!(calls.load(Ordering::Acquire), 3);
     }
 
     #[test]
     fn nothing_is_released_when_nothing_is_held() {
         let release = || -> Result<(), &str> { panic!("released") };
-        reap(NOW, pause(|| false, release), |_| {}, never, &discard());
+        reap(
+            Instant::now(),
+            NOW,
+            pause(|| false, release),
+            |_| {},
+            never,
+            &discard(),
+        );
     }
 
     #[test]
@@ -412,6 +438,7 @@ mod tests {
             _ => Ok(()),
         };
         reap(
+            Instant::now(),
             NOW,
             pause(|| true, release),
             |stuck| reports.lock().expect("reports").push(stuck),
@@ -430,6 +457,7 @@ mod tests {
             Err("EBUSY")
         };
         reap(
+            Instant::now(),
             Cadence {
                 give_up_after: Duration::from_millis(50),
                 ..NOW
@@ -473,6 +501,7 @@ mod tests {
                         },
                     };
                     reap(
+                        Instant::now(),
                         Cadence {
                             give_up_after: Duration::from_millis(500),
                             ..NOW
@@ -501,6 +530,7 @@ mod tests {
         let (gave_up_tx, gave_up) = mpsc::channel();
         let (unblock, blocked) = mpsc::channel::<()>();
         let timed = deadline(
+            Instant::now(),
             Duration::from_millis(20),
             || None,
             move || gave_up_tx.send(()).expect("gave up"),
@@ -522,11 +552,36 @@ mod tests {
 
     #[test]
     fn a_first_release_without_its_timer_is_left_to_the_retries() {
-        let timed = deadline(HANG, || Some(true), never, &discard());
+        let timed =
+            deadline(Instant::now(), HANG, || Some(true), never, &discard());
         let no_thread = |_: Work| Err(io::Error::from(io::ErrorKind::Other));
         let release = || panic!("released");
         release_under(timed, &no_thread, release, &discard())
             .expect_err("nothing would end a release that hung");
+    }
+
+    /// The retries go on with the time the first try left them.
+    #[test]
+    fn the_first_try_and_the_retries_share_one_limit() {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let began = Instant::now();
+        let Some(since) = began.checked_sub(LIMIT) else {
+            return;
+        };
+        reap(
+            since,
+            Cadence {
+                give_up_after: LIMIT,
+                ..NOW
+            },
+            pause(|| true, || Err("EBUSY")),
+            |_| {},
+            move || gave_up_tx.send(()).expect("gave up"),
+            &discard(),
+        );
+        gave_up.recv_timeout(HANG).expect("the process ended");
+        assert!(began.elapsed() < LIMIT, "a new limit began");
     }
 
     /// A stop hung in its own release keeps the lock, and the host has no
@@ -541,6 +596,7 @@ mod tests {
         };
         reap_with(
             &|_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Instant::now(),
             Cadence {
                 fast: Duration::from_millis(5),
                 slow: Duration::from_millis(5),
@@ -565,6 +621,7 @@ mod tests {
             _ => Ok(()),
         };
         reap(
+            Instant::now(),
             NOW,
             pause(|| true, release),
             |_| {},
@@ -631,7 +688,15 @@ mod tests {
             Ok(())
         };
         let pause = pause(|| true, release);
-        reap_with(&spawn, NOW, pause, |_| {}, never, &discard());
+        reap_with(
+            &spawn,
+            Instant::now(),
+            NOW,
+            pause,
+            |_| {},
+            never,
+            &discard(),
+        );
         assert!(released.load(Ordering::Acquire));
     }
 
@@ -641,6 +706,7 @@ mod tests {
         let release = || -> Result<(), &str> { panic!("released") };
         reap_with(
             &|_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Instant::now(),
             Cadence {
                 fast: Duration::from_millis(5),
                 slow: Duration::from_millis(5),
@@ -665,6 +731,7 @@ mod tests {
                 held.store(false, Ordering::Release);
             });
             reap(
+                Instant::now(),
                 Cadence {
                     fast_tries: 1,
                     slow: Duration::from_secs(30),

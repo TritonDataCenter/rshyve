@@ -64,7 +64,7 @@ pub(super) struct MigrateDevice {
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -185,6 +185,7 @@ pub struct VmController {
     /// must never run the guest again: the destination owns the disk.
     migrated_away: AtomicBool,
     release_stuck: AtomicBool,
+    releasing_since: OnceLock<Instant>,
     /// AHCI state has no migration payload, so attached media blocks migration.
     has_ahci_cd: bool,
     /// Each engine is `None` unless the VM was started with the option
@@ -270,6 +271,7 @@ impl VmController {
             registry,
             migrated_away: AtomicBool::new(false),
             release_stuck: AtomicBool::new(false),
+            releasing_since: OnceLock::new(),
             has_ahci_cd: migration.has_ahci_cd,
             hotplug,
             cli_pci_slots,
@@ -533,6 +535,7 @@ impl VmController {
     fn retry_release(&self) {
         let run = Arc::clone(&self.run);
         reap::reap(
+            self.releasing_since(),
             reap::CADENCE,
             reap::Pause {
                 must_reap: || self.run.try_must_reap(),
@@ -592,11 +595,18 @@ impl VmController {
         vmm_machine::VmPause::resume(self.pause_gate.as_ref())
     }
 
+    /// When the first release of the stopping VM's pause began. The VM
+    /// never leaves `stopping`, so there is one such time.
+    fn releasing_since(&self) -> Instant {
+        *self.releasing_since.get_or_init(Instant::now)
+    }
+
     /// [`Self::release_pause`] as a migration ends on a stopping VM.
     /// Nobody waits for the answer, so a hung one ends the process.
     fn release_stopping(&self) -> anyhow::Result<()> {
         let run = Arc::clone(&self.run);
         reap::release_once(
+            self.releasing_since(),
             || self.release_pause(),
             move || run.try_must_reap(),
             vmm_machine::terminate_wedged,
