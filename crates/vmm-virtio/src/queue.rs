@@ -42,6 +42,18 @@ pub struct VirtqDesc {
 }
 
 impl VirtqDesc {
+    /// Decode the little-endian layout, from bytes with no alignment.
+    fn from_le_bytes(b: [u8; 16]) -> Self {
+        let [a0, a1, a2, a3, a4, a5, a6, a7, l0, l1, l2, l3, f0, f1, n0, n1] =
+            b;
+        Self {
+            addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+            len: u32::from_le_bytes([l0, l1, l2, l3]),
+            flags: u16::from_le_bytes([f0, f1]),
+            next: u16::from_le_bytes([n0, n1]),
+        }
+    }
+
     pub fn has_next(&self) -> bool {
         self.flags & bits::VRING_DESC_F_NEXT != 0
     }
@@ -809,6 +821,9 @@ impl VirtQueue {
     /// The table holds `len / 16` descriptors linked by NEXT. INDIRECT
     /// inside the table is invalid (VirtIO 1.3 sec 2.7.5.3.1).
     ///
+    /// The table can start at any address: the alignment rules of sec
+    /// 2.7 are for the ring. So each descriptor is read as bytes.
+    ///
     /// `budget` is how many more descriptors the chain can name. A
     /// chain cannot be longer than the ring (sec 2.7.5.3.1), and the
     /// direct descriptors before the table count towards that limit.
@@ -839,7 +854,9 @@ impl VirtQueue {
 
             let desc_gpa = gpa.checked_add((idx as u64).checked_mul(16)?)?;
             let sub = physmap.lookup(desc_gpa, 16)?;
-            let desc: VirtqDesc = sub.read::<VirtqDesc>().ok()?;
+            let mut raw = [0u8; 16];
+            sub.read_bytes(&mut raw).ok()?;
+            let desc = VirtqDesc::from_le_bytes(raw);
 
             if desc.is_indirect() {
                 return None;
