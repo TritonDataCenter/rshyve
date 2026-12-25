@@ -794,8 +794,12 @@ mod tests {
         assert!(!logged.contains(SECRET), "{logged}");
         assert!(!logged.contains(&secret_b64), "{logged}");
         assert!(!logged.contains("test-value"), "{logged}");
-        // The key name is what an operator needs to see.
-        assert!(logged.contains("key=root_pw"), "{logged}");
+        // The key name is what an operator needs to see. It is in a
+        // `debug!` record, which slog leaves out of a release build.
+        assert!(
+            !cfg!(debug_assertions) || logged.contains("key=root_pw"),
+            "{logged}"
+        );
     }
 
     #[test]
@@ -822,7 +826,9 @@ mod tests {
             .iter()
             .filter(|line| line.contains("unknown V1 command"))
             .count();
-        assert!(count > 0 && count <= 5, "{count}");
+        assert!(count <= 5, "{count}");
+        // slog leaves `debug!` records out of a release build.
+        assert!(count > 0 || !cfg!(debug_assertions), "{count}");
     }
 
     #[test]

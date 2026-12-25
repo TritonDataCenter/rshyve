@@ -49,7 +49,8 @@ fn fill_backlog(path: &Path) -> Option<Vec<OwnedFd>> {
 
 #[test]
 fn a_unix_connect_hands_back_a_blocking_stream() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("peer.sock");
     let listener = UnixListener::bind(&path).expect("bind");
 
@@ -67,7 +68,8 @@ fn a_unix_connect_hands_back_a_blocking_stream() {
 
 #[test]
 fn a_missing_unix_socket_is_a_connect_error_not_a_cancel() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let error = unix(&dir.path().join("absent.sock"), || false)
         .expect("not cancelled")
         .expect_err("nothing listens");
@@ -76,7 +78,8 @@ fn a_missing_unix_socket_is_a_connect_error_not_a_cancel() {
 
 #[test]
 fn a_stop_frees_a_unix_connect_to_a_full_backlog() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("full.sock");
     let _listener = short_listener(&path);
     let Some(_held) = fill_backlog(&path) else {

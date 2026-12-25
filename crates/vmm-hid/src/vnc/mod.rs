@@ -1255,7 +1255,8 @@ mod tests {
     fn halt_stops_the_vnc_thread() {
         use std::time::Instant;
 
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("temp dir");
         let path = dir.path().join("vnc.sock");
         let listener = vmm_core::unixsock::bind_restricted(
             &path,
@@ -2295,7 +2296,8 @@ mod tests {
     fn the_newest_client_wins() {
         use std::io::Read;
 
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("temp dir");
         let path = dir.path().join("vnc.sock");
         let fb = make_test_dev();
         let srv = VncServer::start(
@@ -2331,7 +2333,8 @@ mod tests {
     fn a_client_that_never_speaks_does_not_replace_the_one_served() {
         use std::io::Read;
 
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("temp dir");
         let path = dir.path().join("vnc.sock");
         let srv = VncServer::start(
             "vnc-silent",
@@ -2413,7 +2416,8 @@ mod tests {
                 .filter(|m| *m == msg)
                 .count()
         };
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("temp dir");
         let path = dir.path().join("vnc.sock");
         let srv = VncServer::start(
             "vnc-replaced",

@@ -47,9 +47,12 @@ impl Lab {
         let bin = std::env::var_os("MANTABLOCK_ENGINE")
             .expect("set MANTABLOCK_ENGINE to the mantablock-engine binary");
         let dirs = [
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
+            tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+                .unwrap(),
+            tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+                .unwrap(),
+            tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+                .unwrap(),
         ];
         let disk = tempfile::NamedTempFile::new().unwrap();
         disk.as_file().set_len(BLOCKS * PAGE as u64).unwrap();

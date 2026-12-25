@@ -542,7 +542,8 @@ mod tests {
         tokio::io::DuplexStream,
         bridge::Closer,
     ) {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("a temp dir");
         let path = dir.path().join("s");
         let listener =
             bridge::Listener::bind(&Listen::Unix(path.clone())).expect("bind");
@@ -588,7 +589,8 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let rt = watch_runtime();
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("a temp dir");
         let path = dir.path().join("s");
         let listener =
             bridge::Listener::bind(&Listen::Unix(path.clone())).expect("bind");
@@ -773,7 +775,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixStream;
 
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("a temp dir");
         let path = dir.path().join("vm.rdp");
         let mut cfg = config(free_addr());
         cfg.addr = Listen::Unix(path.clone());

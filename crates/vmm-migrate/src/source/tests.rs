@@ -14,7 +14,8 @@ fn discard() -> slog::Logger {
 /// A barrier socket that answers with `reply`, or with nothing when
 /// `reply` is `None`.
 fn barrier(reply: Option<u8>) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("barrier.sock");
     let listener = UnixListener::bind(&path).expect("bind");
     std::thread::spawn(move || {
@@ -58,7 +59,8 @@ fn a_silent_zfs_barrier_fails_the_migration() {
 
 #[test]
 fn a_missing_zfs_barrier_fails_the_migration() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let error = zfs_barrier_wait(
         &dir.path().join("absent.sock"),
         Duration::from_secs(1),
@@ -113,7 +115,8 @@ impl StopGate for Stoppable {
 
 #[test]
 fn a_stop_frees_a_wait_on_a_silent_zfs_barrier() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("barrier.sock");
     let listener = UnixListener::bind(&path).expect("bind");
     let (accepted_tx, accepted) = std::sync::mpsc::channel();
