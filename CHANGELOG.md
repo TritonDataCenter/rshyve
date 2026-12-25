@@ -27,7 +27,9 @@ feature, or a security fix.
   only on v15, in either direction. A VM without one still moves on v14.
 - An NVMe disk refuses a Set Features that turns its volatile write
   cache off. It reported success and left the cache on, so a guest could
-  stop flushing writes that were not yet durable.
+  stop flushing writes that were not yet durable. An illumos guest from
+  before March 2024 gives the disk up when it is refused. Remove
+  `volatile-write-cache-enable=0` from its `nvme.conf` before the upgrade.
 
 ### Fixed
 
