@@ -649,13 +649,7 @@ impl<J: Job> QueueRing<J> {
             if e.op != Op::Write as u8 {
                 continue;
             }
-            let span = Span {
-                q: self.q,
-                page: e.buf_page,
-                first: 0,
-                blocks: e.blocks,
-            };
-            copy::between(&old, region, span, stage)
+            copy::between(&old, region, self.q, e, stage)
                 .map_err(|_| Lost::Internal("replay copy".into()))?;
         }
         drop(old);
