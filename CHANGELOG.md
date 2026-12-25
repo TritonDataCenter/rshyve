@@ -30,6 +30,11 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- `bootindex=N` sets the boot order. The firmware ignored the order
+  rshyve gave it, for every kind of disk, because the list did not end
+  in a NUL, and it would have read a slot above 9 as a different one. A
+  disk without a `bootindex` is now dropped from the firmware's boot
+  entries once another disk has one, as under C bhyve.
 
 ### Security
 

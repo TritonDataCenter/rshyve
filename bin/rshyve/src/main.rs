@@ -1259,7 +1259,7 @@ mod tests {
 
         assert_eq!(
             bootorder::build_bootorder(&specs).unwrap(),
-            b"/pci@i0cf8/pci@5,0\n"
+            b"/pci@i0cf8/pci@5,0\n\0"
         );
     }
 }

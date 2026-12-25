@@ -59,7 +59,7 @@ fn fw_cfg_cpu_counts(cfg: &acpi::AcpiConfig) -> (Vec<u8>, Vec<u8>) {
 /// table-loader protocol and legacy GPA), SMBIOS tables, and boot order.
 ///
 /// `bootorder` arrives already encoded, so this crate never parses `-s`
-/// device specifications.
+/// device specifications. An empty one leaves the order to the firmware.
 pub fn setup_fwcfg_and_acpi(
     machine: &Machine,
     opts: &VmOpts,
@@ -123,8 +123,11 @@ pub fn setup_fwcfg_and_acpi(
         "commands" => loader_cmds,
     );
 
+    // Published when empty too. Files are numbered in the order they are
+    // added, and a guest that read the directory keeps the numbers over a
+    // migration.
+    info!(log, "boot order configured via fw_cfg"; "set" => !bootorder.is_empty());
     fwcfg.insert_named("bootorder", bootorder);
-    info!(log, "boot order configured via fw_cfg");
 
     // Threading the same TPM description here keeps the BIOS-scan and
     // UEFI views in sync.
