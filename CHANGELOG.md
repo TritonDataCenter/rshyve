@@ -30,6 +30,9 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- The SMBIOS Type 1 and Type 3 structures state their real length. A
+  guest read their strings one or two bytes early and showed the
+  manufacturer as `\x05\x06Joyent`.
 
 ### Security
 
