@@ -111,6 +111,14 @@ fn a_ring_the_kernel_will_not_start_again_is_named_until_a_reset() {
     drop(hold);
 
     assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0, 1]);
+    std::thread::scope(|s| {
+        // As a kick on another ring does.
+        let inner = device.inner.lock().expect("viona lock");
+        let asked = s.spawn(|| vmm_devices::Lifecycle::refused_rings(&device));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(inner);
+        assert_eq!(asked.join().expect("status"), [0, 1]);
+    });
     VirtioDevice::reset(&device);
     assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0u16; 0]);
 }

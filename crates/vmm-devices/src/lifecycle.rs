@@ -245,7 +245,7 @@ pub trait Lifecycle: Send + Sync + 'static {
 
     /// The rings the kernel refused to run, until the guest resets the
     /// device. The VM runs and the guest's queue is dead, so the VM
-    /// status names them. Must not wait: a lock held across a hung
+    /// status names them. Must not wait long: a lock held across a hung
     /// kernel call answers with none.
     fn refused_rings(&self) -> Vec<u16> {
         Vec::new()

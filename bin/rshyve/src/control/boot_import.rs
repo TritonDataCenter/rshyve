@@ -14,18 +14,19 @@
 //! The orchestrator gives the guest back to a source only once this
 //! side is gone, and an exit is the one proof it has of that.
 
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slog::{info, Logger};
 use vmm_migrate::destination::{run_destination, DestConfig, DestHooks};
-use vmm_migrate::{MigrationPhase, MigrationStatus};
+use vmm_migrate::{MigrationPhase, MigrationStatus, VmPauseFn};
 
 use super::migrate::{accept_one, connect_unix_patient, shut_on_stop};
 use super::protocol::{Command, Response};
 use super::run_state::{
-    RunControl, StopFailure, CHANGE_IN_PROGRESS, STOP_WAIT,
+    RunControl, StopFailure, CHANGE_IN_PROGRESS, STOP_OWNS_VM, STOP_WAIT,
 };
 use super::VmRunState;
 
@@ -65,7 +66,7 @@ impl vmm_migrate::StopGate for ImportGate {
 }
 
 /// The pause steps of an import whose guest has never run.
-fn nothing() -> std::io::Result<()> {
+fn nothing() -> io::Result<()> {
     Ok(())
 }
 
@@ -85,6 +86,19 @@ impl BootImport {
 
     pub(crate) fn gate(self: &Arc<Self>) -> Box<dyn vmm_migrate::StopGate> {
         Box::new(ImportGate(Arc::clone(self)))
+    }
+
+    /// `resume`, refused once a stop owns the VM.
+    ///
+    /// The destination tells the source that the guest runs only after
+    /// this. Refused, the source stays paused and can take it back.
+    pub(crate) fn resume_vm(self: &Arc<Self>, resume: VmPauseFn) -> VmPauseFn {
+        let import = Arc::clone(self);
+        Box::new(move || {
+            import.run.release_migration(&resume, || true).map_err(|e| {
+                e.unwrap_or_else(|| io::Error::other(STOP_OWNS_VM))
+            })
+        })
     }
 
     pub(crate) fn attach_gave_up(&self) {
@@ -143,9 +157,12 @@ impl BootImport {
             anyhow::bail!("a stop arrived during the migration import");
         };
         let confirmed = self.phase() == MigrationPhase::Committed;
-        self.run.fail_import(confirmed, nothing)?;
-        let left = match self.run.get() {
-            VmRunState::Stopping => "a stop ended it",
+        let by = if self.run.fail_import(confirmed, nothing)? {
+            ""
+        } else {
+            "a stop ended it "
+        };
+        let left = match self.run.import_left(confirmed) {
             VmRunState::ImportInDoubt => {
                 "in doubt: this VM said it was ready and never heard the \
                  source commit. The guest did not run here. If the source \
@@ -158,7 +175,7 @@ impl BootImport {
             }
             _ => "before this VM was ready, so the source keeps the guest",
         };
-        anyhow::bail!("migration import failed: {left}: {why}")
+        anyhow::bail!("migration import failed: {by}{left}: {why}")
     }
 
     fn phase(&self) -> MigrationPhase {
@@ -188,7 +205,10 @@ impl BootImport {
                     self.phase()
                 };
                 let mut r = Response::in_state(match self.run.get() {
-                    VmRunState::Migrating
+                    // `Running` once the import is over. The vCPUs have
+                    // not started yet, and a client that kept its
+                    // connection still asks here.
+                    VmRunState::Migrating | VmRunState::Running
                         if phase == MigrationPhase::Committed =>
                     {
                         VmRunState::ImportCommitted
@@ -301,6 +321,7 @@ mod tests {
         let why = wait.join().expect("join").expect_err("cancelled");
         let error = import.end(Err(why)).expect_err("a stop").to_string();
         assert!(error.contains("a stop ended it"), "{error}");
+        assert!(error.contains("the source keeps the guest"), "{error}");
     }
 
     #[test]
@@ -316,16 +337,60 @@ mod tests {
         assert!(import.gate().commit().is_err());
     }
 
+    /// A stand-in for the kernel's resume, and whether it ran.
+    fn resume_vm(import: &Arc<BootImport>) -> (VmPauseFn, Arc<AtomicBool>) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        let hook = import.resume_vm(Box::new(move || {
+            seen.store(true, Ordering::Release);
+            Ok(())
+        }));
+        (hook, ran)
+    }
+
     /// The source may have let go of the guest already, so the handover
-    /// ends as it would have, and the guest does not start.
+    /// runs on, up to the resume. The source never hears that the guest
+    /// started, and keeps it.
     #[test]
-    fn a_stop_after_the_commit_keeps_the_guest_from_starting() {
+    fn a_stop_after_the_commit_leaves_the_guest_with_its_source() {
         let import = import();
+        let (resume, ran) = resume_vm(&import);
         import.gate().commit().expect("nothing cancelled it");
         assert!(import.answer(&Command::Stop).success);
         assert!(!import.gate().cancelled());
+        import.set_phase(MigrationPhase::Committed);
+
+        let why = resume().expect_err("a stop owns the VM").to_string();
+        assert!(!ran.load(Ordering::Acquire), "the guest was let go");
+        let error = import.end(Err(why)).expect_err("stopped").to_string();
+        assert!(error.contains("a stop ended it"), "{error}");
+        assert!(error.contains("migrate-resume-source"), "{error}");
+    }
+
+    /// The source is gone by then, so the stop ends the guest.
+    #[test]
+    fn a_stop_after_the_resume_keeps_the_guest_from_starting() {
+        let import = import();
+        let (resume, _) = resume_vm(&import);
+        import.gate().commit().expect("commit");
+        resume().expect("nothing stopped it");
+        assert!(import.answer(&Command::Stop).success);
         let error = import.end(Ok(())).expect_err("stopped").to_string();
         assert!(error.contains("a stop arrived"), "{error}");
+    }
+
+    /// The agent reads anything else as an import that has not landed.
+    #[test]
+    fn an_import_that_worked_stays_committed_until_the_vcpus_run() {
+        let import = import();
+        let (resume, ran) = resume_vm(&import);
+        import.gate().commit().expect("commit");
+        import.set_phase(MigrationPhase::Committed);
+        resume().expect("nothing stopped it");
+        assert!(ran.load(Ordering::Acquire));
+        assert_eq!(state(&import), VmRunState::ImportCommitted);
+        import.end(Ok(())).expect("the guest may start");
+        assert_eq!(state(&import), VmRunState::ImportCommitted);
     }
 
     #[test]
@@ -351,6 +416,8 @@ mod tests {
     #[test]
     fn a_stop_after_the_import_ended_is_refused() {
         let import = import();
+        let (resume, _) = resume_vm(&import);
+        resume().expect("nothing stopped it");
         import.end(Ok(())).expect("the guest may start");
         assert!(!import.answer(&Command::Stop).success);
     }

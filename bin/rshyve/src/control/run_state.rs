@@ -598,6 +598,11 @@ impl RunControl {
         )
     }
 
+    /// Who holds the guest of an import that failed, a stop or not.
+    pub(super) fn import_left(&self, confirmed: bool) -> VmRunState {
+        paused_import(&self.lock_changing(), confirmed)
+    }
+
     /// End a source that committed and never heard the destination
     /// confirm. It keeps its pause and stays `Migrating` until a stop.
     pub(super) fn end_committed<E>(

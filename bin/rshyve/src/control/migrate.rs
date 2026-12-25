@@ -935,6 +935,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
     let phase_info = ctrl.migrate_status.lock().ok().and_then(|ms| {
         ms.as_ref().and_then(|s| s.lock().ok().map(|s| s.clone()))
     });
+    let refused = ctrl.refused_rings();
 
     match phase_info {
         Some(s) => {
@@ -955,7 +956,6 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
             if let Some(rings) = ctrl.rings_state() {
                 data["migrate_rings"] = rings.into();
             }
-            let refused = ctrl.refused_rings();
             if !refused.is_empty() {
                 data["rings_refused"] = refused.into();
             }
@@ -965,6 +965,8 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
         None => {
             let mut r = Response::ok();
             r.state = Some(ctrl.state());
+            r.data = (!refused.is_empty())
+                .then(|| serde_json::json!({ "rings_refused": refused }));
             r
         }
     }

@@ -643,8 +643,9 @@ destination would not prove.
 The import's control socket takes `stop` as well as `status` and
 `migrate-status`. A stop before the destination said it was ready
 cancels the import, and the source keeps the guest. After that the
-source may have committed, so the handover finishes first and the guest
-does not start: a stop then ends the guest on both hosts.
+source may have committed, so the handover runs on, but the guest does
+not start here and the source is not told that it did. A source that
+committed then stays paused.
 
 A source that committed and never heard the destination start stays
 paused in `migrating`. Once you are sure that the destination did not

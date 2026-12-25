@@ -255,7 +255,7 @@ fn run_migration_destination(
             None => false,
         }),
         pause_vm,
-        resume_vm,
+        resume_vm: import.resume_vm(resume_vm),
         gate: import.gate(),
     };
 
