@@ -25,6 +25,8 @@ mod trace;
 #[cfg(test)]
 mod ironrdp_limits;
 #[cfg(test)]
+mod testclient;
+#[cfg(test)]
 mod testsupport;
 
 use std::net::SocketAddr;
@@ -312,6 +314,11 @@ fn watchdog(
 
 const WATCH_TICK: Duration = Duration::from_millis(250);
 
+/// The largest message a client may send on one channel after it logs in,
+/// when the bridge no longer limits it. IronRDP's own bound is what the
+/// client declares, up to 4 GiB, and it keeps the parts until the end.
+const MAX_CHANNEL_MESSAGE: usize = 8 * 1024 * 1024;
+
 /// What a client may send before it logs in. Setup is a few tens of
 /// kilobytes; a client's bitmap-cache lists can add a few hundred more.
 const PRE_LOGIN_BYTES: u64 = 4 * 1024 * 1024;
@@ -422,6 +429,12 @@ impl RdpServer {
                                 budget,
                             })))
                             .with_bitmap_codecs(codecs.clone())
+                            .with_max_static_channel_message_size(
+                                MAX_CHANNEL_MESSAGE,
+                            )
+                            .with_max_dynamic_channel_message_size(
+                                MAX_CHANNEL_MESSAGE,
+                            )
                             .with_sound_factory(Some(Box::new(
                                 sound::Factory::new(
                                     Arc::clone(&sound),
@@ -488,12 +501,13 @@ impl Running {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
 
     use super::*;
-    use crate::testsupport::FakeDisplay;
+    use crate::testclient::{self, Client, Seen, PATIENCE};
+    use crate::testsupport::{FakeDisplay, Recorder};
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -501,7 +515,7 @@ mod tests {
             .join(name)
     }
 
-    fn config(addr: SocketAddr) -> RdpConfig {
+    pub(crate) fn config(addr: SocketAddr) -> RdpConfig {
         RdpConfig {
             addr: Listen::Tcp(addr),
             cert: fixture("test-cert.pem"),
@@ -511,11 +525,18 @@ mod tests {
         }
     }
 
-    fn start(config: RdpConfig) -> anyhow::Result<Arc<RdpServer>> {
+    pub(crate) fn start(config: RdpConfig) -> anyhow::Result<Arc<RdpServer>> {
+        start_with(config, Arc::new(InputBroker::default()))
+    }
+
+    fn start_with(
+        config: RdpConfig,
+        input: Arc<InputBroker>,
+    ) -> anyhow::Result<Arc<RdpServer>> {
         RdpServer::start(
             "rdp-test",
             Arc::new(FakeDisplay::new(64, 48)),
-            Arc::new(InputBroker::default()),
+            input,
             &AudioBroker::default(),
             config,
             slog::Logger::root(slog::Discard, slog::o!()),
@@ -523,7 +544,7 @@ mod tests {
     }
 
     /// A port nothing listens on, for a server to take.
-    fn free_addr() -> SocketAddr {
+    pub(crate) fn free_addr() -> SocketAddr {
         TcpListener::bind("127.0.0.1:0")
             .expect("an ephemeral port")
             .local_addr()
@@ -660,7 +681,7 @@ mod tests {
         flood.join().expect("the flood thread");
     }
 
-    /// `00 00` is a fast-path PDU of length 0. IronRDP 0.10.0 spun on it
+    /// `00 00` is a fast-path PDU of length 0. IronRDP 0.13 spun on it
     /// forever, on the thread the whole server runs on.
     #[test]
     fn a_zero_length_pdu_before_login_ends_the_connection() {
@@ -715,6 +736,46 @@ mod tests {
         assert!(!running.stop_within(Duration::from_millis(200), &log));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(release);
+    }
+
+    /// The whole login, against IronRDP's own client.
+    #[test]
+    fn only_the_right_password_logs_in() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            assert!(Client::login(addr, "wrong").await.is_err());
+            let mut client = Client::login(addr, "secret").await.expect("in");
+            assert!(client.stays_open(Duration::from_millis(300)).await);
+        });
+        server.shutdown();
+    }
+
+    /// A client that logged in gets the picture, and its keys and mouse
+    /// reach the guest.
+    #[test]
+    fn a_client_sees_the_display_and_types() {
+        let addr = free_addr();
+        let rec = Arc::new(Recorder::default());
+        let input = Arc::new(InputBroker::default());
+        input.set_keyboard(rec.clone());
+        input.set_pointer(rec.clone());
+        let server = start_with(config(addr), input).expect("start");
+        testclient::run(async {
+            let mut client = Client::login(addr, "secret").await.expect("in");
+            while client.next(PATIENCE).await.expect("no picture")
+                != Seen::Graphics
+            {}
+            client.press_and_click(0x1e, (63, 0)).await;
+            let deadline = Instant::now() + PATIENCE;
+            while rec.pointer.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "no input");
+                client.next(Duration::from_millis(20)).await;
+            }
+        });
+        assert_eq!(*rec.scancodes.lock().unwrap(), [(true, 0x1e, false)]);
+        assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
+        server.shutdown();
     }
 
     #[test]

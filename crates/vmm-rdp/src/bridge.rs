@@ -11,12 +11,16 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ironrdp_dvc::DvcMessageBatch;
+use ironrdp_server::ServerEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::sync::Semaphore;
 
 use crate::Listen;
 
@@ -238,6 +242,13 @@ mod probes {
 pub(crate) struct OutboundBacklog {
     frames: AtomicU64,
     audio: AtomicU64,
+    /// The EGFX batches handed to the server loop that it may not have
+    /// written yet: the frame bytes counted for each, and what says that
+    /// it was written. The loop drops a batch whose receiver is gone.
+    batches: Mutex<Vec<(usize, oneshot::Receiver<()>)>>,
+    /// IronRDP wants a permit with each batch. The cap on `frames` is what
+    /// holds them back here.
+    permits: Arc<Semaphore>,
 }
 
 /// The EGFX frame and audio bytes a client may leave unread before more
@@ -250,7 +261,64 @@ impl OutboundBacklog {
         Self {
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
+            batches: Mutex::default(),
+            permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         }
+    }
+
+    /// The event that writes `messages` on the EGFX channel, `frame` bytes
+    /// of which were [`queued`](Self::queued), unless
+    /// [`withdraw`](Self::withdraw) comes before the write.
+    pub(crate) fn batch(
+        &self,
+        channel: u32,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+        frame: usize,
+    ) -> anyhow::Result<ServerEvent> {
+        let batch = DvcMessageBatch::try_new(channel, messages)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let permit = Arc::clone(&self.permits).try_acquire_owned()?;
+        let (completion, written) = oneshot::channel();
+        let mut batches = self.batches();
+        batches.retain_mut(|batch| self.waits(batch));
+        batches.push((frame, written));
+        Ok(ServerEvent::DynamicChannelWithCompletion {
+            batch,
+            completion,
+            permit,
+            is_current: Box::new(|| true),
+        })
+    }
+
+    /// Take back every batch the server loop has not begun to write.
+    pub(crate) fn withdraw(&self) {
+        for mut batch in std::mem::take(&mut *self.batches()) {
+            if self.waits(&mut batch) {
+                sub(&self.frames, batch.0);
+            }
+        }
+    }
+
+    /// Whether a batch is still to be written. One the loop dropped comes
+    /// off the count here, as the bridge never sees it.
+    fn waits(
+        &self,
+        (frame, written): &mut (usize, oneshot::Receiver<()>),
+    ) -> bool {
+        match written.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Closed) => {
+                sub(&self.frames, *frame);
+                false
+            }
+            Ok(()) => false,
+        }
+    }
+
+    fn batches(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<(usize, oneshot::Receiver<()>)>> {
+        self.batches.lock().expect("rdp: batches lock")
     }
 
     /// Counts frame bytes handed to the server loop.

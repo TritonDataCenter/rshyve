@@ -23,8 +23,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RGBAPointer,
-    RdpServerDisplay, RdpServerDisplayUpdates,
+    BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat,
+    RGBAPointer, RdpServerDisplay, RdpServerDisplayUpdates, ServerResult,
 };
 use vmm_devices::display::{
     CursorImage, CursorShape, DisplaySource, DisplayWaker, Rect,
@@ -32,8 +32,8 @@ use vmm_devices::display::{
 
 use crate::egfx::Egfx;
 
-/// The largest pointer a client takes without the large pointer
-/// capability (MS-RDPBCGR 2.2.9.1.1.4.4).
+/// The largest pointer sent to any client. One that did not say it takes
+/// 96x96 (MS-RDPBCGR 2.2.7.2.7) takes less.
 const MAX_POINTER: u32 = 96;
 
 /// How often the stream looks for changes.
@@ -58,10 +58,19 @@ impl RdpServerDisplay for Display {
 
     async fn updates(
         &mut self,
-    ) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+        client: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        // IronRDP drops a pointer the client cannot take, which would
+        // leave the one before it on the screen.
+        let max_pointer = if client.pointer_cache_size == 0 {
+            0
+        } else {
+            MAX_POINTER.min(u32::from(client.max_pointer_size))
+        };
         Ok(Box::new(Updates::new(
             Arc::clone(&self.source),
             self.egfx.clone(),
+            max_pointer,
         )))
     }
 
@@ -104,9 +113,13 @@ pub(crate) struct Updates {
     /// Whether the client needs the whole display: a new connection, or
     /// the first update after a Resize.
     whole: bool,
+    /// Whether EGFX carried the display when last asked.
+    egfx_had_it: bool,
     /// The pointer serial the client was last sent. A client starts
     /// with its own pointer, which is what serial 0 is.
     pointer_serial: u64,
+    /// The widest and tallest pointer the client takes.
+    max_pointer: u32,
     /// Bitmaps of an area that went out in parts, still to send.
     pending: VecDeque<Rect>,
 }
@@ -115,6 +128,7 @@ impl Updates {
     pub(crate) fn new(
         source: Arc<dyn DisplaySource>,
         egfx: Option<Arc<Egfx>>,
+        max_pointer: u32,
     ) -> Self {
         let size = rdp_size(source.size());
         let changed = Arc::new(Notified(tokio::sync::Notify::new()));
@@ -128,7 +142,9 @@ impl Updates {
             fallback: FRAME_INTERVAL,
             size,
             whole: true,
+            egfx_had_it: false,
             pointer_serial: 0,
+            max_pointer,
             pending: VecDeque::new(),
         }
     }
@@ -142,7 +158,13 @@ impl Updates {
         // EGFX's worker sends the frames: encoding one here would stall
         // this loop, which also sends the audio.
         if self.egfx.as_ref().is_some_and(|e| e.active()) {
+            self.egfx_had_it = true;
             return None;
+        }
+        if std::mem::take(&mut self.egfx_had_it) {
+            // Neither the client nor IronRDP has a bitmap of what EGFX
+            // drew. A Resize starts both over.
+            self.size = (0, 0);
         }
         let size = rdp_size(self.source.size());
         if size != self.size {
@@ -198,10 +220,11 @@ impl Updates {
         Some(match self.source.cursor() {
             CursorShape::Default => DisplayUpdate::DefaultPointer,
             CursorShape::Hidden => DisplayUpdate::HidePointer,
-            CursorShape::Image(image) => rdp_pointer(&image).map_or(
-                DisplayUpdate::DefaultPointer,
-                DisplayUpdate::RGBAPointer,
-            ),
+            CursorShape::Image(image) => rdp_pointer(&image, self.max_pointer)
+                .map_or(
+                    DisplayUpdate::DefaultPointer,
+                    DisplayUpdate::RGBAPointer,
+                ),
         })
     }
 
@@ -226,7 +249,7 @@ impl Updates {
 impl RdpServerDisplayUpdates for Updates {
     /// Cancellation safe, as IronRDP requires: an update is taken from
     /// the display and returned with no await between.
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         loop {
             if let Some(update) = self.poll() {
                 return Ok(Some(update));
@@ -250,15 +273,15 @@ impl DisplayWaker for Notified {
 }
 
 /// `image` as RDP's 32-bit pointer: the same B, G, R, A bytes, with the
-/// rows bottom to top. `None` for one a client could not take: past
-/// [`MAX_POINTER`], a hotspot outside it, or pixels that do not match
+/// rows bottom to top. `None` for one the client could not take: past
+/// `max` wide or tall, a hotspot outside it, or pixels that do not match
 /// its size.
-fn rdp_pointer(image: &CursorImage) -> Option<RGBAPointer> {
+fn rdp_pointer(image: &CursorImage, max: u32) -> Option<RGBAPointer> {
     let (w, h) = (image.width, image.height);
     if w == 0
         || h == 0
-        || w > MAX_POINTER
-        || h > MAX_POINTER
+        || w > max
+        || h > max
         || image.hot_x >= w
         || image.hot_y >= h
         || image.pixels.len() != (w * h * 4) as usize
@@ -271,7 +294,7 @@ fn rdp_pointer(image: &CursorImage) -> Option<RGBAPointer> {
         .flatten()
         .copied()
         .collect();
-    // All five fit in a u16: they are below MAX_POINTER.
+    // All five fit in a u16: they are at most MAX_POINTER.
     Some(RGBAPointer {
         cache_index: 0,
         width: w as u16,
@@ -343,7 +366,7 @@ mod tests {
 
     fn updates(width: u32, height: u32) -> (Arc<FakeDisplay>, Updates) {
         let fake = Arc::new(FakeDisplay::new(width, height));
-        let updates = Updates::new(fake.clone(), None);
+        let updates = Updates::new(fake.clone(), None, MAX_POINTER);
         (fake, updates)
     }
 
@@ -381,7 +404,8 @@ mod tests {
         let h = crate::egfx::tests::Harness::new();
         h.ready();
         let fake = Arc::new(FakeDisplay::new(64, 48));
-        let mut updates = Updates::new(fake.clone(), Some(Arc::clone(&h.egfx)));
+        let mut updates =
+            Updates::new(fake.clone(), Some(Arc::clone(&h.egfx)), MAX_POINTER);
         assert!(updates.poll().is_none(), "no bitmap");
         assert_eq!(h.frames(), 0, "no EGFX frame on the server loop");
     }
@@ -495,7 +519,10 @@ mod tests {
             log: slog::Logger::root(slog::Discard, slog::o!()),
         };
         let layout = DisplayControlMonitorLayout::new(&[
-            MonitorLayoutEntry::new_secondary(800, 600).unwrap(),
+            MonitorLayoutEntry::new_secondary(800, 600)
+                .unwrap()
+                .with_position(1600, 0)
+                .unwrap(),
             MonitorLayoutEntry::new_primary(1600, 900).unwrap(),
         ])
         .unwrap();
@@ -616,6 +643,32 @@ mod tests {
         }
     }
 
+    /// A client that takes only 32x32 pointers gets its own for a larger
+    /// one, not the pointer before it.
+    #[test]
+    fn a_pointer_past_the_clients_own_limit_falls_back_to_the_default() {
+        let fake = Arc::new(FakeDisplay::new(64, 48));
+        for (serial, size) in [(1, 32), (2, 33)] {
+            let mut updates = Updates::new(fake.clone(), None, 32);
+            *fake.cursor.lock().unwrap() = (
+                serial,
+                CursorShape::Image(Arc::new(CursorImage {
+                    width: size,
+                    height: size,
+                    hot_x: 0,
+                    hot_y: 0,
+                    pixels: vec![0; (size * size * 4) as usize],
+                })),
+            );
+            let sent = pointers(&mut updates);
+            match sent.as_slice() {
+                [DisplayUpdate::RGBAPointer(_)] => assert_eq!(size, 32),
+                [DisplayUpdate::DefaultPointer] => assert_eq!(size, 33),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// EGFX carries the picture but not the pointer, which still goes
     /// out as a pointer update.
     #[test]
@@ -623,7 +676,8 @@ mod tests {
         let h = crate::egfx::tests::Harness::new();
         h.ready();
         let fake = Arc::new(FakeDisplay::new(64, 48));
-        let mut updates = Updates::new(fake.clone(), Some(Arc::clone(&h.egfx)));
+        let mut updates =
+            Updates::new(fake.clone(), Some(Arc::clone(&h.egfx)), MAX_POINTER);
         *fake.cursor.lock().unwrap() = (1, pointer());
         assert!(matches!(
             pointers(&mut updates).as_slice(),

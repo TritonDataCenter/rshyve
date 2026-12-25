@@ -12,9 +12,10 @@
 //!
 //! IronRDP builds a pipeline per connection through [`Factory`], which
 //! keeps a handle to it here. The pipeline queues what it has to send,
-//! and the server loop sends it on a `ServerEvent::Egfx`. The handler's
-//! callbacks run with the pipeline locked, so they only log; the work
-//! happens in [`Egfx::update`], on a [`Worker`] thread of its own.
+//! and the server loop writes it when it gets there, unless the client
+//! starts over first ([`OutboundBacklog::withdraw`]). The handler's
+//! callbacks run with the pipeline locked, so they do no more than that;
+//! the work happens in [`Egfx::update`], on a [`Worker`] thread of its own.
 //!
 //! A frame of a large display takes tens of milliseconds to read and
 //! encode. The server loop runs on one thread and sends the audio too,
@@ -28,12 +29,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ironrdp_egfx::pdu::PixelFormat;
+use ironrdp_egfx::pdu::{
+    CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet, PixelFormat,
+};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_server::{
-    EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle,
-    ServerEvent, ServerEventSender,
+    GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent,
+    ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::mpsc::UnboundedSender;
@@ -84,10 +87,6 @@ const CODEC_CONTEXT: u32 = 1;
 /// Frames the client may have unacknowledged before the next one waits.
 const FRAMES_IN_FLIGHT: u32 = 3;
 
-/// The queue depth of an acknowledgement that says no more will come
-/// (SUSPEND_FRAME_ACKNOWLEDGEMENT, MS-RDPEGFX 2.2.2.13).
-const ACKS_SUSPENDED: u32 = 0xFFFF_FFFF;
-
 /// Failed encodes logged: a failure can repeat every frame.
 const ENCODE_LOG_BURST: u32 = 4;
 const ENCODE_LOG_PERIOD: Duration = Duration::from_secs(15);
@@ -120,14 +119,8 @@ struct State {
     connection: u64,
     /// The connection's output not yet written to the client.
     backlog: Option<Arc<OutboundBacklog>>,
-    /// The client said it acknowledges no more frames. The handler sets
-    /// it.
-    acks_suspended: Arc<AtomicBool>,
-    /// Frames sent on this surface while it did not. It never will, and
-    /// the pipeline counts them in flight.
-    never_acked: u32,
-    /// How many frames in flight the pipeline allows now.
-    window: u32,
+    /// Frame bytes counted in `backlog` and not yet sent.
+    counted: usize,
 }
 
 impl State {
@@ -143,29 +136,8 @@ impl State {
         self.backlog = backlog;
         self.surface = None;
         self.pending = None;
-        self.acks_suspended = Arc::default();
-        self.never_acked = 0;
-        self.window = FRAMES_IN_FLIGHT;
+        self.counted = 0;
         self.connection += 1;
-    }
-
-    /// Hold frames back only for a client that acknowledges them.
-    ///
-    /// The pipeline keeps this too, but `resize_with_monitors` forgets
-    /// it with the frames in flight. The client does not say it again,
-    /// so after a guest reset changed the mode, the pipeline waited for
-    /// acknowledgements that never came and the picture froze.
-    fn set_window(&mut self, gfx: &mut GraphicsPipelineServer) {
-        let window = if self.acks_suspended.load(Ordering::Acquire) {
-            self.never_acked = gfx.frames_in_flight();
-            u32::MAX
-        } else {
-            self.never_acked.saturating_add(FRAMES_IN_FLIGHT)
-        };
-        if window != self.window {
-            gfx.set_max_frames_in_flight(window);
-            self.window = window;
-        }
     }
 }
 
@@ -253,9 +225,7 @@ impl Egfx {
                 started: Instant::now(),
                 connection: 0,
                 backlog: None,
-                acks_suspended: Arc::default(),
-                never_acked: 0,
-                window: FRAMES_IN_FLIGHT,
+                counted: 0,
             }),
             render: Mutex::new(Render {
                 encoder: ProgressiveEncoder::new(),
@@ -434,7 +404,13 @@ impl Egfx {
         if !gfx.is_ready() {
             return None;
         }
-        if render.connection != st.connection {
+        // A client can open the pipeline again during a session, as mstsc
+        // does when its decoder loses track. It has no surface then, and
+        // IronRDP numbers the next one from 0 again.
+        let lost = st
+            .surface
+            .is_some_and(|(id, _, _)| gfx.get_surface(id).is_none());
+        if lost || render.connection != st.connection {
             render.encoder = ProgressiveEncoder::new();
             render.connection = st.connection;
             render.sent_surface = None;
@@ -457,7 +433,7 @@ impl Egfx {
         };
 
         let surface_id = match st.surface {
-            Some((id, w, h)) if (w, h) == (width, height) => id,
+            Some((id, w, h)) if !lost && (w, h) == (width, height) => id,
             previous => {
                 if previous.is_some() {
                     // Deletes the old surface and resets the output, to
@@ -474,7 +450,6 @@ impl Egfx {
                             flags: MonitorFlags::PRIMARY,
                         }],
                     );
-                    st.never_acked = 0;
                 }
                 let id = gfx.create_surface_with_format(
                     width,
@@ -486,11 +461,14 @@ impl Egfx {
                     "id" => id, "width" => width, "height" => height);
                 st.surface = Some((id, width, height));
                 st.pending = Some(whole);
+                // Now, and not with the frame. IronRDP answers a client's
+                // acknowledgement with whatever the pipeline holds, ahead
+                // of the frames sent before, and those are for the surface
+                // this deletes.
+                self.send(&mut st, &mut gfx);
                 id
             }
         };
-
-        st.set_window(&mut gfx);
 
         if let Some(damage) = source.take_damage() {
             st.pending = Some(match st.pending {
@@ -507,7 +485,7 @@ impl Egfx {
             }),
             None => {
                 st.pending = None;
-                self.send(&st, &mut gfx);
+                self.send(&mut st, &mut gfx);
                 None
             }
         }
@@ -529,7 +507,7 @@ impl Egfx {
         };
         let mut gfx = pipeline.lock().expect("egfx: pipeline");
         let taken = self.queue(&mut st, &mut gfx, frame, encoded);
-        self.send(&st, &mut gfx);
+        self.send(&mut st, &mut gfx);
         taken
     }
 
@@ -577,6 +555,7 @@ impl Egfx {
                     st.pending = None;
                     if let Some(backlog) = &st.backlog {
                         backlog.queued(len);
+                        st.counted += len;
                     }
                 }
                 queued
@@ -592,27 +571,29 @@ impl Egfx {
     }
 
     /// Hand what the pipeline queued to the server loop.
-    fn send(&self, st: &State, gfx: &mut GraphicsPipelineServer) {
+    fn send(&self, st: &mut State, gfx: &mut GraphicsPipelineServer) {
         let messages = gfx.drain_output();
         if messages.is_empty() {
             return;
         }
-        let (Some(channel), Some(sender)) =
-            (gfx.channel_id(), st.sender.as_ref())
+        let counted = std::mem::take(&mut st.counted);
+        let (Some(channel), Some(sender), Some(backlog)) =
+            (gfx.channel_id(), st.sender.as_ref(), st.backlog.as_ref())
         else {
             return;
         };
-        match ironrdp_dvc::encode_dvc_messages(
+        let event = ironrdp_dvc::encode_dvc_messages(
             channel,
             messages,
             ChannelFlags::empty(),
-        ) {
-            Ok(messages) => {
-                // The receiver goes with the connection; a send after it
-                // ends has nowhere to go and nothing to do.
-                let _ = sender.send(ServerEvent::Egfx(
-                    EgfxServerMessage::SendMessages { messages },
-                ));
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))
+        .and_then(|messages| backlog.batch(channel, messages, counted));
+        match event {
+            // The receiver goes with the connection; a send after it ends
+            // has nowhere to go and nothing to do.
+            Ok(event) => {
+                let _ = sender.send(event);
             }
             // The drained frames are lost, and the pipeline still counts
             // them in flight, so the client could be left waiting for
@@ -712,6 +693,25 @@ impl Factory {
     pub(crate) fn new(egfx: Arc<Egfx>, backlog: Arc<OutboundBacklog>) -> Self {
         Self { egfx, backlog }
     }
+
+    fn handler(&self) -> Handler {
+        Handler {
+            log: self.egfx.log.clone(),
+            backlog: Arc::clone(&self.backlog),
+        }
+    }
+
+    /// A new connection: a new pipeline, and nothing sent to it yet.
+    fn pipeline(&self) -> GfxServerHandle {
+        let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(
+            Box::new(self.handler()),
+        )));
+        self.egfx.lock().new_connection(
+            Some(Arc::clone(&handle)),
+            Some(Arc::clone(&self.backlog)),
+        );
+        handle
+    }
 }
 
 /// Each connection's server owns one, so the pipeline ends with the
@@ -732,35 +732,27 @@ impl ServerEventSender for Factory {
 }
 
 impl GfxServerFactory for Factory {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(Handler {
-            log: self.egfx.log.clone(),
-            acks_suspended: Arc::clone(&self.egfx.lock().acks_suspended),
-        })
+    fn build_gfx_handler(
+        &self,
+        _ctx: GfxContext,
+    ) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(self.handler())
     }
 
-    /// A new connection: a new pipeline, and nothing sent to it yet.
     fn build_server_with_handle(
         &self,
+        _ctx: GfxContext,
     ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
-        // First, so the handler gets this connection's flag.
-        self.egfx.lock().new_connection(None, None);
-        let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(
-            self.build_gfx_handler(),
-        )));
-        let mut st = self.egfx.lock();
-        st.pipeline = Some(Arc::clone(&handle));
-        st.backlog = Some(Arc::clone(&self.backlog));
-        drop(st);
+        let handle = self.pipeline();
         Some((GfxDvcBridge::new(Arc::clone(&handle)), handle))
     }
 }
 
-/// Logs the negotiation, and notes whether the client acknowledges
-/// frames. Its callbacks run with the pipeline locked.
+/// Follows the negotiation. Its callbacks run with the pipeline locked.
 struct Handler {
     log: slog::Logger,
-    acks_suspended: Arc<AtomicBool>,
+    /// The connection's output not yet written to the client.
+    backlog: Arc<OutboundBacklog>,
 }
 
 impl GraphicsPipelineHandler for Handler {
@@ -769,19 +761,34 @@ impl GraphicsPipelineHandler for Handler {
         pdu: &ironrdp_egfx::pdu::CapabilitiesAdvertisePdu,
     ) {
         slog::debug!(self.log, "EGFX client capabilities"; "caps" => format!("{pdu:?}"));
+        // A client that advertises again has no surface any more. The
+        // answer goes out ahead of the frames it is behind on, which are
+        // for that surface.
+        self.backlog.withdraw();
     }
 
-    fn on_ready(&mut self, negotiated: &ironrdp_egfx::pdu::CapabilitySet) {
+    fn on_ready(&mut self, negotiated: &CapabilitySet) {
         slog::info!(self.log, "EGFX ready"; "negotiated" => format!("{negotiated:?}"));
+    }
+
+    /// Every frame is RemoteFX Progressive, which a thin client and the
+    /// version 12 sets do not take. Such a client gets the bitmap path,
+    /// and must not be told that EGFX is open as well.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        match negotiated {
+            CapabilitySet::V8 { flags } => {
+                !flags.contains(CapabilitiesV8Flags::THIN_CLIENT)
+            }
+            CapabilitySet::V8_1 { flags } => {
+                !flags.contains(CapabilitiesV81Flags::THIN_CLIENT)
+            }
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
+            _ => true,
+        }
     }
 
     fn max_frames_in_flight(&self) -> u32 {
         FRAMES_IN_FLIGHT
-    }
-
-    fn on_frame_ack(&mut self, _frame: u32, queue_depth: u32, _decoded: u32) {
-        self.acks_suspended
-            .store(queue_depth == ACKS_SUSPENDED, Ordering::Release);
     }
 }
 
@@ -789,11 +796,13 @@ impl GraphicsPipelineHandler for Handler {
 pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use ironrdp_dvc::pdu::{DrdynvcDataPdu, DrdynvcServerPdu};
     use ironrdp_dvc::DvcProcessor;
     use ironrdp_egfx::pdu::{
-        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet,
-        FrameAcknowledgePdu, GfxPdu, QueueDepth, RawCapabilitySet,
+        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, FrameAcknowledgePdu,
+        GfxPdu, QueueDepth,
     };
+    use ironrdp_server::DisplayUpdate;
     use tokio::sync::mpsc::UnboundedReceiver;
     use vmm_devices::display::Rect;
 
@@ -827,8 +836,7 @@ pub(crate) mod tests {
                 Factory::new(Arc::clone(&egfx), Arc::clone(&backlog));
             let (tx, events) = ServerEvent::create_channel();
             factory.set_sender(tx);
-            let (_bridge, handle) =
-                factory.build_server_with_handle().expect("a pipeline");
+            let handle = factory.pipeline();
             Self {
                 egfx,
                 factory,
@@ -857,28 +865,44 @@ pub(crate) mod tests {
             self.handle.lock().unwrap().frames_in_flight()
         }
 
-        /// Render `source` and return the EGFX PDUs that queued, read
-        /// back as a client reads them.
-        fn rendered(&self, source: &dyn DisplaySource) -> Vec<GfxPdu> {
-            let mut render = self.egfx.render.lock().unwrap();
-            if let Some(frame) = self.egfx.plan(&mut render, source) {
-                let encoded = encode(&mut render, &frame, source);
-                let mut st = self.egfx.lock();
-                let mut gfx = self.handle.lock().unwrap();
-                self.egfx.queue(&mut st, &mut gfx, &frame, encoded);
-            }
-            let mut gfx = self.handle.lock().unwrap();
+        /// Update from `source` and return the EGFX PDUs the server loop
+        /// was asked to send, read back as a client reads them.
+        fn rendered(&mut self, source: &dyn DisplaySource) -> Vec<GfxPdu> {
+            self.egfx.update(source);
             let mut zgfx = ironrdp_graphics::zgfx::Decompressor::new();
-            gfx.drain_output()
-                .into_iter()
-                .map(|m| {
-                    let wire =
-                        ironrdp_core::encode_vec(m.as_ref()).expect("encode");
+            let (mut total, mut message) = (0, Vec::new());
+            let mut pdus = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                let ServerEvent::DynamicChannelWithCompletion { batch, .. } =
+                    event
+                else {
+                    panic!("{event:?}");
+                };
+                for part in batch.into_messages() {
+                    let part = part.encode_unframed_pdu().expect("encode");
+                    match ironrdp_core::decode(&part).expect("a DVC PDU") {
+                        DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(
+                            first,
+                        )) => {
+                            total = first.length() as usize;
+                            message = first.into_data();
+                        }
+                        DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) => {
+                            message.extend(data.into_data());
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    if message.len() < total {
+                        continue;
+                    }
+                    total = 0;
                     let mut pdu = Vec::new();
-                    zgfx.decompress(&wire, &mut pdu).expect("unwrap");
-                    ironrdp_core::decode::<GfxPdu>(&pdu).expect("decode")
-                })
-                .collect()
+                    zgfx.decompress(&std::mem::take(&mut message), &mut pdu)
+                        .expect("unwrap");
+                    pdus.push(ironrdp_core::decode(&pdu).expect("decode"));
+                }
+            }
+            pdus
         }
 
         /// Acknowledge `frame_id` as the client does.
@@ -910,7 +934,13 @@ pub(crate) mod tests {
         fn sent(&mut self) -> usize {
             let mut n = 0;
             while let Ok(event) = self.events.try_recv() {
-                assert!(matches!(event, ServerEvent::Egfx(_)), "{event:?}");
+                assert!(
+                    matches!(
+                        event,
+                        ServerEvent::DynamicChannelWithCompletion { .. }
+                    ),
+                    "{event:?}"
+                );
                 n += 1;
             }
             n
@@ -974,7 +1004,7 @@ pub(crate) mod tests {
     /// reconnected.
     #[test]
     fn a_size_change_resets_the_client_to_one_monitor_of_that_size() {
-        let h = Harness::new();
+        let mut h = Harness::new();
         h.ready();
         let display = FakeDisplay::new(200, 100);
         h.rendered(&display);
@@ -1045,8 +1075,7 @@ pub(crate) mod tests {
         let display = FakeDisplay::new(200, 100);
         h.egfx.update(&display);
         h.ack(0, QueueDepth::Suspend);
-        let (_bridge, handle) =
-            h.factory.build_server_with_handle().expect("a pipeline");
+        let handle = h.factory.pipeline();
         h.handle = handle;
         h.ready();
         assert_eq!(h.paint(&display, 10), 3);
@@ -1056,7 +1085,7 @@ pub(crate) mod tests {
     /// pair read across a resize can size a frame neither mode has.
     #[test]
     fn a_surface_is_one_size_never_half_of_two() {
-        let h = Harness::new();
+        let mut h = Harness::new();
         h.ready();
         let display = FakeDisplay::new(200, 100);
         display
@@ -1077,17 +1106,138 @@ pub(crate) mod tests {
     /// Open `handle`'s channel and negotiate version 10.7, as the macOS
     /// client does.
     fn ready(handle: &GfxServerHandle) {
-        let caps =
-            GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu(vec![
-                RawCapabilitySet::from(&CapabilitySet::V10_7 {
-                    flags: CapabilitiesV107Flags::SMALL_CACHE,
-                }),
-            ]));
+        handle.lock().unwrap().start(CHANNEL).expect("start");
+        advertise(handle, V10_7);
+        assert!(handle.lock().unwrap().is_ready());
+    }
+
+    const V10_7: CapabilitySet = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE,
+    };
+
+    /// Tell the server what the client takes, on an open channel.
+    fn advertise(handle: &GfxServerHandle, caps: CapabilitySet) {
+        let caps = GfxPdu::CapabilitiesAdvertise(
+            CapabilitiesAdvertisePdu::from_typed(&[caps]),
+        );
         let bytes = ironrdp_core::encode_vec(&caps).expect("encode caps");
         let mut gfx = handle.lock().unwrap();
-        gfx.start(CHANNEL).expect("start");
         gfx.process(CHANNEL, &bytes).expect("process caps");
-        assert!(gfx.is_ready());
+    }
+
+    /// mstsc and the macOS client advertise again on the open channel to
+    /// start their decoder over. They have no surface and no pixels then,
+    /// though the display did not change.
+    #[test]
+    fn a_client_that_advertises_again_gets_the_whole_display() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        assert_eq!(h.egfx.update(&display), Some(true));
+        assert_eq!(h.egfx.update(&display), None, "nothing changed");
+
+        advertise(&h.handle, V10_7);
+        assert!(h.surfaces().is_empty());
+        assert_eq!(h.egfx.update(&display), Some(true));
+        assert_eq!(h.surfaces(), [(200, 100)]);
+        let tiles = h.egfx.render.lock().unwrap().tiles_sent;
+        assert_eq!(tiles, 4 * 2, "every tile");
+    }
+
+    /// The answer to a second advertise goes out ahead of the frames the
+    /// client is behind on. They must not follow it.
+    #[test]
+    fn a_client_that_advertises_again_gets_no_older_frame() {
+        let mut h = Harness::new();
+        h.ready();
+        assert_eq!(h.egfx.update(&FakeDisplay::new(200, 100)), Some(true));
+        assert!(h.backlog.bytes() > 0);
+
+        advertise(&h.handle, V10_7);
+        while let Ok(event) = h.events.try_recv() {
+            let ServerEvent::DynamicChannelWithCompletion {
+                completion, ..
+            } = event
+            else {
+                panic!("{event:?}");
+            };
+            assert!(completion.is_closed(), "it would still be written");
+        }
+        assert_eq!(h.backlog.bytes(), 0, "counted, and never written");
+    }
+
+    /// An acknowledgement while the first frame of a new size is encoded
+    /// must find nothing to answer with: the answer would overtake the
+    /// frames sent before, and delete their surface.
+    #[test]
+    fn a_new_surface_is_announced_before_its_frame_is_encoded() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        assert_eq!(h.egfx.update(&display), Some(true));
+
+        *display.size.lock().unwrap() = (320, 240);
+        let mut render = h.egfx.render.lock().unwrap();
+        h.egfx.plan(&mut render, &display).expect("a frame");
+        let mut gfx = h.handle.lock().unwrap();
+        assert!(gfx.drain_output().is_empty(), "left for an answer to take");
+    }
+
+    /// A client that EGFX served, and that then advertises a set the server
+    /// refuses, has the picture from before EGFX.
+    #[test]
+    fn the_bitmaps_start_over_after_egfx() {
+        let h = Harness::new();
+        let display = Arc::new(FakeDisplay::new(64, 48));
+        let mut updates = crate::display::Updates::new(
+            display.clone(),
+            Some(Arc::clone(&h.egfx)),
+            96,
+        );
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Bitmap(_))));
+        h.ready();
+        assert_eq!(h.egfx.update(display.as_ref()), Some(true));
+        assert!(updates.poll().is_none(), "EGFX has the display");
+
+        let flags = CapabilitiesV8Flags::THIN_CLIENT;
+        advertise(&h.handle, CapabilitySet::V8 { flags });
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Resize(_))));
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Bitmap(_))));
+        assert!(updates.poll().is_none(), "once");
+    }
+
+    /// `active` keeps the bitmap path off, so it must stay false for a
+    /// client that would refuse each EGFX frame.
+    #[test]
+    fn a_client_that_takes_no_progressive_frame_is_left_to_the_bitmaps() {
+        let display = FakeDisplay::new(200, 100);
+        for (caps, taken) in [
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::THIN_CLIENT,
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::THIN_CLIENT
+                        | CapabilitiesV81Flags::AVC420_ENABLED,
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+                true,
+            ),
+        ] {
+            let h = Harness::new();
+            h.handle.lock().unwrap().start(CHANNEL).expect("start");
+            advertise(&h.handle, caps);
+            assert_eq!(h.egfx.active(), taken);
+            assert_eq!(h.egfx.update(&display), taken.then_some(true));
+        }
     }
 
     /// A display whose `read_rect` waits until the test lets it go, and
@@ -1167,10 +1317,7 @@ pub(crate) mod tests {
         let mut render = h.egfx.render.lock().unwrap();
         let frame = h.egfx.plan(&mut render, &display).expect("a frame");
         let encoded = encode(&mut render, &frame, &display);
-        let (_bridge, _next) = h
-            .factory
-            .build_server_with_handle()
-            .expect("a new connection");
+        let _next = h.factory.pipeline();
         let mut st = h.egfx.lock();
         let mut gfx = h.handle.lock().unwrap();
         assert!(!h.egfx.queue(&mut st, &mut gfx, &frame, encoded));
@@ -1281,8 +1428,7 @@ pub(crate) mod tests {
         let mut factory = Factory::new(Arc::clone(&egfx), Arc::clone(&backlog));
         let (tx, _events) = ServerEvent::create_channel();
         factory.set_sender(tx);
-        let (_bridge, handle) =
-            factory.build_server_with_handle().expect("a pipeline");
+        let handle = factory.pipeline();
         ready(&handle);
         assert_eq!(egfx.update(&FakeDisplay::new(64, 48)), Some(true));
         assert!(backlog.bytes() > 0, "the frame counts against its own");
@@ -1369,10 +1515,7 @@ pub(crate) mod tests {
             thread::sleep(MS * 10);
         }
         // A new connection, not yet ready, replaces the client's.
-        let (_bridge, _next) = h
-            .factory
-            .build_server_with_handle()
-            .expect("a new connection");
+        let _next = h.factory.pipeline();
         while display.paced.lock().unwrap().last() != Some(&None) {
             assert!(Instant::now() < deadline, "the pace was never withdrawn");
             thread::sleep(MS * 10);
@@ -1638,10 +1781,7 @@ pub(crate) mod tests {
         h.ready();
         let display = FakeDisplay::new(256, 128);
         h.egfx.update(&display);
-        let (_bridge, next) = h
-            .factory
-            .build_server_with_handle()
-            .expect("a new connection");
+        let next = h.factory.pipeline();
         ready(&next);
         h.egfx.update(&display);
         assert_eq!(tiles_sent(&h), 8);
@@ -1653,8 +1793,7 @@ pub(crate) mod tests {
         let h = Harness::new();
         h.ready();
         assert!(h.egfx.active());
-        let (_bridge, _handle) =
-            h.factory.build_server_with_handle().expect("a pipeline");
+        let _handle = h.factory.pipeline();
         assert!(!h.egfx.active());
     }
 }
