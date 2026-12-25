@@ -28,8 +28,8 @@ use std::time::Duration;
 
 use vmm_devices::blkdev::{BackingDisk, DiskOptions, DiskSync};
 use vmm_devices::lifecycle::{
-    BackingAttach, BlockMigrateState, DeviceStateError, Indicator,
-    VirtioDeviceMigrateState, BLOCK_KIND,
+    BackingAttach, BlockMigrateState, DeviceStateError, IndicatedState,
+    Indicator, VirtioDeviceMigrateState, BLOCK_KIND,
 };
 use vmm_devices::{FlushError, FlushIntent, Lifecycle, QuiesceGate};
 
@@ -177,6 +177,8 @@ pub struct VirtioBlock {
     workers_per_queue: usize,
     /// Per-worker I/O sender channels (flat: queue_idx * workers_per_queue + worker_idx).
     io_txs: Arc<[mpsc::Sender<WorkerMsg>]>,
+    /// Taken and joined by the halt, which holds the lock to its end.
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
     /// Per-queue round-robin counter for dispatching to workers.
     next_worker: Vec<AtomicUsize>,
     physmap: Arc<PhysMap>,
@@ -202,6 +204,23 @@ impl VirtioBlock {
     fn pause_for(&self, grace: Duration) {
         self.indicator.pause();
         self.gate.pause_with_grace(grace);
+    }
+
+    /// Send every worker away and wait until it has gone.
+    ///
+    /// A worker first runs what was queued to it. One still in a call to
+    /// the disk holds this up, and teardown stops waiting on a halt that
+    /// takes too long.
+    fn stop_workers(&self, workers: &mut Vec<thread::JoinHandle<()>>) {
+        self.gate.retire();
+        for tx in self.io_txs.iter() {
+            // A worker that has gone needs no telling.
+            let _ = tx.send(WorkerMsg::Stop);
+        }
+        for worker in workers.drain(..) {
+            // A panic ends the process in the release profile.
+            let _ = worker.join();
+        }
     }
 
     /// Install the transport interrupt path once the transport exists.
@@ -353,6 +372,7 @@ impl VirtioBlock {
             parks: Arc::new(worker::WorkerParks::default()),
         };
         let mut io_txs = Vec::with_capacity(total_workers);
+        let mut workers = Vec::with_capacity(total_workers);
         let mut next_worker = Vec::with_capacity(num_queues as usize);
 
         for q in 0..num_queues {
@@ -362,13 +382,14 @@ impl VirtioBlock {
                 ctx.slot = i;
                 let disk = Arc::clone(&disk);
 
-                thread::Builder::new()
+                let worker = thread::Builder::new()
                     .name(format!("virtio-blk-q{q}-io-{i}"))
                     .spawn(move || {
                         blk_io_worker(rx, disk, limits, ctx);
                     })
                     .expect("failed to spawn virtio-blk I/O worker");
 
+                workers.push(worker);
                 io_txs.push(tx);
             }
             next_worker.push(AtomicUsize::new(0));
@@ -399,6 +420,7 @@ impl VirtioBlock {
             features: AtomicU64::new(0),
             workers_per_queue,
             io_txs,
+            workers: Mutex::new(workers),
             next_worker,
             physmap,
             interrupt: Arc::new(IntrSlot::new()),
@@ -995,9 +1017,7 @@ impl Lifecycle for VirtioBlock {
         BLOCK_KIND
     }
 
-    fn lifecycle_state(
-        &self,
-    ) -> Option<vmm_devices::lifecycle::IndicatedState> {
+    fn lifecycle_state(&self) -> Option<IndicatedState> {
         Some(self.indicator.state())
     }
 
@@ -1017,6 +1037,10 @@ impl Lifecycle for VirtioBlock {
     /// The budget check matters: a worker can park with work still
     /// queued to it.
     fn is_quiesced(&self) -> bool {
+        // The gate counts workers that a halt has sent away.
+        if self.indicator.state() == IndicatedState::Halt {
+            return true;
+        }
         self.gate.is_quiesced() && self.ctx.budget.is_idle()
     }
 
@@ -1030,7 +1054,16 @@ impl Lifecycle for VirtioBlock {
         self.kick_all();
     }
 
+    /// Nothing else closes the backing store or gives a zvol its write
+    /// cache setting back. A device can outlive its unplug, and at a VM
+    /// stop the process ends without dropping it.
     fn halt(&self) {
+        // Teardown can halt a device that an abandoned unplug is still
+        // halting. It must not find the state `Halt` with a worker at
+        // the disk.
+        let mut workers = self.workers.lock().expect("worker list");
+        self.stop_workers(&mut workers);
+        self.disk.close();
         self.indicator.halt();
     }
 
@@ -1056,7 +1089,7 @@ impl Lifecycle for VirtioBlock {
         let budget = &self.ctx.budget;
         let flushed = vmm_devices::quiesce::flush_file_when(
             &self.gate,
-            disk,
+            &disk,
             intent,
             "virtio-blk",
             || budget.is_idle(),

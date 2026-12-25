@@ -61,6 +61,8 @@ struct GateState {
     /// grace.
     paused_at: Option<Instant>,
     grace: Duration,
+    /// The device halted, so no resume comes.
+    retired: bool,
 }
 
 /// A producer's permission to take work, from [`QuiesceGate::admit`].
@@ -105,6 +107,7 @@ impl QuiesceGate {
                 takers: 0,
                 paused_at: None,
                 grace: Duration::ZERO,
+                retired: false,
             }),
             cv: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
@@ -261,14 +264,22 @@ impl QuiesceGate {
     /// The worker stays counted as active, so the gate does not read
     /// quiet with a request half done. A drain never stops it: a flush
     /// wants the request finished.
-    pub fn hold_in_transfer(&self) {
+    ///
+    /// False when the device was [retired](Self::retire) instead. The
+    /// worker must drop the request: after a migration the disk is no
+    /// longer this VM's to write.
+    #[must_use]
+    pub fn hold_in_transfer(&self) -> bool {
         if !self.paused.load(Ordering::Acquire) {
-            return;
+            return true;
         }
         let mut s = self.state();
         while let Some(at) = s.paused_at {
             if at.elapsed() < s.grace {
-                return;
+                return true;
+            }
+            if s.retired {
+                return false;
             }
             s = self
                 .cv
@@ -276,6 +287,14 @@ impl QuiesceGate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        true
+    }
+
+    /// The device halts, paused or not. A transfer that a pause holds
+    /// ends rather than wait for a resume.
+    pub fn retire(&self) {
+        self.state().retired = true;
+        self.cv.notify_all();
     }
 
     pub fn wait_quiesced(&self, budget: Duration) -> bool {

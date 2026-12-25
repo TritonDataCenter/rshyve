@@ -491,3 +491,32 @@ fn a_payload_is_always_restored() {
         assert_eq!(dev.restored.load(Ordering::Acquire), 1);
     }
 }
+
+/// A device whose store is not open.
+struct Detached(Indicator);
+
+impl Lifecycle for Detached {
+    fn type_name(&self) -> &'static str {
+        "detached-test"
+    }
+
+    fn lifecycle_state(&self) -> Option<IndicatedState> {
+        Some(self.0.state())
+    }
+
+    fn backing_attached(&self) -> bool {
+        false
+    }
+}
+
+/// An unplug that failed after the halt leaves the device registered. A
+/// resume that waited for its store would never come.
+#[test]
+fn a_halted_device_needs_no_backing() {
+    let device = Detached(Indicator::new());
+    assert!(needs_backing(&device));
+    device.0.pause();
+    assert!(needs_backing(&device));
+    device.0.halt();
+    assert!(!needs_backing(&device));
+}
