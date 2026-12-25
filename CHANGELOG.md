@@ -29,7 +29,9 @@ feature, or a security fix.
   its PCI address, so another volume attached at the same slot is a new
   disk to the guest. A guest that has such a disk sees it renamed once,
   at its first cold boot under this version; mounts by filesystem UUID
-  or label are unaffected.
+  or label are unaffected. Shut a hibernated guest down fully before the
+  upgrade: it resumes with the old name, and Linux drops a disk whose name
+  changed.
 
 ### Fixed
 
