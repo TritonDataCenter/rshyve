@@ -642,10 +642,12 @@ destination would not prove.
 
 The import's control socket takes `stop` as well as `status` and
 `migrate-status`. A stop before the destination said it was ready
-cancels the import, and the source keeps the guest. After that the
-source may have committed, so the handover runs on, but the guest does
-not start here and the source is not told that it did. A source that
-committed then stays paused.
+cancels the import, and the source keeps the guest. If the source had
+its go from a [gate](migration-gate.md), it stays paused until
+`migrate-resume-source`. After the ready the source may have committed,
+so the handover runs on, but the guest does not start here and the source
+is not told that it did. A source that committed then stays paused. A
+stop that comes once the handover is done ends the guest.
 
 A source that committed and never heard the destination start stays
 paused in `migrating`. Once you are sure that the destination did not
@@ -655,7 +657,8 @@ on the source again, with or without a gate. See
 
 A resume that leaves a NIC ring the kernel would not start again shows
 in `status` and `migrate-status`:
-`"rings_refused":{"0:6:0":[0,1]}` names the device and its rings. The VM
+`"rings_refused":{"virtio-net-viona@6":[0,1]}` names the device and its
+rings. The VM
 runs, and that queue is dead until the guest's driver resets the device.
 A paused VM has no ring running: the pause stops them before
 `VM_PAUSE`.

@@ -232,12 +232,14 @@ fn run_migration_destination(
                 allow_unproven,
             };
             for dev in for_attach.iter().filter(|d| !d.backing_attached()) {
+                for_gave_up.not_stopped()?;
                 if let Err(e) = dev.attach_backing(&how) {
                     for_gave_up.attach_gave_up();
                     return Err(format!("{}: {e}", dev.type_name()));
                 }
             }
-            Ok(())
+            // The devices run next.
+            for_gave_up.not_stopped()
         }),
         resume: Box::new(move || {
             for dev in &for_resume {

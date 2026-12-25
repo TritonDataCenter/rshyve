@@ -1068,7 +1068,8 @@ mod tests {
 
     #[test]
     fn status_names_the_rings_the_kernel_would_not_run() {
-        let refused = [("0:6:0".to_string(), serde_json::json!([0, 1]))];
+        let refused =
+            [("virtio-net-viona@6".to_string(), serde_json::json!([0, 1]))];
         let r = status_response(
             VmRunState::Running,
             false,
@@ -1078,7 +1079,7 @@ mod tests {
         );
         assert_eq!(
             line(r),
-            r#"{"success":true,"state":"running","rings_refused":{"0:6:0":[0,1]}}"#
+            r#"{"success":true,"state":"running","rings_refused":{"virtio-net-viona@6":[0,1]}}"#
         );
     }
 

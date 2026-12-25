@@ -42,6 +42,8 @@ pub(crate) struct BootImport {
     /// returns, so the status stops saying that this VM holds the guest
     /// before the process exits.
     attach_gave_up: AtomicBool,
+    /// The import failed, so the process is about to exit.
+    failed: AtomicBool,
 }
 
 /// The migration's view of [`BootImport`].
@@ -81,6 +83,7 @@ impl BootImport {
             run,
             status: Arc::default(),
             attach_gave_up: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         }))
     }
 
@@ -99,6 +102,16 @@ impl BootImport {
                 e.unwrap_or_else(|| io::Error::other(STOP_OWNS_VM))
             })
         })
+    }
+
+    /// Refuse the next step once a stop owns the VM. A device that runs
+    /// would submit what the guest left queued, and the source may still
+    /// get the guest back.
+    pub(crate) fn not_stopped(&self) -> Result<(), String> {
+        if self.run.get() == VmRunState::Stopping {
+            return Err(STOP_OWNS_VM.to_string());
+        }
+        Ok(())
     }
 
     pub(crate) fn attach_gave_up(&self) {
@@ -156,6 +169,7 @@ impl BootImport {
             }
             anyhow::bail!("a stop arrived during the migration import");
         };
+        self.failed.store(true, Ordering::Release);
         let confirmed = self.phase() == MigrationPhase::Committed;
         let by = if self.run.fail_import(confirmed, nothing)? {
             ""
@@ -173,7 +187,10 @@ impl BootImport {
                  The source still holds it, paused: send it \
                  migrate-resume-source"
             }
-            _ => "before this VM was ready, so the source keeps the guest",
+            _ => {
+                "before this VM was ready, so the source keeps the guest. If \
+                 it is paused in migrating, send it migrate-resume-source"
+            }
         };
         anyhow::bail!("migration import failed: {by}{left}: {why}")
     }
@@ -204,7 +221,11 @@ impl BootImport {
                 } else {
                     self.phase()
                 };
+                let failed = self.failed.load(Ordering::Acquire);
                 let mut r = Response::in_state(match self.run.get() {
+                    // It failed, and this process is about to exit.
+                    VmRunState::ImportCommitted => VmRunState::ImportFailed,
+                    VmRunState::Running if failed => VmRunState::ImportFailed,
                     // `Running` once the import is over. The vCPUs have
                     // not started yet, and a client that kept its
                     // connection still asks here.
@@ -213,8 +234,6 @@ impl BootImport {
                     {
                         VmRunState::ImportCommitted
                     }
-                    // It failed, and this process is about to exit.
-                    VmRunState::ImportCommitted => VmRunState::ImportFailed,
                     state => state,
                 });
                 r.migrate_phase = Some(phase.to_string());
@@ -356,8 +375,10 @@ mod tests {
         let import = import();
         let (resume, ran) = resume_vm(&import);
         import.gate().commit().expect("nothing cancelled it");
+        import.not_stopped().expect("nothing stopped it yet");
         assert!(import.answer(&Command::Stop).success);
         assert!(!import.gate().cancelled());
+        import.not_stopped().expect_err("no disk is attached now");
         import.set_phase(MigrationPhase::Committed);
 
         let why = resume().expect_err("a stop owns the VM").to_string();
@@ -365,6 +386,19 @@ mod tests {
         let error = import.end(Err(why)).expect_err("stopped").to_string();
         assert!(error.contains("a stop ended it"), "{error}");
         assert!(error.contains("migrate-resume-source"), "{error}");
+    }
+
+    /// The last message to the source failed, so the process exits.
+    #[test]
+    fn an_import_that_failed_at_the_end_is_not_called_committed() {
+        let import = import();
+        let (resume, _) = resume_vm(&import);
+        import.gate().commit().expect("commit");
+        import.set_phase(MigrationPhase::Committed);
+        resume().expect("nothing stopped it");
+        let error = failed(&import);
+        assert!(error.contains("migrate-resume-source"), "{error}");
+        assert_eq!(state(&import), VmRunState::ImportFailed);
     }
 
     /// The source is gone by then, so the stop ends the guest.
