@@ -439,7 +439,7 @@ fn run(
         &machine,
         &vm_opts,
         vmm_devices::acpi::PowerButton::Absent,
-        None,
+        Vec::new(),
         None,
         log,
     )?;

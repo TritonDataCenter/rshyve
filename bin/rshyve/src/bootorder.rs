@@ -42,20 +42,20 @@ pub fn strip_bootindex(spec: &str) -> anyhow::Result<(String, Option<u8>)> {
     Ok((fields.join(","), bootindex))
 }
 
-/// Build the fw_cfg `bootorder` payload from the `-s` specs, or `None`
-/// when no spec has a `bootindex`.
+/// Build the fw_cfg `bootorder` payload from the `-s` specs. Empty when
+/// no spec has a `bootindex`.
 ///
 /// The firmware's reader is edk2's `QemuBootOrderLib`. It ignores the
 /// whole file unless the last byte is NUL, and it reads the numbers after
 /// `@` as hexadecimal. It also deletes the boot entry of every PCI disk
-/// that the file does not name, so a VM that asked for no order must get
-/// no file.
+/// that the file does not name, so a VM that asked for no order must name
+/// none. It takes an empty file for no order.
 ///
 /// # Errors
 ///
 /// Returns an error if a boot index is invalid or duplicated, or if the PCI
 /// address in an indexed specification is invalid.
-pub fn build_bootorder(specs: &[String]) -> anyhow::Result<Option<Vec<u8>>> {
+pub fn build_bootorder(specs: &[String]) -> anyhow::Result<Vec<u8>> {
     let mut indexed = BTreeMap::new();
 
     for spec in specs {
@@ -79,7 +79,7 @@ pub fn build_bootorder(specs: &[String]) -> anyhow::Result<Option<Vec<u8>>> {
     }
 
     if indexed.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let mut payload = Vec::new();
@@ -89,7 +89,7 @@ pub fn build_bootorder(specs: &[String]) -> anyhow::Result<Option<Vec<u8>>> {
         payload.extend_from_slice(entry.as_bytes());
     }
     payload.push(0);
-    Ok(Some(payload))
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn no_bootindex_publishes_no_order() {
         let result = build_bootorder(&specs(&["4,nvme,/disk"])).unwrap();
-        assert_eq!(result, None);
+        assert!(result.is_empty());
     }
 
     /// `-s` takes a decimal slot and the firmware reads a hexadecimal one.
@@ -111,14 +111,14 @@ mod tests {
     fn a_slot_past_nine_is_written_in_hex() {
         let result =
             build_bootorder(&specs(&["0:31:7,nvme,/d,bootindex=1"])).unwrap();
-        assert_eq!(result.unwrap(), b"/pci@i0cf8/pci@1f,7\n\0");
+        assert_eq!(result, b"/pci@i0cf8/pci@1f,7\n\0");
     }
 
     #[test]
     fn single_bootindex_emits_that_slot() {
         let result =
             build_bootorder(&specs(&["5,nvme,/iso,bootindex=1"])).unwrap();
-        assert_eq!(result.unwrap(), b"/pci@i0cf8/pci@5,0\n\0");
+        assert_eq!(result, b"/pci@i0cf8/pci@5,0\n\0");
     }
 
     #[test]
@@ -128,10 +128,7 @@ mod tests {
             "4,nvme,/disk,bootindex=2",
         ]))
         .unwrap();
-        assert_eq!(
-            result.unwrap(),
-            b"/pci@i0cf8/pci@5,0\n/pci@i0cf8/pci@4,0\n\0",
-        );
+        assert_eq!(result, b"/pci@i0cf8/pci@5,0\n/pci@i0cf8/pci@4,0\n\0",);
     }
 
     #[test]
@@ -199,7 +196,7 @@ mod tests {
                   volume=6f1c3a52-6a51-4c5e-9d3b-0b8f8e0c2a11,bootindex=1";
         let all = specs(&[mb, "5,ahci-cd,/install.iso,bootindex=2"]);
         assert_eq!(
-            build_bootorder(&all).unwrap().unwrap(),
+            build_bootorder(&all).unwrap(),
             b"/pci@i0cf8/pci@4,0\n/pci@i0cf8/pci@5,0\n\0"
         );
         let (clean, index) = strip_bootindex(mb).unwrap();
@@ -217,6 +214,6 @@ mod tests {
     fn bootindex_with_explicit_func() {
         let result =
             build_bootorder(&specs(&["0:5:1,nvme,/iso,bootindex=1"])).unwrap();
-        assert_eq!(result.unwrap(), b"/pci@i0cf8/pci@5,1\n\0");
+        assert_eq!(result, b"/pci@i0cf8/pci@5,1\n\0");
     }
 }
