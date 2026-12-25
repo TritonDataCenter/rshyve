@@ -576,6 +576,7 @@ fn a_physical_block_size_reaches_the_guest() {
         (512, Some(512), 0),
         (512, Some(4096), 3),
         (4096, Some(65536), 4),
+        (512, Some(1 << 31), 22),
     ] {
         let file = tempfile::tempfile().expect("create tempfile");
         file.set_len(1 << 20).expect("set file length");

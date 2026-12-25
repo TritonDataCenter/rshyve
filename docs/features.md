@@ -260,8 +260,8 @@ firehyve -c 2 -m 512M \
 
 - Defaults: writable, 512-byte logical blocks, and one queue per vCPU,
   at most 4.
-- `sectorsize=L[/P]`: powers of two from 512 to 65536, P not less than L.
-  L is the logical block size that the guest sees
+- `sectorsize=L[/P]`: powers of two, L from 512 to 65536 and P not less
+  than L. L is the logical block size that the guest sees
   (`VIRTIO_BLK_F_BLK_SIZE`). A P larger than L is the physical block size
   (`VIRTIO_BLK_F_TOPOLOGY`). Capacity is always in 512-byte sectors. Any
   other value is refused, as C bhyve refuses it.

@@ -135,22 +135,33 @@ pub fn parse_blk_config(
 }
 
 /// `<logical>[/<physical>]`, C bhyve's `sectorsize=` value.
+///
+/// As there, only the logical size bounds the physical one: a zvol can
+/// have 128 KiB blocks, and vmadm passes any power of two.
 fn parse_sector_size(value: &str) -> anyhow::Result<(u32, Option<u32>)> {
-    let size = |text: &str| {
+    let power_of_two = |text: &str| {
         text.parse::<u32>()
             .ok()
-            .filter(|n| n.is_power_of_two() && (512..=65536).contains(n))
+            .filter(|n| n.is_power_of_two())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "sectorsize '{value}': '{text}' is not a power of two \
-                     from 512 to 65536"
+                    "sectorsize '{value}': '{text}' is not a power of two"
                 )
             })
     };
-    let Some((logical, physical)) = value.split_once('/') else {
-        return Ok((size(value)?, None));
+    let (logical, physical) = match value.split_once('/') {
+        Some((logical, physical)) => (logical, Some(physical)),
+        None => (value, None),
     };
-    let (logical, physical) = (size(logical)?, size(physical)?);
+    let logical = power_of_two(logical)?;
+    anyhow::ensure!(
+        (512..=65536).contains(&logical),
+        "sectorsize '{value}': the logical size is not from 512 to 65536"
+    );
+    let Some(physical) = physical else {
+        return Ok((logical, None));
+    };
+    let physical = power_of_two(physical)?;
     anyhow::ensure!(
         physical >= logical,
         "sectorsize '{value}': the physical size is less than the logical one"
@@ -611,7 +622,9 @@ mod tests {
             "/4096",
             "512/x",
             "512/777",
+            "512/8589934592",
             "4096/512",
+            "131072/131072",
             "512/4096/4096",
         ] {
             let config = format!("/tmp/d.img,sectorsize={bad}");
@@ -631,6 +644,7 @@ mod tests {
         };
         assert_eq!(sizes("512/4096"), (512, Some(4096)));
         assert_eq!(sizes("4096/4096"), (4096, Some(4096)));
+        assert_eq!(sizes("512/131072"), (512, Some(131072)));
         assert_eq!(sizes("4096"), (4096, None));
     }
 

@@ -73,10 +73,10 @@ their state for live migration.
 
 - Transitional virtio PCI transport: legacy and modern.
 - Options: `ro`, `nodelete`, `sectorsize=<logical>[/<physical>]` (powers
-  of two, 512 to 65536), `num-queues=N` (1 to 8). The default queue count
-  is the vCPU count, at most 4. A bad `sectorsize` is refused. A
-  `num-queues` value that is out of range is ignored and the default
-  stays. Other options are ignored.
+  of two; the logical size is 512 to 65536 and the physical one not less),
+  `num-queues=N` (1 to 8). The default queue count is the vCPU count, at
+  most 4. A bad `sectorsize` is refused. A `num-queues` value that is out
+  of range is ignored and the default stays. Other options are ignored.
 - 128 descriptors per queue.
 - Writable disks offer WRITE_ZEROES. SmartOS ZFS files and raw zvols
   supporting unmap also offer DISCARD unless `nodelete` is set.
