@@ -38,6 +38,7 @@
 //! refused with that reason, because an operator will try them and an
 //! unknown-command error would read as a typo.
 
+mod boot_import;
 mod dispatch;
 mod handover;
 mod import_status;
@@ -83,7 +84,8 @@ use vmm_machine::{DeviceRegistry, HotplugEngines, SUSPEND_SOURCE_VMM};
 
 use crate::host_state::HostLocalState;
 
-pub use import_status::spawn_import_status;
+pub(crate) use boot_import::BootImport;
+pub(crate) use import_status::spawn_import_status;
 pub use listener::{spawn_control_thread, ControlListener};
 pub(crate) use migrate::device_blockers;
 use run_state::{LeaseOwner, ShutdownError, StepFailed, StopFailure};
@@ -465,6 +467,20 @@ impl VmController {
                     "error" => %error);
             }
         }
+    }
+
+    /// The rings the kernel will not run, by device. A migration that
+    /// rolls back or a resume can leave one: the VM runs, and the guest
+    /// has a dead queue until its driver resets the device.
+    fn refused_rings(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.named_devices()
+            .into_iter()
+            .filter_map(|named| {
+                let rings = named.device.refused_rings();
+                let id = named.id?;
+                (!rings.is_empty()).then(|| (id, rings.into()))
+            })
+            .collect()
     }
 
     fn state(&self) -> VmRunState {

@@ -95,6 +95,34 @@ fn a_ring_that_will_not_reset_refuses_the_call_and_is_quarantined() {
     assert!(inner.stopped.is_none(), "a refused stop left a proof");
 }
 
+/// The rollback of a failed migration has no answer to give, so the VM
+/// status asks the device.
+#[test]
+fn a_ring_the_kernel_will_not_start_again_is_named_until_a_reset() {
+    let steps = Steps::default();
+    let device = running_device(Arc::new(
+        TestLink::new(&steps)
+            .live_rings(NET_QUEUE_SIZE)
+            .failing(&[Op::RingSetState]),
+    ));
+    let hold = device.rings.hold().expect("the rings stop");
+    assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0u16; 0]);
+
+    drop(hold);
+
+    assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0, 1]);
+    std::thread::scope(|s| {
+        // As a kick on another ring does.
+        let inner = device.inner.lock().expect("viona lock");
+        let asked = s.spawn(|| vmm_devices::Lifecycle::refused_rings(&device));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(inner);
+        assert_eq!(asked.join().expect("status"), [0, 1]);
+    });
+    VirtioDevice::reset(&device);
+    assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0u16; 0]);
+}
+
 #[test]
 fn an_export_reads_the_indices_the_hold_saw_and_never_asks_again() {
     // The ring is reset under the hold, so the kernel has nothing left
