@@ -449,10 +449,17 @@ pub(super) fn run_request(
 /// The budget does not bound a request past it, which may move 1 GiB.
 /// A pause lets it run for the grace, then stops it with its charge
 /// held, so the device stays not quiet and that pause fails.
-fn hold_between_chunks(ctx: &WorkerCtx, req: &BlkIoRequest, moved: usize) {
-    if moved != 0 && req.charge.is_alone() {
-        ctx.gate.hold_in_transfer();
-    }
+///
+/// `None` when the device halted under that pause. The guest never saw
+/// the request complete, so it ends here, part done.
+fn hold_between_chunks(
+    ctx: &WorkerCtx,
+    req: &BlkIoRequest,
+    moved: usize,
+) -> Option<()> {
+    let go_on =
+        moved == 0 || !req.charge.is_alone() || ctx.gate.hold_in_transfer();
+    go_on.then_some(())
 }
 
 /// Read from the disk into host memory, then copy that into the guest
@@ -479,7 +486,7 @@ fn read_request(
 
     let mut moved = 0usize;
     while moved < total {
-        hold_between_chunks(ctx, req, moved);
+        hold_between_chunks(ctx, req, moved)?;
         let buf = bounce.take(total - moved);
         let n = buf.len();
         let Some(at) = base.checked_add(moved as u64) else {
@@ -531,7 +538,7 @@ fn write_request(
 
     let mut moved = 0usize;
     while moved < total {
-        hold_between_chunks(ctx, req, moved);
+        hold_between_chunks(ctx, req, moved)?;
         let buf = bounce.take(total - moved);
         let n = buf.len();
         {

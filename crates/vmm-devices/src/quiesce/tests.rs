@@ -243,9 +243,10 @@ fn in_transfer(
     let gate = Arc::clone(gate);
     let (tx, rx) = mpsc::channel();
     let worker = thread::spawn(move || {
-        gate.hold_in_transfer();
-        tx.send(()).expect("report the transfer");
-        gate.park_if_paused();
+        if gate.hold_in_transfer() {
+            tx.send(()).expect("report the transfer");
+            gate.park_if_paused();
+        }
     });
     (rx, worker)
 }
@@ -288,6 +289,18 @@ fn a_transfer_is_held_only_after_the_grace() {
     assert!(gate.wait_quiesced(Duration::from_secs(5)));
     drop(drain);
     worker.join().expect("worker");
+}
+
+/// No resume follows a halt, so a held transfer must not wait for one,
+/// and must not move on as if one came.
+#[test]
+fn a_halt_ends_a_held_transfer() {
+    let gate = Arc::new(QuiesceGate::new(1));
+    gate.pause_with_grace(Duration::ZERO);
+    let (moved, worker) = in_transfer(&gate);
+    gate.retire();
+    worker.join().expect("worker");
+    assert!(moved.try_recv().is_err(), "the transfer moved on");
 }
 
 /// A retry after a resume gets its own grace, not what is left of the

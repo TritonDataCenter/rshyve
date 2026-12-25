@@ -177,7 +177,7 @@ pub struct VirtioBlock {
     workers_per_queue: usize,
     /// Per-worker I/O sender channels (flat: queue_idx * workers_per_queue + worker_idx).
     io_txs: Arc<[mpsc::Sender<WorkerMsg>]>,
-    /// Taken and joined by the halt.
+    /// Taken and joined by the halt, which holds the lock to its end.
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     /// Per-queue round-robin counter for dispatching to workers.
     next_worker: Vec<AtomicUsize>,
@@ -211,14 +211,13 @@ impl VirtioBlock {
     /// A worker first runs what was queued to it. One still in a call to
     /// the disk holds this up, and teardown stops waiting on a halt that
     /// takes too long.
-    fn stop_workers(&self) {
-        let workers =
-            std::mem::take(&mut *self.workers.lock().expect("worker list"));
+    fn stop_workers(&self, workers: &mut Vec<thread::JoinHandle<()>>) {
+        self.gate.retire();
         for tx in self.io_txs.iter() {
             // A worker that has gone needs no telling.
             let _ = tx.send(WorkerMsg::Stop);
         }
-        for worker in workers {
+        for worker in workers.drain(..) {
             // A panic ends the process in the release profile.
             let _ = worker.join();
         }
@@ -1059,7 +1058,11 @@ impl Lifecycle for VirtioBlock {
     /// cache setting back. A device can outlive its unplug, and at a VM
     /// stop the process ends without dropping it.
     fn halt(&self) {
-        self.stop_workers();
+        // Teardown can halt a device that an abandoned unplug is still
+        // halting. It must not find the state `Halt` with a worker at
+        // the disk.
+        let mut workers = self.workers.lock().expect("worker list");
+        self.stop_workers(&mut workers);
         self.disk.close();
         self.indicator.halt();
     }

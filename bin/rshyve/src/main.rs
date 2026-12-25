@@ -233,7 +233,10 @@ fn run_migration_destination(
                 until: std::time::Instant::now() + attach_budget,
                 allow_unproven,
             };
-            for dev in for_attach.iter().filter(|d| !d.backing_attached()) {
+            for dev in for_attach
+                .iter()
+                .filter(|d| vmm_devices::lifecycle::needs_backing(d.as_ref()))
+            {
                 if let Err(e) = dev.attach_backing(&how) {
                     gave_up.store(true, std::sync::atomic::Ordering::Release);
                     return Err(format!("{}: {e}", dev.type_name()));

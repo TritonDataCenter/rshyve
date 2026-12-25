@@ -206,14 +206,16 @@ impl BackingDisk {
     /// has the old size.
     pub fn attach(&self, until: Instant) -> io::Result<()> {
         let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-        match &*self.read() {
-            Store::Open(_) => return Ok(()),
-            Store::Closed => return Err(self.named(closed())),
-            Store::Deferred => {}
-        }
         let mut backoff = FIRST_BACKOFF;
         let mut tries = 0u32;
         loop {
+            // Before each try: a halt can close the disk in the wait
+            // for a node, and must not find it opened later.
+            match &*self.read() {
+                Store::Open(_) => return Ok(()),
+                Store::Closed => return Err(self.named(closed())),
+                Store::Deferred => {}
+            }
             tries += 1;
             let error = match self.open_checked() {
                 Ok(disk) => {
@@ -317,6 +319,27 @@ mod tests {
         let first = Arc::as_ptr(&disk.get().expect("open"));
         disk.attach(Instant::now()).expect("again");
         assert_eq!(Arc::as_ptr(&disk.get().expect("open")), first);
+    }
+
+    #[test]
+    fn a_close_ends_an_attach_that_waits_for_its_node() {
+        let img = image(4096);
+        let disk =
+            BackingDisk::new(img.path(), DiskOptions::default(), true, &log())
+                .expect("disk");
+        let away = img.path().with_extension("away");
+        std::fs::rename(img.path(), &away).expect("take the node away");
+        let e = std::thread::scope(|s| {
+            let attach = s.spawn(|| {
+                disk.attach(Instant::now() + Duration::from_secs(60))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!attach.is_finished(), "the attach did not wait");
+            disk.close();
+            attach.join().expect("join").expect_err("closed")
+        });
+        std::fs::rename(&away, img.path()).expect("put the node back");
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
     }
 
     #[test]
