@@ -44,6 +44,9 @@ feature, or a security fix.
   the guest's is larger, rather than one it may refuse.
 - An RDP click lands at the position it names, not at the last mouse
   move, and the middle button of a plain RDP mouse works.
+- An RDP client that is slow to read no longer gets frames for a picture
+  size the guest has left, or for a graphics pipeline that the client has
+  opened again since. Some clients end the session over one.
 
 ### Security
 
