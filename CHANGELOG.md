@@ -25,6 +25,8 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- The RDP server spends less CPU encoding a changed screen, most of all
+  on text. The picture sent is the same, byte for byte.
 
 ### Fixed
 
