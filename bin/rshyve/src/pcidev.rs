@@ -311,7 +311,7 @@ fn parse_and_create_pci_device(
                 .with_context(|| format!("failed to open disk: {path}"))?;
                 let nvme = vmm_storage::nvme::NvmeController::with_disk(
                     disk,
-                    nvme_identity(nvme_name, bdf, &ident),
+                    nvme_identity(nvme_name, bdf, None, &ident),
                     Arc::clone(physmap),
                     Arc::clone(vmm_hdl),
                     Arc::clone(bus_mmio),
@@ -330,7 +330,12 @@ fn parse_and_create_pci_device(
             }
             devspec::NvmeSpec::MantaBlock(opts) => {
                 let shape = ring_shape(&opts, is_migrate_dest)?;
-                let identity = nvme_identity(nvme_name, bdf, &opts.ident);
+                let identity = nvme_identity(
+                    nvme_name,
+                    bdf,
+                    Some(opts.volume.as_bytes()),
+                    &opts.ident,
+                );
                 let nvme = mantablock_nvme(&opts, shape, identity, ctx)?;
                 chipset.try_attach_device(bdf, nvme.clone())?;
                 info!(log, "nvme attached";
@@ -586,15 +591,21 @@ fn parse_and_create_pci_device(
 /// `name`, with the spec's `ser=` and `eui64=` in place of the defaults.
 ///
 /// `name` is [`Cli::nvme_identity_name`]: the VM's UUID, or without
-/// one the VM name. It is part of the NGUID and SUBNQN. A migration
+/// one the VM name. It is part of the NGUID and SUBNQN. A disk on a
+/// `volume` takes its NGUID from that instead: another volume attached
+/// at the same address must not pass for the first. A migration
 /// destination reports what its source did instead, until the guest's
 /// next cold boot.
 fn nvme_identity(
     name: &str,
     bdf: vmm_devices::pci::Bdf,
+    volume: Option<&[u8; 16]>,
     ident: &devspec::NvmeIdentOpts,
 ) -> vmm_storage::nvme::NvmeIdentity {
     let mut identity = vmm_storage::nvme::NvmeIdentity::for_vm(name, bdf);
+    if let Some(volume) = volume {
+        identity = identity.with_volume(volume);
+    }
     if let Some(serial) = &ident.serial {
         identity = identity.with_serial(serial);
     }
@@ -672,6 +683,29 @@ fn mantablock_nvme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A volume names its disk, `eui64=` still replaces that name, and a
+    /// disk with no volume keeps the name of its address.
+    #[test]
+    fn a_volume_names_its_disk_unless_eui64_does() {
+        let bdf = vmm_machine::parse_bdf("4").expect("a slot");
+        let by_address = vmm_storage::nvme::NvmeIdentity::for_vm("vm", bdf);
+        let volume = [7; 16];
+        let none = devspec::NvmeIdentOpts::default();
+        assert_eq!(nvme_identity("vm", bdf, None, &none), by_address);
+        assert_eq!(
+            nvme_identity("vm", bdf, Some(&volume), &none),
+            by_address.with_volume(&volume)
+        );
+        let given = devspec::NvmeIdentOpts {
+            eui64: Some(17),
+            ..Default::default()
+        };
+        assert_eq!(
+            nvme_identity("vm", bdf, Some(&volume), &given),
+            by_address.with_eui64(17)
+        );
+    }
 
     #[test]
     fn ahci_hd_is_rejected() {

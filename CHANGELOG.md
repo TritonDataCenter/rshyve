@@ -25,6 +25,13 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- A MantaBlock disk's NGUID is made from its volume's UUID and not from
+  its PCI address, so another volume attached at the same slot is a new
+  disk to the guest. A guest that has such a disk sees it renamed once,
+  at its first cold boot under this version; mounts by filesystem UUID
+  or label are unaffected. Shut a hibernated guest down fully before the
+  upgrade: it resumes with the old name, and Linux drops a disk whose name
+  changed.
 
 ### Fixed
 
