@@ -22,7 +22,7 @@
 use md5::{Digest, Md5};
 use vmm_devices::pci::Bdf;
 
-use super::bits::SUBNQN_LEN;
+use super::bits::{NQN_MAX_LEN, SUBNQN_LEN};
 
 /// Bytes in the Identify Controller serial number field.
 pub(super) const SERIAL_LEN: usize = 20;
@@ -83,11 +83,17 @@ impl NvmeIdentity {
         let mut nguid = [0; 16];
         nguid[..8].copy_from_slice(&hash[2..10]);
         nguid[8..].copy_from_slice(&tail.to_be_bytes());
-        // snprintf() into the field: cut to leave room for its NUL.
+        // An NQN is at most 223 bytes of UTF-8. The name is cut and not
+        // the address, which tells two controllers of a VM apart.
         let mut subnqn = [0; SUBNQN_LEN];
-        let text = format!("{SUBNQN_PREFIX}{name}-{bus}-{slot}-{func}");
-        let n = text.len().min(SUBNQN_LEN - 1);
-        subnqn[..n].copy_from_slice(&text.as_bytes()[..n]);
+        let address = format!("-{bus}-{slot}-{func}");
+        let mut room = NQN_MAX_LEN - SUBNQN_PREFIX.len() - address.len();
+        room = room.min(name.len());
+        while !name.is_char_boundary(room) {
+            room -= 1;
+        }
+        let text = format!("{SUBNQN_PREFIX}{}{address}", &name[..room]);
+        subnqn[..text.len()].copy_from_slice(text.as_bytes());
         Self {
             serial,
             // C bhyve leaves CNTLID 0 in every controller. This keeps

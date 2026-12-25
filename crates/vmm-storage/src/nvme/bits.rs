@@ -107,6 +107,17 @@ pub const ADMIN_OPC_DBBUF_CONFIG: u8 = 0x7C;
 /// OACS bit 8: Doorbell Buffer Config.
 pub const OACS_DBBUF: u16 = 1 << 8;
 
+/// ACL in Identify Controller, 0-based: the four concurrent Aborts NVMe
+/// 1.4c recommends. Each Abort completes as it is taken, so no number of
+/// them can pile up.
+pub const ABORT_LIMIT: u8 = 3;
+/// FRMW in Identify Controller: one firmware slot (bits 3:1), which is
+/// read-only (bit 0).
+pub const FRMW_ONE_READ_ONLY_SLOT: u8 = 1 << 1 | 1;
+
+/// Abort's completion Dword 0 when the command was not aborted.
+pub const ABORT_NOT_ABORTED: u32 = 1;
+
 /// AERL in Identify Controller: the Asynchronous Event Requests the
 /// controller holds at once, 0-based.
 pub const AER_LIMIT: u8 = 0;
@@ -170,7 +181,13 @@ pub const LOG_SMART_TEMP_K: u16 = 300;
 pub const TEMP_THRESHOLD_K: u16 = 0x157;
 
 /// Build log page `lid`, or `None` when this controller has no such log.
-pub fn build_log_page(lid: u8) -> Option<Vec<u8>> {
+///
+/// `ctrl_ident` is the page Identify answers from, so the firmware
+/// revision here is always the one the guest finds there.
+pub fn build_log_page(
+    lid: u8,
+    ctrl_ident: &[u8; IDENT_CTRL_SIZE],
+) -> Option<Vec<u8>> {
     match lid {
         // No error has ever been logged, so the entry is all zero.
         LID_ERROR_INFO => Some(vec![0u8; LOG_ERROR_SIZE]),
@@ -184,6 +201,7 @@ pub fn build_log_page(lid: u8) -> Option<Vec<u8>> {
         LID_FIRMWARE_SLOT => {
             let mut data = vec![0u8; LOG_FIRMWARE_SIZE];
             data[0] = 1; // Active firmware: slot 1
+            data[8..16].copy_from_slice(&ctrl_ident[IDENT_CTRL_FR]); // FRS1
             Some(data)
         }
         _ => None,
@@ -227,6 +245,8 @@ pub const SC_INVALID_QUEUE_ID: u16 = 0x0101;
 pub const SC_INVALID_QUEUE_SIZE: u16 = 0x0102;
 pub const SC_INVALID_INTR_VECTOR: u16 = 0x0108;
 pub const SC_AER_LIMIT_EXCEEDED: u16 = 0x0105;
+/// Feature Not Changeable.
+pub const SC_FEATURE_NOT_CHANGEABLE: u16 = 0x010E;
 pub const SC_INVALID_LOG_PAGE: u16 = 0x0109;
 
 /// NVM Command Set, Dataset Management, SCT 1 and SC 83h.
@@ -312,6 +332,8 @@ pub const IDENT_CTRL_SIZE: usize = 4096;
 
 /// Bytes in the Identify Controller SUBNQN field (bytes 768-1023).
 pub const SUBNQN_LEN: usize = 256;
+/// The longest NQN (NVMe 1.4c section 7.9), without its NUL.
+pub const NQN_MAX_LEN: usize = 223;
 
 /// Where Identify Controller holds the fields a guest names a
 /// controller by.
@@ -372,8 +394,14 @@ pub fn build_identify_controller(
     // OACS - Optional Admin Command Support (bytes 256-257)
     data[256..258].copy_from_slice(&OACS_DBBUF.to_le_bytes());
 
+    // ACL - Abort Command Limit (byte 258)
+    data[258] = ABORT_LIMIT;
+
     // AERL - Asynchronous Event Request Limit (byte 259)
     data[259] = AER_LIMIT;
+
+    // FRMW - Firmware Updates (byte 260)
+    data[260] = FRMW_ONE_READ_ONLY_SLOT;
 
     // WCTEMP and CCTEMP - Warning and Critical Composite Temperature
     // Thresholds (bytes 266-269), which NVMe 1.2 and later require.
