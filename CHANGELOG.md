@@ -25,11 +25,20 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- A virtio-blk `sectorsize=` that is not a power of two from 512 to
+  65536, or whose physical size is not one of at least that, stops the VM
+  from starting. It was ignored with no message.
 
 ### Fixed
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- virtio-blk takes C bhyve's `sectorsize=<logical>/<physical>` and tells
+  the guest the physical block size. It ignored that form, so the disk
+  got 512-byte sectors with no message. A disk whose logical size in that
+  form is not 512, such as `4096/4096`, was therefore installed with
+  512-byte sectors, and its guest will not find its partitions now. Set it
+  to `512` or `512/<physical>` before the upgrade.
 
 ### Security
 
