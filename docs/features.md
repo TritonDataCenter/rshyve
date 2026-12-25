@@ -548,13 +548,6 @@ unprivileged process, so its guest gets EACCES for each write to a file
 that exists. The VMM logs a warning at startup. A `ro` share works
 without root.
 
-**A writable share needs a VMM that runs as root.** The VMM holds each
-file it has looked up by a read-only descriptor, and an OPEN for write
-widens that descriptor through `/proc/self/fd`. illumos refuses this to an
-unprivileged process, so its guest gets EACCES for each write to a file
-that exists. The VMM logs a warning at startup. A `ro` share works without
-root.
-
 `FUSE_ACCESS` ignores its mask and grants access when the node can be
 stat'd.
 
