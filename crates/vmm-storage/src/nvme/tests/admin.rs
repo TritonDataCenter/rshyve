@@ -451,6 +451,9 @@ fn the_firmware_slot_agrees_with_identify() {
     ] {
         assert_eq!(h.admin(sqe).status(), Status::SUCCESS);
     }
+    // ACL, 0-based. An illumos guest with one abort slot waits for ever
+    // in its first abort.
+    assert_eq!(h.read_guest(ident + 258, 1), [3]);
     assert_eq!(h.read_guest(ident + 260, 1), [0x03]);
     assert_eq!(h.read_guest(ident + 64, 8), *b"1.0     ");
     assert_eq!(h.read_guest(log, 1), [1], "slot 1 is active");
