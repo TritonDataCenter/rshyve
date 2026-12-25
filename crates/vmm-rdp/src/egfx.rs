@@ -81,6 +81,13 @@ fn micros(d: Duration) -> u64 {
 /// The codec context the progressive frames use; one per surface.
 const CODEC_CONTEXT: u32 = 1;
 
+/// Frames the client may have unacknowledged before the next one waits.
+const FRAMES_IN_FLIGHT: u32 = 3;
+
+/// The queue depth of an acknowledgement that says no more will come
+/// (SUSPEND_FRAME_ACKNOWLEDGEMENT, MS-RDPEGFX 2.2.2.13).
+const ACKS_SUSPENDED: u32 = 0xFFFF_FFFF;
+
 /// Failed encodes logged: a failure can repeat every frame.
 const ENCODE_LOG_BURST: u32 = 4;
 const ENCODE_LOG_PERIOD: Duration = Duration::from_secs(15);
@@ -113,6 +120,14 @@ struct State {
     connection: u64,
     /// The connection's output not yet written to the client.
     backlog: Option<Arc<OutboundBacklog>>,
+    /// The client said it acknowledges no more frames. The handler sets
+    /// it.
+    acks_suspended: Arc<AtomicBool>,
+    /// Frames sent on this surface while it did not. It never will, and
+    /// the pipeline counts them in flight.
+    never_acked: u32,
+    /// How many frames in flight the pipeline allows now.
+    window: u32,
 }
 
 impl State {
@@ -128,7 +143,29 @@ impl State {
         self.backlog = backlog;
         self.surface = None;
         self.pending = None;
+        self.acks_suspended = Arc::default();
+        self.never_acked = 0;
+        self.window = FRAMES_IN_FLIGHT;
         self.connection += 1;
+    }
+
+    /// Hold frames back only for a client that acknowledges them.
+    ///
+    /// The pipeline keeps this too, but `resize_with_monitors` forgets
+    /// it with the frames in flight. The client does not say it again,
+    /// so after a guest reset changed the mode, the pipeline waited for
+    /// acknowledgements that never came and the picture froze.
+    fn set_window(&mut self, gfx: &mut GraphicsPipelineServer) {
+        let window = if self.acks_suspended.load(Ordering::Acquire) {
+            self.never_acked = gfx.frames_in_flight();
+            u32::MAX
+        } else {
+            self.never_acked.saturating_add(FRAMES_IN_FLIGHT)
+        };
+        if window != self.window {
+            gfx.set_max_frames_in_flight(window);
+            self.window = window;
+        }
     }
 }
 
@@ -216,6 +253,9 @@ impl Egfx {
                 started: Instant::now(),
                 connection: 0,
                 backlog: None,
+                acks_suspended: Arc::default(),
+                never_acked: 0,
+                window: FRAMES_IN_FLIGHT,
             }),
             render: Mutex::new(Render {
                 encoder: ProgressiveEncoder::new(),
@@ -434,6 +474,7 @@ impl Egfx {
                             flags: MonitorFlags::PRIMARY,
                         }],
                     );
+                    st.never_acked = 0;
                 }
                 let id = gfx.create_surface_with_format(
                     width,
@@ -448,6 +489,8 @@ impl Egfx {
                 id
             }
         };
+
+        st.set_window(&mut gfx);
 
         if let Some(damage) = source.take_damage() {
             st.pending = Some(match st.pending {
@@ -692,6 +735,7 @@ impl GfxServerFactory for Factory {
     fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(Handler {
             log: self.egfx.log.clone(),
+            acks_suspended: Arc::clone(&self.egfx.lock().acks_suspended),
         })
     }
 
@@ -699,20 +743,24 @@ impl GfxServerFactory for Factory {
     fn build_server_with_handle(
         &self,
     ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        // First, so the handler gets this connection's flag.
+        self.egfx.lock().new_connection(None, None);
         let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(
             self.build_gfx_handler(),
         )));
-        self.egfx.lock().new_connection(
-            Some(Arc::clone(&handle)),
-            Some(Arc::clone(&self.backlog)),
-        );
+        let mut st = self.egfx.lock();
+        st.pipeline = Some(Arc::clone(&handle));
+        st.backlog = Some(Arc::clone(&self.backlog));
+        drop(st);
         Some((GfxDvcBridge::new(Arc::clone(&handle)), handle))
     }
 }
 
-/// Logs the negotiation. Its callbacks run with the pipeline locked.
+/// Logs the negotiation, and notes whether the client acknowledges
+/// frames. Its callbacks run with the pipeline locked.
 struct Handler {
     log: slog::Logger,
+    acks_suspended: Arc<AtomicBool>,
 }
 
 impl GraphicsPipelineHandler for Handler {
@@ -726,6 +774,15 @@ impl GraphicsPipelineHandler for Handler {
     fn on_ready(&mut self, negotiated: &ironrdp_egfx::pdu::CapabilitySet) {
         slog::info!(self.log, "EGFX ready"; "negotiated" => format!("{negotiated:?}"));
     }
+
+    fn max_frames_in_flight(&self) -> u32 {
+        FRAMES_IN_FLIGHT
+    }
+
+    fn on_frame_ack(&mut self, _frame: u32, queue_depth: u32, _decoded: u32) {
+        self.acks_suspended
+            .store(queue_depth == ACKS_SUSPENDED, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -734,8 +791,8 @@ pub(crate) mod tests {
 
     use ironrdp_dvc::DvcProcessor;
     use ironrdp_egfx::pdu::{
-        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu,
-        RawCapabilitySet,
+        CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet,
+        FrameAcknowledgePdu, GfxPdu, QueueDepth, RawCapabilitySet,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
     use vmm_devices::display::Rect;
@@ -822,6 +879,31 @@ pub(crate) mod tests {
                     ironrdp_core::decode::<GfxPdu>(&pdu).expect("decode")
                 })
                 .collect()
+        }
+
+        /// Acknowledge `frame_id` as the client does.
+        fn ack(&self, frame_id: u32, queue_depth: QueueDepth) {
+            let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                queue_depth,
+                frame_id,
+                total_frames_decoded: 1,
+            });
+            let bytes = ironrdp_core::encode_vec(&ack).expect("encode ack");
+            let mut gfx = self.handle.lock().unwrap();
+            gfx.process(CHANNEL, &bytes).expect("process ack");
+        }
+
+        /// Paint and update `n` times, never the same pixels twice. How
+        /// many frames went out.
+        fn paint(&self, display: &FakeDisplay, n: usize) -> usize {
+            static COLOR: AtomicUsize = AtomicUsize::new(1);
+            (0..n)
+                .filter(|_| {
+                    let color = COLOR.fetch_add(1, Ordering::AcqRel);
+                    display.paint(rect(1, 1, 5, 5), color as u32);
+                    self.egfx.update(display) == Some(true)
+                })
+                .count()
         }
 
         /// How many EGFX batches the server loop was asked to send.
@@ -916,6 +998,58 @@ pub(crate) mod tests {
                 flags: MonitorFlags::PRIMARY,
             }]
         );
+    }
+
+    /// A client that suspended its acknowledgements does not say so again
+    /// when the guest's reset changes the mode, and gets every frame
+    /// still.
+    #[test]
+    fn a_client_that_suspended_acks_keeps_its_picture_over_a_resize() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        h.egfx.update(&display);
+        h.ack(0, QueueDepth::Suspend);
+        assert_eq!(h.paint(&display, 10), 10, "before the resize");
+
+        *display.size.lock().unwrap() = (320, 240);
+        h.egfx.update(&display);
+        assert_eq!(h.paint(&display, 10), 10, "after the resize");
+    }
+
+    /// A client that acknowledges is still held back, after a resize and
+    /// after it takes a suspension back.
+    #[test]
+    fn a_client_that_acknowledges_is_held_to_three_frames() {
+        let h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        assert_eq!(h.paint(&display, 10), 3);
+        *display.size.lock().unwrap() = (320, 240);
+        assert_eq!(h.paint(&display, 10), 3, "after a resize");
+
+        h.ack(3, QueueDepth::Suspend);
+        assert_eq!(h.paint(&display, 10), 10);
+        // The frames of the suspension are never acknowledged, and must
+        // not count against the ones that will be.
+        h.ack(13, QueueDepth::AvailableBytes(1));
+        let more = h.paint(&display, 10);
+        assert!((1..=3).contains(&more), "{more} frames");
+    }
+
+    /// The next client on the display starts with flow control.
+    #[test]
+    fn a_suspension_ends_with_its_connection() {
+        let mut h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        h.egfx.update(&display);
+        h.ack(0, QueueDepth::Suspend);
+        let (_bridge, handle) =
+            h.factory.build_server_with_handle().expect("a pipeline");
+        h.handle = handle;
+        h.ready();
+        assert_eq!(h.paint(&display, 10), 3);
     }
 
     /// The surface's width and height come from one read of the size: a

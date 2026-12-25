@@ -30,6 +30,10 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- An RDP client that told the server it acknowledges no frames keeps its
+  picture when the guest changes the display size, as a reset does. The
+  server waited for its acknowledgements after that, and the picture
+  froze after three frames.
 
 ### Security
 
