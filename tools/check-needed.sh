@@ -2,7 +2,8 @@
 # usage: tools/check-needed.sh <elf-binary> [<elf-binary> ...]
 # exit 0  every NEEDED entry is a library a stock SmartOS platform
 #         image ships, and no recorded OpenSSL version dependency is
-#         newer than the oldest supported platform image
+#         newer than the oldest supported platform image, and every
+#         binary asks for address space randomization
 # exit 1  otherwise
 #
 # A binary that records `NEEDED libcrypto.so.3` links and runs on the
@@ -11,7 +12,7 @@
 # reports that: the link succeeds and the tests pass. Run this on every
 # binary before it is packaged.
 #
-# The two checks:
+# The three checks:
 #
 #   1. NEEDED must be in ALLOWED below. Every entry there was verified
 #      present under /lib/64 or /usr/lib/64 on a stock platform image.
@@ -25,6 +26,10 @@
 #      a binary built on a newer platform image than it will run on
 #      dies at exec. Building on an older image is safe: the version
 #      dependency stays low and newer libraries still define it.
+#
+#   3. DT_SUNW_ASLR must be set. A process gets address space
+#      randomization only if its binary asks: the platform's default
+#      leaves it off. Nothing else reports a link that lost the option.
 #
 # requires: elfdump and pvs (illumos), or readelf (elsewhere)
 
@@ -74,9 +79,14 @@ fi
 # dependencies.
 if command -v elfdump >/dev/null 2>&1; then
     needed_of() { elfdump -d "$1" | awk '$2 == "NEEDED" { print $NF }'; }
+    aslr_of() { elfdump -d "$1" | awk '$2 == "SUNW_ASLR" { print $NF }'; }
 elif command -v readelf >/dev/null 2>&1; then
     needed_of() {
         readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
+    }
+    # DT_SUNW_ASLR, which readelf has no name for.
+    aslr_of() {
+        readelf -d "$1" | awk '$1 ~ /^0x0*60000023$/ { print $NF }'
     }
 else
     echo "check-needed: need elfdump or readelf" >&2
@@ -114,6 +124,13 @@ $lib
         printf '   %-26s %s\n' "$lib" "$mark"
     done
 
+    if [ "$(aslr_of "$bin")" = 0x1 ]; then
+        printf '   %-26s %s\n' "address randomization" ok
+    else
+        printf '   %-26s %s\n' "address randomization" NOT_REQUESTED
+        rc=1
+    fi
+
     command -v pvs >/dev/null 2>&1 || continue
     pvs -r "$bin" | tr -d '\t;' | while read -r line; do
         printf '   version dep: %s\n' "$line"
@@ -135,9 +152,9 @@ MAX_OPENSSL_SMARTOS knowing older nodes lose support." >&2
 done
 
 if [ "$rc" -ne 0 ]; then
-    echo "check-needed: FAILED, this binary will not start on a stock \
-platform image" >&2
+    echo "check-needed: FAILED, see the lines marked above" >&2
 else
-    echo "check-needed: every dependency is in the platform image"
+    echo "check-needed: every dependency is in the platform image, and \
+address randomization is on"
 fi
 exit "$rc"

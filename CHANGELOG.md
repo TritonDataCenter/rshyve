@@ -36,6 +36,9 @@ feature, or a security fix.
 - The VMM workspace and both standalone guest tools now require
   `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649,
   RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- rshyve and firehyve ask for address space randomization, as C bhyve
+  does. They ran without it. `tools/check-needed.sh` refuses a binary
+  that does not ask.
 
 ## 0.9.0 - 2026-12-01
 
