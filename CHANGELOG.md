@@ -26,9 +26,10 @@ feature, or a security fix.
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
 - A new RDP login takes the display from the client before it, once its
-  password is right. That client is told that another one took over. Up
-  to four clients can be logging in at a time, so one that connects and
-  says nothing no longer keeps the others out.
+  password is right. That client is told that another one took over, if
+  it still reads, and keys and buttons it held are released. Up to four
+  clients can be logging in at a time, and past that the oldest gives way,
+  so clients that connect and say nothing no longer keep the others out.
 
 ### Fixed
 

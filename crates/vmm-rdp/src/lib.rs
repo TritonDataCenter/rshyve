@@ -47,7 +47,7 @@ use ironrdp_server::{
     CredentialDecision, CredentialValidationError, CredentialValidator,
     Credentials, TlsIdentityCtx,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 use vmm_devices::audio::AudioBroker;
 use vmm_devices::display::DisplaySource;
 use vmm_devices::InputBroker;
@@ -113,7 +113,7 @@ struct Admit {
     budget: Arc<bridge::InboundBudget>,
     peer: Arc<peer::Peer>,
     /// The connection's place among those not logged in.
-    waiting: Mutex<Option<OwnedSemaphorePermit>>,
+    waiting: Mutex<Option<peer::Place>>,
     screen: Arc<Screen>,
 }
 
@@ -139,7 +139,7 @@ impl CredentialValidator for Admit {
         );
         if user & password & domain {
             self.budget.lift();
-            drop(self.waiting.lock().expect("rdp: login permit").take());
+            drop(self.waiting.lock().expect("rdp: login place").take());
             if self.screen.seat.take(&self.peer).await {
                 slog::info!(
                     self.screen.log,
@@ -150,6 +150,8 @@ impl CredentialValidator for Admit {
             self.screen.egfx.log_in(&self.peer);
             Ok(CredentialDecision::Accept)
         } else {
+            // The place stays taken, which slows down guessing.
+            tokio::time::sleep(REJECTED_HOLD).await;
             Ok(CredentialDecision::Reject)
         }
     }
@@ -171,19 +173,13 @@ fn same(a: &str, b: &str) -> bool {
 /// drops whatever the last one left queued. Must run in a `LocalSet`.
 async fn serve(
     listener: bridge::Listener,
-    new_server: impl Fn(
-        &Connection,
-        OwnedSemaphorePermit,
-    ) -> ironrdp_server::RdpServer,
+    new_server: impl Fn(&Connection, peer::Place) -> ironrdp_server::RdpServer,
     log: &slog::Logger,
 ) {
     let rt = tokio::runtime::Handle::current();
-    let logins = Arc::new(Semaphore::new(MAX_LOGINS));
+    let logins = peer::Logins::new();
     let mut failing = false;
     loop {
-        let Ok(waiting) = Arc::clone(&logins).acquire_owned().await else {
-            return;
-        };
         let conn = loop {
             match listener.try_accept() {
                 Ok(Some(conn)) => {
@@ -208,8 +204,14 @@ async fn serve(
                 continue;
             }
         };
-        let server = new_server(&conn, waiting);
+        let (place, crowded) = logins.enter(&conn.peer).await;
+        let server = new_server(&conn, place);
         tokio::task::spawn_local(attend(conn, server, log.clone()));
+        if crowded {
+            // Else a flood of connections would cut a real login before
+            // it is done, and spend this thread on TLS handshakes.
+            tokio::time::sleep(CROWDED_GAP).await;
+        }
     }
 }
 
@@ -273,9 +275,11 @@ fn connect(
 /// How often the listener is checked for a new connection.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
-/// How many clients may be logging in at a time. The next one waits: each
-/// costs threads and up to [`PRE_LOGIN_BYTES`], for anyone who connects.
-const MAX_LOGINS: usize = 4;
+/// How long the next connection waits once one had to be cut for the last.
+const CROWDED_GAP: Duration = Duration::from_millis(500);
+
+/// How long a wrong password goes unanswered.
+const REJECTED_HOLD: Duration = Duration::from_secs(1);
 
 /// How long a client may take to log in, and how long a write to it may
 /// stall. A client that does neither would hold one of the few places for
@@ -462,49 +466,46 @@ impl RdpServer {
                     egfx: Arc::clone(&egfx),
                     log: log.clone(),
                 });
-                let new_server =
-                    |conn: &Connection, waiting: OwnedSemaphorePermit| {
-                        ironrdp_server::RdpServer::builder()
-                            .with_addr(addr)
-                            .with_tls(tls.clone())
-                            .with_input_handler(input::Input::new(
-                                Arc::clone(&input),
-                                Arc::clone(&source),
-                                log.clone(),
-                            ))
-                            .with_display_handler(display::Display {
-                                source: Arc::clone(&source),
-                                egfx: Some(Arc::clone(&egfx)),
-                                log: log.clone(),
-                            })
-                            .with_credential_validator(Some(Arc::new(Admit {
-                                account: credentials.clone(),
-                                budget: Arc::clone(&conn.budget),
-                                peer: Arc::clone(&conn.peer),
-                                waiting: Mutex::new(Some(waiting)),
-                                screen: Arc::clone(&screen),
-                            })))
-                            .with_bitmap_codecs(codecs.clone())
-                            .with_max_static_channel_message_size(
-                                MAX_CHANNEL_MESSAGE,
-                            )
-                            .with_max_dynamic_channel_message_size(
-                                MAX_CHANNEL_MESSAGE,
-                            )
-                            .with_sound_factory(Some(Box::new(
-                                sound::Factory::new(
-                                    Arc::clone(&sound),
-                                    Arc::clone(&conn.peer),
-                                ),
-                            )))
-                            .with_gfx_factory(Some(Box::new(
-                                egfx::Factory::new(
-                                    Arc::clone(&egfx),
-                                    Arc::clone(&conn.peer),
-                                ),
-                            )))
-                            .build()
-                    };
+                let new_server = |conn: &Connection, waiting: peer::Place| {
+                    ironrdp_server::RdpServer::builder()
+                        .with_addr(addr)
+                        .with_tls(tls.clone())
+                        .with_input_handler(input::Input::new(
+                            Arc::clone(&input),
+                            Arc::clone(&source),
+                            log.clone(),
+                        ))
+                        .with_display_handler(display::Display {
+                            source: Arc::clone(&source),
+                            egfx: Some(Arc::clone(&egfx)),
+                            log: log.clone(),
+                        })
+                        .with_credential_validator(Some(Arc::new(Admit {
+                            account: credentials.clone(),
+                            budget: Arc::clone(&conn.budget),
+                            peer: Arc::clone(&conn.peer),
+                            waiting: Mutex::new(Some(waiting)),
+                            screen: Arc::clone(&screen),
+                        })))
+                        .with_bitmap_codecs(codecs.clone())
+                        .with_max_static_channel_message_size(
+                            MAX_CHANNEL_MESSAGE,
+                        )
+                        .with_max_dynamic_channel_message_size(
+                            MAX_CHANNEL_MESSAGE,
+                        )
+                        .with_sound_factory(Some(Box::new(
+                            sound::Factory::new(
+                                Arc::clone(&sound),
+                                Arc::clone(&conn.peer),
+                            ),
+                        )))
+                        .with_gfx_factory(Some(Box::new(egfx::Factory::new(
+                            Arc::clone(&egfx),
+                            Arc::clone(&conn.peer),
+                        ))))
+                        .build()
+                };
                 // Dropped before the runtime, with every connection.
                 let tasks = tokio::task::LocalSet::new();
                 tasks.block_on(&runtime, async {
@@ -840,9 +841,21 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline, "no input");
                 client.next(Duration::from_millis(20)).await;
             }
+            assert_eq!(*rec.scancodes.lock().unwrap(), [(true, 0x1e, false)]);
+            assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
+
+            // The next login does not get a guest with a key and a
+            // button held down.
+            let _next = Client::login(addr, "secret").await.expect("in");
+            assert_eq!(
+                *rec.scancodes.lock().unwrap(),
+                [(true, 0x1e, false), (false, 0x1e, false)]
+            );
+            assert_eq!(
+                *rec.pointer.lock().unwrap(),
+                [(0b001, 0x7FFF, 0), (0, 0x7FFF, 0)]
+            );
         });
-        assert_eq!(*rec.scancodes.lock().unwrap(), [(true, 0x1e, false)]);
-        assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
         server.shutdown();
     }
 
@@ -887,14 +900,14 @@ pub(crate) mod tests {
     }
 
     /// Clients that connect and say nothing do not keep the right one
-    /// out, short of [`MAX_LOGINS`].
+    /// out, however many hold their connection open.
     #[test]
     fn silent_clients_do_not_hold_up_a_login() {
         let addr = free_addr();
         let server = start(config(addr)).expect("start");
         testclient::run(async {
             let mut silent = Vec::new();
-            for _ in 1..MAX_LOGINS {
+            for _ in 0..peer::MAX_LOGINS + 2 {
                 silent.push(testclient::dial(addr).await);
             }
             let first = Client::login(addr, "secret").await.expect("in");
@@ -902,6 +915,24 @@ pub(crate) mod tests {
             let mut second = Client::login(addr, "secret").await.expect("in");
             drop(first);
             assert!(second.stays_open(QUIET).await);
+        });
+        server.shutdown();
+    }
+
+    /// A refused client gives its place back.
+    #[test]
+    fn wrong_passwords_do_not_use_up_the_places() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            for _ in 0..2 {
+                let wrong = || Client::login(addr, "wrong");
+                let (a, b, c, d) =
+                    tokio::join!(wrong(), wrong(), wrong(), wrong());
+                assert!([a, b, c, d].iter().all(Result::is_err));
+            }
+            let mut client = Client::login(addr, "secret").await.expect("in");
+            assert!(client.stays_open(QUIET).await);
         });
         server.shutdown();
     }

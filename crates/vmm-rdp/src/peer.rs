@@ -9,12 +9,13 @@
 //! in the [`Seat`], so a client gets there only once its password was
 //! right, and the one before it has left.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use ironrdp_server::{GfxServerHandle, ServerEvent};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::bridge::OutboundBacklog;
 
@@ -87,6 +88,75 @@ impl Peer {
         // It reads nothing, or is still on its way in.
         self.cut.notify_one();
         self.over.notified().await;
+    }
+}
+
+/// How many clients may be logging in at a time. Each costs threads and
+/// up to [`crate::PRE_LOGIN_BYTES`], for anyone who connects.
+pub(crate) const MAX_LOGINS: usize = 4;
+
+/// The clients that are logging in, oldest first. Past [`MAX_LOGINS`] the
+/// oldest gives way, as on the VNC server, so sockets that never speak do
+/// not keep anyone out.
+pub(crate) struct Logins {
+    places: Arc<Semaphore>,
+    waiting: Mutex<VecDeque<Arc<Peer>>>,
+}
+
+impl Logins {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            places: Arc::new(Semaphore::new(MAX_LOGINS)),
+            waiting: Mutex::default(),
+        })
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<Peer>>> {
+        self.waiting.lock().expect("rdp: logins lock")
+    }
+
+    /// Let `peer` in. The oldest is cut to make room when there is none,
+    /// and is gone before this returns; whether one was.
+    pub(crate) async fn enter(
+        self: &Arc<Self>,
+        peer: &Arc<Peer>,
+    ) -> (Place, bool) {
+        let free = Arc::clone(&self.places).try_acquire_owned().ok();
+        let full = free.is_none();
+        let permit = match free {
+            Some(permit) => permit,
+            None => {
+                if let Some(oldest) = self.waiting().front() {
+                    oldest.cut.notify_one();
+                }
+                Arc::clone(&self.places)
+                    .acquire_owned()
+                    .await
+                    .expect("rdp: the places are never closed")
+            }
+        };
+        self.waiting().push_back(Arc::clone(peer));
+        let place = Place {
+            logins: Arc::clone(self),
+            peer: Arc::clone(peer),
+            _permit: permit,
+        };
+        (place, full)
+    }
+}
+
+/// A client's place among those logging in, until it is dropped.
+pub(crate) struct Place {
+    logins: Arc<Logins>,
+    peer: Arc<Peer>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.logins
+            .waiting()
+            .retain(|p| !Arc::ptr_eq(p, &self.peer));
     }
 }
 
