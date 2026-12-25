@@ -9,6 +9,7 @@
 //! takes VNC's button mask: bit 0 left, 1 middle, 2 right, 3 wheel up,
 //! 4 wheel down.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ironrdp_server::{
@@ -31,6 +32,8 @@ pub(crate) struct Input {
     input: Arc<InputBroker>,
     /// The display the pointer moves over, for scaling.
     source: Arc<dyn DisplaySource>,
+    /// Keys held, as scan codes and whether each is extended.
+    keys: BTreeSet<(u8, bool)>,
     /// Buttons held, as a VNC mask.
     buttons: u8,
     /// The last position, in display pixels.
@@ -52,6 +55,7 @@ impl Input {
         Self {
             input,
             source,
+            keys: BTreeSet::new(),
             buttons: 0,
             x: 0,
             y: 0,
@@ -89,15 +93,30 @@ impl Input {
     }
 }
 
+/// The client is gone and releases nothing itself. Without this the guest
+/// takes what the next one types and clicks with these held.
+impl Drop for Input {
+    fn drop(&mut self) {
+        for (code, extended) in std::mem::take(&mut self.keys) {
+            self.input.scancode_event(false, code, extended);
+        }
+        if std::mem::take(&mut self.buttons) != 0 {
+            self.pointer(0);
+        }
+    }
+}
+
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
         match event {
             // Pause's E1 prefix goes unsaid, as the sink has no way to
             // send it.
             KeyboardEvent::Pressed { code, extended, .. } => {
+                self.keys.insert((code, extended));
                 self.input.scancode_event(true, code, extended);
             }
             KeyboardEvent::Released { code, extended, .. } => {
+                self.keys.remove(&(code, extended));
                 self.input.scancode_event(false, code, extended);
             }
             // A client sends Unicode for keys it has no scan code for,
@@ -229,6 +248,48 @@ mod tests {
             *rec.scancodes.lock().unwrap(),
             [(true, 0x1e, false), (false, 0x4d, true)]
         );
+    }
+
+    /// Only what is still held, and nothing for a client that held
+    /// nothing, as one that never logged in.
+    #[test]
+    fn a_client_that_goes_lets_go_of_its_keys_and_buttons() {
+        let (rec, mut input) = input();
+        let key = |code, extended, down| {
+            if down {
+                KeyboardEvent::Pressed {
+                    code,
+                    extended,
+                    extended1: false,
+                }
+            } else {
+                KeyboardEvent::Released {
+                    code,
+                    extended,
+                    extended1: false,
+                }
+            }
+        };
+        input.keyboard(key(0x1d, true, true));
+        input.keyboard(key(0x1e, false, true));
+        input.keyboard(key(0x1e, false, false));
+        input.mouse(MouseEvent::Button {
+            x: 1024,
+            y: 0,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        rec.scancodes.lock().unwrap().clear();
+        rec.pointer.lock().unwrap().clear();
+
+        drop(input);
+        assert_eq!(*rec.scancodes.lock().unwrap(), [(false, 0x1d, true)]);
+        assert_eq!(*rec.pointer.lock().unwrap(), [(0, 0x7FFF, 0)]);
+
+        let (rec, input) = self::input();
+        drop(input);
+        assert!(rec.scancodes.lock().unwrap().is_empty());
+        assert!(rec.pointer.lock().unwrap().is_empty());
     }
 
     /// Moves are absolute, scaled to the tablet's range against the

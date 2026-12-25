@@ -10,6 +10,9 @@
 //! [`InputBroker`], as the VNC server does. It plays the guest's audio
 //! over the rdpsnd channel, as the sink bound to an [`AudioBroker`].
 //!
+//! One client at a time has the display: a login takes it from the
+//! client before it.
+//!
 //! The server insists on TLS and on one fixed username and password,
 //! whether it listens on TCP or on a 0600 Unix socket.
 
@@ -17,6 +20,7 @@ mod bridge;
 mod display;
 mod egfx;
 mod input;
+mod peer;
 mod progressive;
 mod rlgr1;
 mod sound;
@@ -44,6 +48,7 @@ use ironrdp_server::{
     Credentials, TlsIdentityCtx,
 };
 use tokio::sync::Notify;
+use vmm_core::ratelimit::TokenBucket;
 use vmm_devices::audio::AudioBroker;
 use vmm_devices::display::DisplaySource;
 use vmm_devices::InputBroker;
@@ -97,11 +102,28 @@ fn trace_level(log: &slog::Logger) -> tracing::Level {
     }
 }
 
-/// Accepts the one account and lifts the connection's pre-login limits.
-/// Compares in constant time, unlike IronRDP's exact-match validator.
+/// Accepts the one account, lifts the connection's pre-login limits and
+/// gives it the display. Compares in constant time, unlike IronRDP's
+/// exact-match validator.
+///
+/// IronRDP's own takeover (`ConnectionPolicy::Preempt`) is not used: with
+/// TLS and no NLA, it ends the session for anyone who completes a TLS
+/// handshake, before the password arrives.
 struct Admit {
     account: Credentials,
     budget: Arc<bridge::InboundBudget>,
+    peer: Arc<peer::Peer>,
+    /// The connection's place among those not logged in.
+    waiting: Mutex<Option<peer::Place>>,
+    screen: Arc<Screen>,
+}
+
+/// What the client that is logged in has.
+struct Screen {
+    seat: peer::Seat,
+    sound: Arc<sound::Sound>,
+    egfx: Arc<egfx::Egfx>,
+    log: slog::Logger,
 }
 
 #[async_trait::async_trait]
@@ -118,8 +140,19 @@ impl CredentialValidator for Admit {
         );
         if user & password & domain {
             self.budget.lift();
+            drop(self.waiting.lock().expect("rdp: login place").take());
+            if self.screen.seat.take(&self.peer).await {
+                slog::info!(
+                    self.screen.log,
+                    "RDP login took over from the one before"
+                );
+            }
+            self.screen.sound.log_in(&self.peer);
+            self.screen.egfx.log_in(&self.peer);
             Ok(CredentialDecision::Accept)
         } else {
+            // The place stays taken, which slows down guessing.
+            tokio::time::sleep(REJECTED_HOLD).await;
             Ok(CredentialDecision::Reject)
         }
     }
@@ -136,61 +169,76 @@ fn same(a: &str, b: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Serve the connections that reach `listener`, one at a time, each on a
-/// server `new_server` builds for it. A fresh server per connection drops
-/// whatever the last one left queued, as IronRDP's own accept loop does
-/// between connections.
+/// Serve the connections that reach `listener`, each in a task of its own
+/// on a server `new_server` builds for it. A fresh server per connection
+/// drops whatever the last one left queued. Must run in a `LocalSet`.
 async fn serve(
     listener: bridge::Listener,
-    mut new_server: impl FnMut(
-        Arc<bridge::InboundBudget>,
-        Arc<bridge::OutboundBacklog>,
-    ) -> ironrdp_server::RdpServer,
+    new_server: impl Fn(&Connection, peer::Place) -> ironrdp_server::RdpServer,
     log: &slog::Logger,
 ) {
     let rt = tokio::runtime::Handle::current();
+    let logins = peer::Logins::new();
+    let accepts = TokenBucket::new(ACCEPT_BURST, ACCEPT_EVERY);
     let mut failing = false;
     loop {
-        let conn = match listener.try_accept() {
-            Ok(Some(conn)) => {
-                failing = false;
-                conn
-            }
-            Ok(None) => {
-                tokio::time::sleep(ACCEPT_POLL).await;
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                if !failing {
-                    slog::warn!(log, "RDP accept failed"; "error" => %e);
-                    failing = true;
+        while !accepts.take() {
+            tokio::time::sleep(ACCEPT_POLL).await;
+        }
+        let conn = loop {
+            match listener.try_accept() {
+                Ok(Some(conn)) => {
+                    failing = false;
+                    break conn;
                 }
-                tokio::time::sleep(ACCEPT_POLL).await;
-                continue;
+                Ok(None) => tokio::time::sleep(ACCEPT_POLL).await,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    if !failing {
+                        slog::warn!(log, "RDP accept failed"; "error" => %e);
+                        failing = true;
+                    }
+                    tokio::time::sleep(ACCEPT_POLL).await;
+                }
             }
         };
-        let Connection {
-            stream,
-            closer,
-            budget,
-            backlog,
-        } = match connect(conn, &rt, log) {
+        let from = conn.from();
+        let conn = match connect(conn, &rt, log) {
             Ok(c) => c,
             Err(e) => {
                 slog::warn!(log, "RDP connection not bridged"; "error" => %e);
                 continue;
             }
         };
-        let mut server = new_server(Arc::clone(&budget), backlog);
-        let Some(watcher) = Watcher::spawn(budget, closer, LIMITS, log) else {
-            continue;
-        };
-        if let Err(e) = server.run_connection(stream).await {
-            slog::warn!(log, "RDP connection ended"; "error" => format!("{e:#}"));
-        }
-        watcher.finish(log);
+        let place = logins.enter(&conn.peer, from).await;
+        let server = new_server(&conn, place);
+        tokio::task::spawn_local(attend(conn, server, log.clone()));
     }
+}
+
+/// Serve one connection until it ends or another login takes over.
+async fn attend(
+    conn: Connection,
+    server: ironrdp_server::RdpServer,
+    log: slog::Logger,
+) {
+    // Locals drop last to first: what the connection had goes, and then
+    // the next one hears of it.
+    let over = peer::Over(Arc::clone(&conn.peer));
+    let mut server = server;
+    let Connection {
+        stream,
+        closer,
+        budget,
+        ..
+    } = conn;
+    let Some(watcher) = Watcher::spawn(budget, closer, LIMITS, &log) else {
+        return;
+    };
+    if let Some(Err(e)) = over.0.run(server.run_connection(stream)).await {
+        slog::warn!(log, "RDP connection ended"; "error" => format!("{e:#}"));
+    }
+    watcher.finish(&log);
 }
 
 /// One accepted connection: the stream its server reads, and what the
@@ -199,9 +247,7 @@ struct Connection {
     stream: tokio::io::DuplexStream,
     closer: bridge::Closer,
     budget: Arc<bridge::InboundBudget>,
-    /// Each connection's own: what the last one left unsent went with
-    /// its server.
-    backlog: Arc<bridge::OutboundBacklog>,
+    peer: Arc<peer::Peer>,
 }
 
 /// Bridge `conn`, with the budget and backlog its server is then given.
@@ -223,16 +269,25 @@ fn connect(
         stream,
         closer,
         budget,
-        backlog,
+        peer: peer::Peer::new(backlog),
     })
 }
 
 /// How often the listener is checked for a new connection.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
+/// How many connections are taken at once, and how often one more after
+/// that. Each can cost this thread a TLS handshake, or a password check,
+/// while it serves the session.
+const ACCEPT_BURST: u32 = 16;
+const ACCEPT_EVERY: Duration = Duration::from_millis(100);
+
+/// How long a wrong password goes unanswered.
+const REJECTED_HOLD: Duration = Duration::from_secs(1);
+
 /// How long a client may take to log in, and how long a write to it may
-/// stall. Connections are served one at a time, so a client that does
-/// neither would hold RDP for everyone.
+/// stall. A client that does neither would hold one of the few places for
+/// logging in, or a session no one sees.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     login: Duration,
@@ -409,44 +464,55 @@ impl RdpServer {
                 );
                 // Stops when this thread does.
                 let _egfx_worker = egfx_worker;
-                let new_server =
-                    |budget, backlog: Arc<bridge::OutboundBacklog>| {
-                        ironrdp_server::RdpServer::builder()
-                            .with_addr(addr)
-                            .with_tls(tls.clone())
-                            .with_input_handler(input::Input::new(
-                                Arc::clone(&input),
-                                Arc::clone(&source),
-                                log.clone(),
-                            ))
-                            .with_display_handler(display::Display {
-                                source: Arc::clone(&source),
-                                egfx: Some(Arc::clone(&egfx)),
-                                log: log.clone(),
-                            })
-                            .with_credential_validator(Some(Arc::new(Admit {
-                                account: credentials.clone(),
-                                budget,
-                            })))
-                            .with_bitmap_codecs(codecs.clone())
-                            .with_max_static_channel_message_size(
-                                MAX_CHANNEL_MESSAGE,
-                            )
-                            .with_max_dynamic_channel_message_size(
-                                MAX_CHANNEL_MESSAGE,
-                            )
-                            .with_sound_factory(Some(Box::new(
-                                sound::Factory::new(
-                                    Arc::clone(&sound),
-                                    Arc::clone(&backlog),
-                                ),
-                            )))
-                            .with_gfx_factory(Some(Box::new(
-                                egfx::Factory::new(Arc::clone(&egfx), backlog),
-                            )))
-                            .build()
-                    };
-                runtime.block_on(async {
+                let screen = Arc::new(Screen {
+                    seat: peer::Seat::default(),
+                    sound: Arc::clone(&sound),
+                    egfx: Arc::clone(&egfx),
+                    log: log.clone(),
+                });
+                let new_server = |conn: &Connection, waiting: peer::Place| {
+                    ironrdp_server::RdpServer::builder()
+                        .with_addr(addr)
+                        .with_tls(tls.clone())
+                        .with_input_handler(input::Input::new(
+                            Arc::clone(&input),
+                            Arc::clone(&source),
+                            log.clone(),
+                        ))
+                        .with_display_handler(display::Display {
+                            source: Arc::clone(&source),
+                            egfx: Some(Arc::clone(&egfx)),
+                            log: log.clone(),
+                        })
+                        .with_credential_validator(Some(Arc::new(Admit {
+                            account: credentials.clone(),
+                            budget: Arc::clone(&conn.budget),
+                            peer: Arc::clone(&conn.peer),
+                            waiting: Mutex::new(Some(waiting)),
+                            screen: Arc::clone(&screen),
+                        })))
+                        .with_bitmap_codecs(codecs.clone())
+                        .with_max_static_channel_message_size(
+                            MAX_CHANNEL_MESSAGE,
+                        )
+                        .with_max_dynamic_channel_message_size(
+                            MAX_CHANNEL_MESSAGE,
+                        )
+                        .with_sound_factory(Some(Box::new(
+                            sound::Factory::new(
+                                Arc::clone(&sound),
+                                Arc::clone(&conn.peer),
+                            ),
+                        )))
+                        .with_gfx_factory(Some(Box::new(egfx::Factory::new(
+                            Arc::clone(&egfx),
+                            Arc::clone(&conn.peer),
+                        ))))
+                        .build()
+                };
+                // Dropped before the runtime, with every connection.
+                let tasks = tokio::task::LocalSet::new();
+                tasks.block_on(&runtime, async {
                     slog::info!(log, "RDP server listening"; "addr" => %listen);
                     tokio::select! {
                         () = serve(listener, new_server, &log) => {}
@@ -505,9 +571,16 @@ pub(crate) mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
 
+    use ironrdp_pdu::rdp::server_error_info::{
+        ErrorInfo, ProtocolIndependentCode,
+    };
+
     use super::*;
     use crate::testclient::{self, Client, Seen, PATIENCE};
     use crate::testsupport::{FakeDisplay, Recorder};
+
+    /// How long a session has to live on for a test to believe it does.
+    const QUIET: Duration = Duration::from_millis(500);
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -622,13 +695,13 @@ pub(crate) mod tests {
         };
         let log = slog::Logger::root(slog::Discard, slog::o!());
         let mut c = connect(conn, rt.handle(), &log).expect("bridged");
-        c.backlog.queued(5);
+        c.peer.backlog.queued(5);
         rt.block_on(c.stream.write_all(b"hello"))
             .expect("server write");
         let mut got = [0; 5];
         client.read_exact(&mut got).expect("client read");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while c.backlog.bytes() != 0 {
+        while c.peer.backlog.bytes() != 0 {
             assert!(Instant::now() < deadline, "never taken off");
             thread::sleep(Duration::from_millis(1));
         }
@@ -772,9 +845,114 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline, "no input");
                 client.next(Duration::from_millis(20)).await;
             }
+            assert_eq!(*rec.scancodes.lock().unwrap(), [(true, 0x1e, false)]);
+            assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
+
+            // The next login does not get a guest with a key and a
+            // button held down.
+            let _next = Client::login(addr, "secret").await.expect("in");
+            assert_eq!(
+                *rec.scancodes.lock().unwrap(),
+                [(true, 0x1e, false), (false, 0x1e, false)]
+            );
+            assert_eq!(
+                *rec.pointer.lock().unwrap(),
+                [(0b001, 0x7FFF, 0), (0, 0x7FFF, 0)]
+            );
         });
-        assert_eq!(*rec.scancodes.lock().unwrap(), [(true, 0x1e, false)]);
-        assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
+        server.shutdown();
+    }
+
+    /// The newest login gets the display. The client before it is told
+    /// why, so that it does not reconnect by itself.
+    #[test]
+    fn a_login_takes_over_from_the_one_before() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            let mut last = Client::login(addr, "secret").await.expect("in");
+            for _ in 0..3 {
+                let next = Client::login(addr, "secret").await.expect("in");
+                let why = last.until_closed().await;
+                let taken =
+                    ProtocolIndependentCode::DisconnectedByOtherconnection;
+                assert_eq!(
+                    why,
+                    Some(ErrorInfo::ProtocolIndependentCode(taken))
+                );
+                last = next;
+            }
+            assert!(last.stays_open(QUIET).await, "the newest");
+        });
+        server.shutdown();
+    }
+
+    /// Only the password takes the display. A client without it, or one
+    /// that stops half way in, does not disturb the session.
+    #[test]
+    fn a_client_without_the_password_does_not_take_over() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            let mut client = Client::login(addr, "secret").await.expect("in");
+            assert!(Client::login(addr, "wrong").await.is_err());
+            let _silent = testclient::dial(addr).await;
+            let _secured = testclient::secure(addr).await;
+            assert!(client.stays_open(QUIET).await, "after both");
+        });
+        server.shutdown();
+    }
+
+    /// Clients that connect and say nothing do not keep the right one
+    /// out, however many hold their connection open.
+    #[test]
+    fn silent_clients_do_not_hold_up_a_login() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            let mut silent = Vec::new();
+            for _ in 0..peer::MAX_LOGINS + 2 {
+                silent.push(testclient::dial(addr).await);
+            }
+            let first = Client::login(addr, "secret").await.expect("in");
+            // A session holds none of those places.
+            let mut second = Client::login(addr, "secret").await.expect("in");
+            drop(first);
+            assert!(second.stays_open(QUIET).await);
+        });
+        server.shutdown();
+    }
+
+    /// A refused client gives its place back.
+    #[test]
+    fn wrong_passwords_do_not_use_up_the_places() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            for _ in 0..2 {
+                let wrong = || Client::login(addr, "wrong");
+                let (a, b, c, d) =
+                    tokio::join!(wrong(), wrong(), wrong(), wrong());
+                assert!([a, b, c, d].iter().all(Result::is_err));
+            }
+            let mut client = Client::login(addr, "secret").await.expect("in");
+            assert!(client.stays_open(QUIET).await);
+        });
+        server.shutdown();
+    }
+
+    /// The picture over EGFX, which most clients use, goes to whoever is
+    /// logged in, and to the next one after a takeover.
+    #[test]
+    fn egfx_follows_the_display() {
+        let addr = free_addr();
+        let server = start(config(addr)).expect("start");
+        testclient::run(async {
+            let mut first = Client::login(addr, "secret").await.expect("in");
+            first.egfx_frame().await;
+            let mut second = Client::login(addr, "secret").await.expect("in");
+            second.egfx_frame().await;
+        });
         server.shutdown();
     }
 

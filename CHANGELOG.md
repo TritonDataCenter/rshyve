@@ -25,6 +25,12 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- A new RDP login takes the display from the client before it, once its
+  password is right. That client is told that another one took over, if
+  it still reads, and keys and buttons it held are released. Up to four
+  clients can be logging in at a time. Past that the host with the most
+  gives one up, so one host that connects and says nothing no longer keeps
+  the others out.
 
 ### Fixed
 
