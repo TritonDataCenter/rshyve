@@ -550,16 +550,20 @@ fn a_release_the_handover_could_not_make_is_left_to_reap() {
     let run = parked_source();
     assert!(run.commit());
     stop(&run, &Calls::default()).expect("stop");
-    assert!(!run.must_reap(), "reaped under the migration");
+    assert_eq!(
+        run.try_must_reap(),
+        Some(false),
+        "reaped under the migration"
+    );
 
     assert_eq!(run.hand_off(|| Err("EBUSY")), Err("EBUSY"));
     assert!(run.held());
-    assert!(run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(true));
 
     let retry = Calls::default();
     stop(&run, &retry).expect("retried");
     assert_eq!(retry.counts(), (0, 0, 1));
-    assert!(!run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(false));
 }
 
 #[test]
@@ -569,18 +573,22 @@ fn a_finished_source_stays_paused() {
     assert_eq!(run.hand_off(ok), Ok(true));
     assert_eq!(run.get(), Stopped);
     assert!(run.held());
-    assert!(run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(true));
 
     let calls = Calls::default();
     stop(&run, &calls).expect("stop");
     assert_eq!(calls.counts(), (0, 1, 1));
-    assert!(!run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(false));
 }
 
 #[test]
 fn only_a_migrated_source_is_reaped() {
     for state in [Running, Paused, Migrating, Faulted] {
-        assert!(!RunControl::new(state).must_reap(), "{state:?}");
+        assert_eq!(
+            RunControl::new(state).try_must_reap(),
+            Some(false),
+            "{state:?}"
+        );
     }
 }
 

@@ -179,12 +179,64 @@ fn held_for_good(still_held: &StillHeld) -> bool {
     }
 }
 
+/// The process's end, once a pause has been held for `after`.
+fn deadline(
+    after: Duration,
+    still_held: impl Fn() -> Option<bool> + Send + 'static,
+    give_up: impl FnOnce() + Send + 'static,
+    log: &Logger,
+) -> Deadline {
+    let log = log.clone();
+    let give_up = Box::new(move || {
+        error!(log, "a held pause would not release; ending the \
+            process so the node gets the guest's memory back";
+            "held_secs" => after.as_secs());
+        give_up();
+    });
+    let still_held = Box::new(still_held);
+    Deadline::new(
+        after,
+        Charge {
+            still_held,
+            give_up,
+        },
+    )
+}
+
+/// Make the first release of a stopping VM's pause, under the deadline
+/// that [`reap`] keeps for the ones after it. An error leaves the pause
+/// held, for [`reap`] to retry.
+pub(super) fn release_once(
+    release: impl FnOnce() -> anyhow::Result<()>,
+    still_held: impl Fn() -> Option<bool> + Send + 'static,
+    give_up: impl FnOnce() + Send + 'static,
+    log: &Logger,
+) -> anyhow::Result<()> {
+    let deadline = deadline(RELEASE_GIVE_UP, still_held, give_up, log);
+    release_under(deadline, &spawn_timer, release, log)
+}
+
+fn release_under(
+    mut deadline: Deadline,
+    spawn: Spawn<'_>,
+    release: impl FnOnce() -> anyhow::Result<()>,
+    log: &Logger,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        deadline.watch(spawn, log),
+        "no thread to time the release"
+    );
+    release()
+}
+
 /// What [`reap`] works on.
 pub(super) struct Pause<M, R, H> {
+    /// Whether the pause still needs its release, or `None` while its
+    /// lock is taken. A stop hung in a release of its own holds that lock
+    /// for good, so neither this nor `still_held` waits for it.
     pub(super) must_reap: M,
     pub(super) release: R,
-    /// `must_reap` for the deadline's thread, which must not wait for a
-    /// lock that a hung release holds: `None` while it is taken.
+    /// `must_reap` for the deadline's thread.
     pub(super) still_held: H,
 }
 
@@ -196,7 +248,7 @@ pub(super) struct Pause<M, R, H> {
 pub(super) fn reap<E: std::fmt::Display>(
     cadence: Cadence,
     pause: Pause<
-        impl Fn() -> bool,
+        impl Fn() -> Option<bool>,
         impl Fn() -> Result<(), E>,
         impl Fn() -> Option<bool> + Send + 'static,
     >,
@@ -212,7 +264,7 @@ fn reap_with<E: std::fmt::Display>(
     spawn: Spawn<'_>,
     cadence: Cadence,
     pause: Pause<
-        impl Fn() -> bool,
+        impl Fn() -> Option<bool>,
         impl Fn() -> Result<(), E>,
         impl Fn() -> Option<bool> + Send + 'static,
     >,
@@ -225,27 +277,12 @@ fn reap_with<E: std::fmt::Display>(
         release,
         still_held,
     } = pause;
-    let mut deadline = {
-        let log = log.clone();
-        let secs = cadence.give_up_after.as_secs();
-        let give_up = Box::new(move || {
-            error!(log, "a held pause would not release; ending the \
-                process so the node gets the guest's memory back";
-                "held_secs" => secs);
-            give_up();
-        });
-        let still_held = Box::new(still_held);
-        Deadline::new(
-            cadence.give_up_after,
-            Charge {
-                still_held,
-                give_up,
-            },
-        )
-    };
+    let mut deadline =
+        deadline(cadence.give_up_after, still_held, give_up, log);
     let mut attempt: u64 = 0;
     loop {
-        if !must_reap() {
+        let held = must_reap();
+        if held == Some(false) {
             break;
         }
         if deadline.fired() {
@@ -256,7 +293,7 @@ fn reap_with<E: std::fmt::Display>(
         // A release can hang for good, so none starts before the thread
         // that would end it. With no thread to be had, the deadline is
         // still checked below.
-        if deadline.watch(spawn, log) {
+        if deadline.watch(spawn, log) && held == Some(true) {
             match release() {
                 Ok(()) => break,
                 Err(e) => error!(log, "failed to release a held pause";
@@ -279,15 +316,17 @@ fn reap_with<E: std::fmt::Display>(
             }
             cadence.slow
         };
-        sleep_while(wait.min(left), &|| !deadline.fired() && must_reap());
+        sleep_while(wait.min(left), &|| {
+            !deadline.fired() && must_reap() != Some(false)
+        });
     }
     stuck(false);
 }
 
-/// Sleep for `total`, or less once `must_reap` turns false.
-fn sleep_while(total: Duration, must_reap: &impl Fn() -> bool) {
+/// Sleep for `total`, or less once `held` turns false.
+fn sleep_while(total: Duration, held: &impl Fn() -> bool) {
     let mut left = total;
-    while !left.is_zero() && must_reap() {
+    while !left.is_zero() && held() {
         let slice = left.min(REAP_POLL);
         thread::sleep(slice);
         left -= slice;
@@ -308,12 +347,16 @@ mod tests {
     };
 
     /// A pause whose deadline finds it as `must_reap` does.
-    fn pause<M, R>(
-        must_reap: M,
+    fn pause<R>(
+        must_reap: impl Fn() -> bool,
         release: R,
-    ) -> Pause<M, R, impl Fn() -> Option<bool> + Send + 'static> {
+    ) -> Pause<
+        impl Fn() -> Option<bool>,
+        R,
+        impl Fn() -> Option<bool> + Send + 'static,
+    > {
         Pause {
-            must_reap,
+            must_reap: move || Some(must_reap()),
             release,
             still_held: || Some(true),
         }
@@ -406,6 +449,7 @@ mod tests {
     fn a_hung_release_still_ends_the_process() {
         for fails_first in [0, 1] {
             let (gave_up_tx, gave_up) = mpsc::channel();
+            let (hung_tx, hung) = mpsc::channel();
             let (unblock, blocked) = mpsc::channel::<()>();
             let blocked = Mutex::new(blocked);
             let reports = Mutex::new(Vec::new());
@@ -414,16 +458,26 @@ mod tests {
                 let reaper = s.spawn(|| {
                     let release = || {
                         if calls.fetch_add(1, Ordering::AcqRel) >= fails_first {
+                            hung_tx.send(()).expect("hung");
                             let _ = blocked.lock().expect("blocked").recv();
                         }
                         Err("EBUSY")
                     };
+                    // The deadline ends the process only under a release
+                    // that has started and not returned.
+                    let pause = Pause {
+                        must_reap: || Some(true),
+                        release,
+                        still_held: move || {
+                            Some(hung.recv_timeout(HANG).is_ok())
+                        },
+                    };
                     reap(
                         Cadence {
-                            give_up_after: Duration::from_millis(50),
+                            give_up_after: Duration::from_millis(500),
                             ..NOW
                         },
-                        pause(|| true, release),
+                        pause,
                         |stuck| reports.lock().expect("reports").push(stuck),
                         move || gave_up_tx.send(()).expect("gave up"),
                         &discard(),
@@ -432,11 +486,73 @@ mod tests {
                 gave_up
                     .recv_timeout(HANG)
                     .expect("the deadline fired under a hung release");
+                assert!(!reaper.is_finished(), "the release returned");
                 drop(unblock);
                 reaper.join().expect("the reaper");
             });
+            assert_eq!(calls.load(Ordering::Acquire), fails_first + 1);
             assert!(!reports.lock().expect("reports").contains(&false));
         }
+    }
+
+    /// The release a migration makes as it ends, before any retry.
+    #[test]
+    fn a_first_release_that_hangs_ends_the_process() {
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let (unblock, blocked) = mpsc::channel::<()>();
+        let timed = deadline(
+            Duration::from_millis(20),
+            || None,
+            move || gave_up_tx.send(()).expect("gave up"),
+            &discard(),
+        );
+        thread::scope(|s| {
+            let releasing = s.spawn(move || {
+                let release = || {
+                    let _ = blocked.recv();
+                    Ok(())
+                };
+                release_under(timed, &spawn_timer, release, &discard())
+            });
+            gave_up.recv_timeout(HANG).expect("the process ended");
+            assert!(!releasing.is_finished(), "the release returned");
+            drop(unblock);
+        });
+    }
+
+    #[test]
+    fn a_first_release_without_its_timer_is_left_to_the_retries() {
+        let timed = deadline(HANG, || Some(true), never, &discard());
+        let no_thread = |_: Work| Err(io::Error::from(io::ErrorKind::Other));
+        let release = || panic!("released");
+        release_under(timed, &no_thread, release, &discard())
+            .expect_err("nothing would end a release that hung");
+    }
+
+    /// A stop hung in its own release keeps the lock, and the host has no
+    /// thread for the timer.
+    #[test]
+    fn a_lock_that_stays_taken_does_not_stop_the_reaper() {
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let pause = Pause {
+            must_reap: || None,
+            release: || -> Result<(), &str> { panic!("released") },
+            still_held: || None,
+        };
+        reap_with(
+            &|_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Cadence {
+                fast: Duration::from_millis(5),
+                slow: Duration::from_millis(5),
+                give_up_after: Duration::from_millis(50),
+                ..NOW
+            },
+            pause,
+            |_| {},
+            move || gave_up_tx.send(()).expect("gave up"),
+            &discard(),
+        );
+        assert_eq!(gave_up.try_recv(), Ok(()));
     }
 
     /// The deadline drops what would end the process, and never runs it.

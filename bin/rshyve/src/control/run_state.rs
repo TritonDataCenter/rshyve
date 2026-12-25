@@ -735,12 +735,8 @@ impl RunControl {
 
     /// Whether a migrated-away source still needs its release: nothing
     /// stopped it yet, or a stop latched and could not give the pause
-    /// back.
-    pub(super) fn must_reap(&self) -> bool {
-        self.reap_due(&self.lock_changing())
-    }
-
-    /// [`Self::must_reap`], or `None` while the lock is taken.
+    /// back. `None` while the lock is taken: a release hung in its ioctl
+    /// holds it for good.
     pub(super) fn try_must_reap(&self) -> Option<bool> {
         self.try_changing().map(|hold| self.reap_due(&hold))
     }

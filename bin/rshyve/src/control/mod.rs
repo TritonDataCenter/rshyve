@@ -497,12 +497,12 @@ impl VmController {
     /// the whole guest memory of a VM that runs nowhere.
     pub(super) fn finish_migrated_away(&self, grace: Duration) {
         self.migrated_away.store(true, Ordering::Release);
-        let handed = self.run.hand_off(|| self.release_pause());
+        let handed = self.run.hand_off(|| self.release_stopping());
         if !self.ended(handed) {
             return;
         }
         thread::sleep(grace);
-        if !self.run.must_reap() {
+        if self.run.try_must_reap() == Some(false) {
             return;
         }
         warn!(self.log, "releasing a migrated source nobody reaped";
@@ -535,7 +535,7 @@ impl VmController {
         reap::reap(
             reap::CADENCE,
             reap::Pause {
-                must_reap: || self.run.must_reap(),
+                must_reap: || self.run.try_must_reap(),
                 release: || self.force_suspend(SuspendHow::Halt),
                 still_held: move || run.try_must_reap(),
             },
@@ -592,6 +592,18 @@ impl VmController {
         vmm_machine::VmPause::resume(self.pause_gate.as_ref())
     }
 
+    /// [`Self::release_pause`] as a migration ends on a stopping VM.
+    /// Nobody waits for the answer, so a hung one ends the process.
+    fn release_stopping(&self) -> anyhow::Result<()> {
+        let run = Arc::clone(&self.run);
+        reap::release_once(
+            || self.release_pause(),
+            move || run.try_must_reap(),
+            vmm_machine::terminate_wedged,
+            &self.log,
+        )
+    }
+
     /// A migration's vCPU pause, through the gate every other pause
     /// shares. Refused once a stop owns the VM.
     fn pause_for_migration(&self) -> io::Result<()> {
@@ -645,7 +657,7 @@ impl LeaseOwner for VmController {
         let end = self.run.abandon_migration(run_state::Abandoned {
             confirmed: self.source_committed(),
             resume_devices: || self.resume_devices_after_migration(),
-            release: || self.release_pause(),
+            release: || self.release_stopping(),
         });
         self.ended(end.map(|()| true));
     }

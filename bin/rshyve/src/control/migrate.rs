@@ -420,7 +420,7 @@ pub(super) fn migrate_source(
                             paused and is NOT released";
                             "error" => why);
                         ctrl_arc.ended(
-                            run.end_committed(|| ctrl_arc.release_pause()),
+                            run.end_committed(|| ctrl_arc.release_stopping()),
                         );
                     }
                     Err(e @ SourceOutcome::Failed(_))
@@ -434,7 +434,7 @@ pub(super) fn migrate_source(
                             migrate-resume-source or a stop";
                             "error" => %e);
                         ctrl_arc.ended(
-                            run.end_committed(|| ctrl_arc.release_pause()),
+                            run.end_committed(|| ctrl_arc.release_stopping()),
                         );
                     }
                     Err(e @ SourceOutcome::Failed(_)) => {
@@ -468,7 +468,7 @@ fn held_by_gate(ctrl: &VmController) -> bool {
 
 /// Hand the state back from `Migrating`, unless a stop owns it now.
 fn end_migration(ctrl: &VmController) {
-    ctrl.ended(ctrl.run.end_migration(|| ctrl.release_pause()));
+    ctrl.ended(ctrl.run.end_migration(|| ctrl.release_stopping()));
 }
 
 /// A stream a stop can shut down from another thread.
@@ -757,7 +757,7 @@ pub(super) fn migrate_dest(
                         error!(mlog, "destination migration failed";
                             "error" => %e, "source_committed" => confirmed);
                         ctrl_arc.ended(run.fail_import(confirmed, || {
-                            ctrl_arc.release_pause()
+                            ctrl_arc.release_stopping()
                         }));
                     }
                 }
