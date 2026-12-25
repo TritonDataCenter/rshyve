@@ -263,8 +263,9 @@ firehyve -c 2 -m 512M \
 - `sectorsize=L[/P]`: powers of two, L from 512 to 65536 and P not less
   than L. L is the logical block size that the guest sees
   (`VIRTIO_BLK_F_BLK_SIZE`). A P larger than L is the physical block size
-  (`VIRTIO_BLK_F_TOPOLOGY`). Capacity is always in 512-byte sectors. Any
-  other value is refused, as C bhyve refuses it.
+  (`VIRTIO_BLK_F_TOPOLOGY`). Capacity is always in 512-byte sectors. 0 is
+  no size, as in C bhyve. Any other value is refused; C bhyve also takes a
+  logical size over 65536.
 - `num-queues=N`: 1 to 8. More than one queue offers `VIRTIO_BLK_F_MQ`.
 - An out-of-range or unparsable `num-queues` is ignored with no message.
 - `ro`: the file is opened read-only, `VIRTIO_BLK_F_RO` is set, a write

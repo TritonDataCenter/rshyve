@@ -137,8 +137,12 @@ pub fn parse_blk_config(
 /// `<logical>[/<physical>]`, C bhyve's `sectorsize=` value.
 ///
 /// As there, only the logical size bounds the physical one: a zvol can
-/// have 128 KiB blocks, and vmadm passes any power of two.
+/// have 128 KiB blocks, and vmadm passes any power of two. And 0 is no
+/// size, which leaves the default.
 fn parse_sector_size(value: &str) -> anyhow::Result<(u32, Option<u32>)> {
+    if value == "0" {
+        return Ok((VirtioBlockOpts::default().sector_size, None));
+    }
     let power_of_two = |text: &str| {
         text.parse::<u32>()
             .ok()
@@ -614,7 +618,7 @@ mod tests {
         for bad in [
             "",
             "x",
-            "0",
+            "0/4096",
             "256",
             "777",
             "131072",
@@ -646,6 +650,7 @@ mod tests {
         assert_eq!(sizes("4096/4096"), (4096, Some(4096)));
         assert_eq!(sizes("512/131072"), (512, Some(131072)));
         assert_eq!(sizes("4096"), (4096, None));
+        assert_eq!(sizes("0"), (512, None));
     }
 
     #[test]

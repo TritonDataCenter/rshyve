@@ -35,7 +35,10 @@ feature, or a security fix.
   A driver could see the phase bit before the status.
 - virtio-blk takes C bhyve's `sectorsize=<logical>/<physical>` and tells
   the guest the physical block size. It ignored that form, so the disk
-  got 512-byte sectors with no message.
+  got 512-byte sectors with no message. A disk whose logical size in that
+  form is not 512, such as `4096/4096`, was therefore installed with
+  512-byte sectors, and its guest will not find its partitions now. Set it
+  to `512` or `512/<physical>` before the upgrade.
 
 ### Security
 
