@@ -62,6 +62,7 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
         ) {
             Ok(()) => Response::in_state(VmRunState::Paused),
             Err(ChangeFailed::WrongState) => Response::err("VM is not running"),
+            Err(ChangeFailed::Busy) => Response::err(CHANGE_IN_PROGRESS),
             Err(ChangeFailed::Step(why) | ChangeFailed::Faulted(why)) => {
                 Response::err(&why)
             }
@@ -283,6 +284,7 @@ fn resume(ctrl: &VmController, force: bool) -> Response {
     {
         Ok(()) => Response::in_state(VmRunState::Running),
         Err(ChangeFailed::WrongState) => Response::err("VM is not paused"),
+        Err(ChangeFailed::Busy) => Response::err(CHANGE_IN_PROGRESS),
         Err(ChangeFailed::Step(why) | ChangeFailed::Faulted(why)) => {
             Response::err(&why)
         }

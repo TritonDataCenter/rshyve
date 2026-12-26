@@ -946,6 +946,9 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
             let mut data = serde_json::json!({
                 "migrate_gate": s.gate.to_string(),
             });
+            if ctrl.release_stuck() {
+                data["release_stuck"] = true.into();
+            }
             if let Some(why) = &s.error {
                 data["migrate_error"] = why.clone().into();
             }

@@ -45,6 +45,7 @@ mod listener;
 mod migrate;
 mod protocol;
 mod reap;
+mod release_watch;
 mod run_state;
 
 /// How long the migration pause waits for every device worker to park.
@@ -86,6 +87,7 @@ use crate::host_state::HostLocalState;
 pub use import_status::spawn_import_status;
 pub use listener::{spawn_control_thread, ControlListener};
 pub(crate) use migrate::device_blockers;
+pub(crate) use release_watch::watch_import_resume;
 use run_state::{LeaseOwner, ShutdownError, StepFailed, StopFailure};
 
 // ── Error type ──────────────────────────────────────────────────────
@@ -186,6 +188,7 @@ pub struct VmController {
     migrated_away: AtomicBool,
     release_stuck: AtomicBool,
     releasing_since: OnceLock<Instant>,
+    release_watch: release_watch::ReleaseWatch,
     /// AHCI state has no migration payload, so attached media blocks migration.
     has_ahci_cd: bool,
     /// Each engine is `None` unless the VM was started with the option
@@ -272,6 +275,7 @@ impl VmController {
             migrated_away: AtomicBool::new(false),
             release_stuck: AtomicBool::new(false),
             releasing_since: OnceLock::new(),
+            release_watch: release_watch::ReleaseWatch::default(),
             has_ahci_cd: migration.has_ahci_cd,
             hotplug,
             cli_pci_slots,
@@ -548,9 +552,13 @@ impl VmController {
         );
     }
 
-    /// A held pause the reaper has failed to give back past its fast
-    /// tries. The VM may sit in `stopping` until it works.
+    /// A release that hangs, in any state, or a held pause the reaper has
+    /// failed to give back past its fast tries. The VM may sit in
+    /// `stopping` until it works.
     fn release_stuck(&self) -> bool {
+        if self.release_watch.hung() {
+            return true;
+        }
         // The reaper sees a release made elsewhere only between retries.
         // A busy lock is likely the hung release itself, so status must
         // not wait for it.
@@ -592,7 +600,12 @@ impl VmController {
     /// Give up this controller's hold. The instance runs again once the
     /// hot-unplug path has given up any hold of its own.
     fn release_pause(&self) -> anyhow::Result<()> {
-        vmm_machine::VmPause::resume(self.pause_gate.as_ref())
+        let run = Arc::clone(&self.run);
+        self.release_watch.run(
+            move || run.get(),
+            || vmm_machine::VmPause::resume(self.pause_gate.as_ref()),
+            &self.log,
+        )
     }
 
     /// When the first release of the stopping VM's pause began. The VM

@@ -1141,6 +1141,32 @@ fn migrate_cancel_is_refused_after_the_commit() {
     assert_eq!(run.cancel_source(|| false), Err(PAST_THE_GATE));
 }
 
+/// A rollback's release that hangs keeps `changing`.
+#[test]
+fn a_hung_rollback_leaves_the_guest_and_the_commands_answering() {
+    let run = parked_source();
+    let hung = Barrier::new(2);
+    let freed = Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let release = || {
+                hung.wait();
+                freed.wait();
+                Ok::<(), ()>(())
+            };
+            run.release_migration(release, || true).expect("released");
+            run.end_migration(ok).expect("ended");
+        });
+        hung.wait();
+        assert_eq!(run.cancel_source(|| false), Err(CHANGE_IN_PROGRESS));
+        assert_eq!(run.try_must_reap(), None);
+        assert_eq!(run.get(), Migrating);
+        freed.wait();
+    });
+    assert_eq!(run.get(), Running, "the guest did not come back");
+    assert!(!run.held());
+}
+
 #[test]
 fn migrate_cancel_needs_a_source() {
     let run = RunControl::new(Running);
