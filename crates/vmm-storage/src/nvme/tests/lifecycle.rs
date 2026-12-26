@@ -311,6 +311,19 @@ fn halt_joins_the_io_workers() {
 }
 
 #[test]
+fn a_halt_closes_the_store_while_the_controller_is_still_referenced() {
+    let disk = backing_disk();
+    let store = Arc::downgrade(&disk);
+    let h = Harness::with_backend(Arc::clone(&disk), disk);
+    h.ctrl.pause();
+
+    h.ctrl.halt();
+
+    assert!(store.upgrade().is_none(), "the halted controller kept it");
+    h.ctrl.halt();
+}
+
+#[test]
 fn dropping_the_controller_exits_the_io_workers() {
     let (h, backend) = Harness::held();
     let with_workers = Arc::strong_count(&backend);
