@@ -271,10 +271,28 @@ it and the VM stays `stopping`:
 {"success":true,"state":"stopping",...,"release_stuck":true}
 ```
 
-The field goes as soon as the pause is given back. If releases keep
-failing for 5 minutes, the VMM logs why and ends itself the way the
+The field goes as soon as the pause is given back. If the pause is still
+held 5 minutes after the first of these tries began, one that hangs
+included, the VMM logs why and ends itself the way the
 SIGTERM watchdog does, so the zone's restart policy and the instance's
 autodestruct clean up.
+
+The VMM never ends itself over a release that hangs on a VM nobody
+stopped, such as a failed migration that gives the guest back to its
+source. The guest is intact but paused, and this process may hold the
+only copy. After 10 seconds, and then every 5 minutes, the VMM logs an
+error, and `status` and `migrate-status` add `"release_stuck":true` to the
+state until the release returns:
+
+```json
+{"success":true,"state":"migrating",...,"release_stuck":true}
+```
+
+Alert on this field. Do not halt the zone or restart the instance: that
+loses the guest's memory. `stop`, `pause`, `resume` and `migrate-cancel`
+answer that another change is in progress. A destination started with
+`--migrate-listen` only logs the error; its `status` stays
+`import-committed`.
 
 If a migration's rollback or final resume cannot release the vCPUs and
 the device workers will not park again, the VM goes to `faulted`. So

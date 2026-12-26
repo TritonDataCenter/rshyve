@@ -80,6 +80,9 @@ pub(super) const PAST_THE_GATE: &str =
 /// watchdog calls the stop, and its budgets do not run while it waits.
 pub(super) const STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a `migrate-cancel` waits for a change in progress.
+const CANCEL_WAIT: Duration = Duration::from_secs(1);
+
 const STOP_POLL: Duration = Duration::from_millis(2);
 
 /// How long a stop lets a committed handover run before it shuts the
@@ -139,6 +142,8 @@ enum Role {
 /// How a pause or resume ended, when it did not.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ChangeFailed<E> {
+    /// Another change held the VM past `STOP_WAIT`.
+    Busy,
     /// The VM was not in the state the change starts from.
     WrongState,
     /// The step failed. The state is back where it was.
@@ -328,7 +333,11 @@ impl RunControl {
         to: VmRunState,
         step: impl FnOnce(&mut bool) -> Result<(), StepFailed<E>>,
     ) -> Result<(), ChangeFailed<E>> {
-        let mut hold = self.lock_changing();
+        // A hung release keeps the lock for good. Commands that waited
+        // for it would take every control connection, `status` too.
+        let mut hold = self
+            .lock_changing_within(STOP_WAIT)
+            .ok_or(ChangeFailed::Busy)?;
         let _topology = self.lock_topology();
         if !self.transition(from, to) {
             return Err(ChangeFailed::WrongState);
@@ -507,12 +516,16 @@ impl RunControl {
     /// keeps running, or rolls back if it was already paused.
     ///
     /// `gone` says whether the gate said go. The caller holds the lock
-    /// the gate records its go under, so the answer stays true.
+    /// the gate records its go under, so the answer stays true. That lock
+    /// also serves `migrate-status`, so the wait here is short: a hung
+    /// release keeps `changing` for good.
     pub(super) fn cancel_source(
         &self,
         gone: impl FnOnce() -> bool,
     ) -> Result<(), &'static str> {
-        let hold = self.lock_changing();
+        let hold = self
+            .lock_changing_within(CANCEL_WAIT)
+            .ok_or(CHANGE_IN_PROGRESS)?;
         if self.get() != VmRunState::Migrating
             || hold.migration != Some(Role::Source)
         {
@@ -735,12 +748,8 @@ impl RunControl {
 
     /// Whether a migrated-away source still needs its release: nothing
     /// stopped it yet, or a stop latched and could not give the pause
-    /// back.
-    pub(super) fn must_reap(&self) -> bool {
-        self.reap_due(&self.lock_changing())
-    }
-
-    /// [`Self::must_reap`], or `None` while the lock is taken.
+    /// back. `None` while the lock is taken: a release hung in its ioctl
+    /// holds it for good.
     pub(super) fn try_must_reap(&self) -> Option<bool> {
         self.try_changing().map(|hold| self.reap_due(&hold))
     }

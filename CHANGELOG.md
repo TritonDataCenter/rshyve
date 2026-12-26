@@ -30,6 +30,16 @@ feature, or a security fix.
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- The five-minute limit on a pause that will not release now covers a
+  first release that hangs and a host with no thread for the timer, and
+  a stop that releases the pause just before the limit no longer ends
+  the process.
+- A pause release that hangs, such as the one that gives a guest back
+  after a failed migration, is no longer silent: the VMM logs an error and
+  `status` and `migrate-status` report `release_stuck`. It waits for as
+  long as the release takes. `migrate-cancel`, `pause` and `resume` answer
+  busy meanwhile, where they used to block and take `migrate-status` with
+  them.
 
 ### Security
 

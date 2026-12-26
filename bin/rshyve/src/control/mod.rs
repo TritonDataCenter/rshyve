@@ -45,6 +45,7 @@ mod listener;
 mod migrate;
 mod protocol;
 mod reap;
+mod release_watch;
 mod run_state;
 
 /// How long the migration pause waits for every device worker to park.
@@ -64,7 +65,7 @@ pub(super) struct MigrateDevice {
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,7 @@ use crate::host_state::HostLocalState;
 pub use import_status::spawn_import_status;
 pub use listener::{spawn_control_thread, ControlListener};
 pub(crate) use migrate::device_blockers;
+pub(crate) use release_watch::watch_import_resume;
 use run_state::{LeaseOwner, ShutdownError, StepFailed, StopFailure};
 
 // ── Error type ──────────────────────────────────────────────────────
@@ -156,7 +158,8 @@ impl VmRunState {
 
 /// Shared VM state, readable from any thread without locking.
 pub struct VmController {
-    run: run_state::RunControl,
+    /// Shared with the thread that bounds a pause release.
+    run: Arc<run_state::RunControl>,
     hdl: Arc<VmmHdl>,
     /// The pause `Command::Pause` and a migration take.
     ///
@@ -184,6 +187,8 @@ pub struct VmController {
     /// must never run the guest again: the destination owns the disk.
     migrated_away: AtomicBool,
     release_stuck: AtomicBool,
+    releasing_since: OnceLock<Instant>,
+    release_watch: release_watch::ReleaseWatch,
     /// AHCI state has no migration payload, so attached media blocks migration.
     has_ahci_cd: bool,
     /// Each engine is `None` unless the VM was started with the option
@@ -252,10 +257,10 @@ impl VmController {
         let name = vm_name.to_string();
         let pause_gate = hotplug.pause_gate(&hdl);
         Arc::new(Self {
-            run: run_state::RunControl::with_topology(
+            run: Arc::new(run_state::RunControl::with_topology(
                 VmRunState::Running,
                 hotplug.topology(),
-            ),
+            )),
             hdl,
             pause_gate,
             physmap,
@@ -269,6 +274,8 @@ impl VmController {
             registry,
             migrated_away: AtomicBool::new(false),
             release_stuck: AtomicBool::new(false),
+            releasing_since: OnceLock::new(),
+            release_watch: release_watch::ReleaseWatch::default(),
             has_ahci_cd: migration.has_ahci_cd,
             hotplug,
             cli_pci_slots,
@@ -496,12 +503,12 @@ impl VmController {
     /// the whole guest memory of a VM that runs nowhere.
     pub(super) fn finish_migrated_away(&self, grace: Duration) {
         self.migrated_away.store(true, Ordering::Release);
-        let handed = self.run.hand_off(|| self.release_pause());
+        let handed = self.run.hand_off(|| self.release_stopping());
         if !self.ended(handed) {
             return;
         }
         thread::sleep(grace);
-        if !self.run.must_reap() {
+        if self.run.try_must_reap() == Some(false) {
             return;
         }
         warn!(self.log, "releasing a migrated source nobody reaped";
@@ -530,19 +537,28 @@ impl VmController {
     }
 
     fn retry_release(&self) {
+        let run = Arc::clone(&self.run);
         reap::reap(
+            self.releasing_since(),
             reap::CADENCE,
-            || self.run.must_reap(),
-            || self.force_suspend(SuspendHow::Halt),
+            reap::Pause {
+                must_reap: || self.run.try_must_reap(),
+                release: || self.force_suspend(SuspendHow::Halt),
+                still_held: move || run.try_must_reap(),
+            },
             |stuck| self.release_stuck.store(stuck, Ordering::Release),
             vmm_machine::terminate_wedged,
             &self.log,
         );
     }
 
-    /// A held pause the reaper has failed to give back past its fast
-    /// tries. The VM may sit in `stopping` until it works.
+    /// A release that hangs, in any state, or a held pause the reaper has
+    /// failed to give back past its fast tries. The VM may sit in
+    /// `stopping` until it works.
     fn release_stuck(&self) -> bool {
+        if self.release_watch.hung() {
+            return true;
+        }
         // The reaper sees a release made elsewhere only between retries.
         // A busy lock is likely the hung release itself, so status must
         // not wait for it.
@@ -584,7 +600,31 @@ impl VmController {
     /// Give up this controller's hold. The instance runs again once the
     /// hot-unplug path has given up any hold of its own.
     fn release_pause(&self) -> anyhow::Result<()> {
-        vmm_machine::VmPause::resume(self.pause_gate.as_ref())
+        let run = Arc::clone(&self.run);
+        self.release_watch.run(
+            move || run.get(),
+            || vmm_machine::VmPause::resume(self.pause_gate.as_ref()),
+            &self.log,
+        )
+    }
+
+    /// When the first release of the stopping VM's pause began. The VM
+    /// never leaves `stopping`, so there is one such time.
+    fn releasing_since(&self) -> Instant {
+        *self.releasing_since.get_or_init(Instant::now)
+    }
+
+    /// [`Self::release_pause`] as a migration ends on a stopping VM.
+    /// Nobody waits for the answer, so a hung one ends the process.
+    fn release_stopping(&self) -> anyhow::Result<()> {
+        let run = Arc::clone(&self.run);
+        reap::release_once(
+            self.releasing_since(),
+            || self.release_pause(),
+            move || run.try_must_reap(),
+            vmm_machine::terminate_wedged,
+            &self.log,
+        )
     }
 
     /// A migration's vCPU pause, through the gate every other pause
@@ -640,7 +680,7 @@ impl LeaseOwner for VmController {
         let end = self.run.abandon_migration(run_state::Abandoned {
             confirmed: self.source_committed(),
             resume_devices: || self.resume_devices_after_migration(),
-            release: || self.release_pause(),
+            release: || self.release_stopping(),
         });
         self.ended(end.map(|()| true));
     }

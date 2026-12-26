@@ -550,16 +550,20 @@ fn a_release_the_handover_could_not_make_is_left_to_reap() {
     let run = parked_source();
     assert!(run.commit());
     stop(&run, &Calls::default()).expect("stop");
-    assert!(!run.must_reap(), "reaped under the migration");
+    assert_eq!(
+        run.try_must_reap(),
+        Some(false),
+        "reaped under the migration"
+    );
 
     assert_eq!(run.hand_off(|| Err("EBUSY")), Err("EBUSY"));
     assert!(run.held());
-    assert!(run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(true));
 
     let retry = Calls::default();
     stop(&run, &retry).expect("retried");
     assert_eq!(retry.counts(), (0, 0, 1));
-    assert!(!run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(false));
 }
 
 #[test]
@@ -569,18 +573,22 @@ fn a_finished_source_stays_paused() {
     assert_eq!(run.hand_off(ok), Ok(true));
     assert_eq!(run.get(), Stopped);
     assert!(run.held());
-    assert!(run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(true));
 
     let calls = Calls::default();
     stop(&run, &calls).expect("stop");
     assert_eq!(calls.counts(), (0, 1, 1));
-    assert!(!run.must_reap());
+    assert_eq!(run.try_must_reap(), Some(false));
 }
 
 #[test]
 fn only_a_migrated_source_is_reaped() {
     for state in [Running, Paused, Migrating, Faulted] {
-        assert!(!RunControl::new(state).must_reap(), "{state:?}");
+        assert_eq!(
+            RunControl::new(state).try_must_reap(),
+            Some(false),
+            "{state:?}"
+        );
     }
 }
 
@@ -1131,6 +1139,32 @@ fn migrate_cancel_is_refused_after_the_commit() {
     let run = parked_source();
     assert!(run.commit());
     assert_eq!(run.cancel_source(|| false), Err(PAST_THE_GATE));
+}
+
+/// A rollback's release that hangs keeps `changing`.
+#[test]
+fn a_hung_rollback_leaves_the_guest_and_the_commands_answering() {
+    let run = parked_source();
+    let hung = Barrier::new(2);
+    let freed = Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let release = || {
+                hung.wait();
+                freed.wait();
+                Ok::<(), ()>(())
+            };
+            run.release_migration(release, || true).expect("released");
+            run.end_migration(ok).expect("ended");
+        });
+        hung.wait();
+        assert_eq!(run.cancel_source(|| false), Err(CHANGE_IN_PROGRESS));
+        assert_eq!(run.try_must_reap(), None);
+        assert_eq!(run.get(), Migrating);
+        freed.wait();
+    });
+    assert_eq!(run.get(), Running, "the guest did not come back");
+    assert!(!run.held());
 }
 
 #[test]
