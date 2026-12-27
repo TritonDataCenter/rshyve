@@ -1,0 +1,14 @@
+d usr 0755 root sys
+d usr/sbin 0755 root bin
+f usr/sbin/rshyve 0555 root sys
+f usr/sbin/firehyve 0555 root sys
+d usr/lib 0755 root bin
+d usr/lib/brand 0755 root bin
+d usr/lib/brand/rshyve 0555 root sys
+f usr/lib/brand/rshyve/rshyve-brand 0555 root sys
+s usr/lib/brand/rshyve/init=rshyve-brand
+f usr/lib/brand/rshyve/config.xml 0444 root sys
+f usr/lib/brand/rshyve/platform.xml 0444 root sys
+d etc 0755 root sys
+d etc/zones 0755 root sys
+f etc/zones/SYSrshyve.xml 0444 root bin

@@ -12,6 +12,9 @@ feature, or a security fix.
 
 ### Added
 
+- `rshyve-brand`, a SmartOS zone brand that runs one guest under rshyve,
+  and the `Makefile` and `manifest` that put rshyve, firehyve and the brand
+  in a platform image. See [docs/zone-brand.md](docs/zone-brand.md).
 - The NVMe controller takes Doorbell Buffer Config (shadow doorbells). A
   driver that uses it, as Linux does, rings few doorbells, and its
   completions cost fewer interrupts under load.
