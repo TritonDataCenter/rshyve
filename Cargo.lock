@@ -2954,6 +2954,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rshyve-brand"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.21.7",
+ "dladm",
+ "libc",
+ "rustix",
+ "serde_json",
+ "slog",
+ "slog-term",
+ "tempfile",
+ "vmm_config",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

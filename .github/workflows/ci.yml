@@ -104,8 +104,8 @@ jobs:
       # header).
       - run: >
           cargo clippy --locked --target x86_64-unknown-illumos --all-targets
-          -p bhyve_api_sys -p bhyve_api -p viona_api
-          -p firehyve
+          -p bhyve_api_sys -p bhyve_api -p viona_api -p dladm
+          -p firehyve -p rshyve-brand
           -- -D warnings
 
   clippy-freebsd:
@@ -179,6 +179,7 @@ jobs:
           -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
           -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
           -p fhrun -p vmm_rdp -p bhyve_api_sys -p bhyve_api -p viona_api
+          -p rshyve-brand
       # Release is the profile that ships, and no job ran it. slog drops
       # `debug!` at compile time there and the optimiser changes what a
       # test can observe, so a green debug run says nothing about it. A
@@ -191,6 +192,7 @@ jobs:
           -p vmm_config -p vmm_migrate -p vmm_vmstate -p vmm_hyperv -p vmm_machine -p vmm_boot
           -p vmm_passthru -p vmm_virtio -p vmm_storage -p vmm_hid -p vmm_mantablock
           -p fhrun -p vmm_rdp -p bhyve_api_sys -p bhyve_api -p viona_api
+          -p rshyve-brand
 
   guest-init:
     name: guest init (musl)
