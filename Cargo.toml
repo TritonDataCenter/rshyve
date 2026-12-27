@@ -27,6 +27,7 @@ members = [
     "crates/vmm-mantablock",
     "bin/rshyve",
     "bin/firehyve",
+    "bin/rshyve-brand",
     "tools/fhrun",
 ]
 

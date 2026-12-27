@@ -1,4 +1,8 @@
 target/
+# What a smartos-live project build leaves here. Untracked files would
+# mark every platform build as built from a changed tree.
+/rust/
+/cache/
 
 # Kernel fast-boot experiment artifacts. The images are GPL-2.0 and
 # their source is not tracked, so they must never be committed.

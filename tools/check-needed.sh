@@ -36,6 +36,7 @@ libavl.so.1
 libc.so.1
 libcontract.so.1
 libcrypto-smartos.so.3
+libctf.so.1
 libdevinfo.so.1
 libdl.so.1
 libdladm.so.1

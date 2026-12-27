@@ -170,7 +170,7 @@ case "$cmd" in
         # A binary that needs a library the platform image does not
         # ship links fine here and then fails to exec on a node, so
         # gate every build rather than only the packaging step.
-        remote "set -- ; for b in target/release/rshyve target/release/firehyve; do \
+        remote "set -- ; for b in target/release/rshyve target/release/firehyve target/release/rshyve-brand; do \
                     if [ -f \$b ]; then set -- \"\$@\" \$b; fi; \
                 done; \
                 if [ \$# -gt 0 ]; then tools/check-needed.sh \"\$@\"; \
@@ -182,7 +182,7 @@ case "$cmd" in
         ;;
     needed)
         sync_sources
-        remote "tools/check-needed.sh ${*:-target/release/rshyve target/release/firehyve}" 2>&1
+        remote "tools/check-needed.sh ${*:-target/release/rshyve target/release/firehyve target/release/rshyve-brand}" 2>&1
         ;;
     test)
         sync_sources
