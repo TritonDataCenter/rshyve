@@ -30,8 +30,30 @@ mod illumos_only {
     /// The `DLADM_STATUS_NOTFOUND` member of `dladm_status_t`.
     pub const DLADM_STATUS_NOTFOUND: c_int = 5;
 
+    /// `DLADM_STRSIZE`, the buffer `dladm_status2str` writes into.
+    pub const DLADM_STRSIZE: usize = 2048;
+
+    /// `DLADM_PROP_VAL_MAX`. libdladm copies this many bytes from a
+    /// property value, and may write into the value.
+    pub const DLADM_PROP_VAL_MAX: usize = 128;
+
+    /// `dladm_arg_list_t`, only ever handled by pointer.
+    pub enum dladm_arg_list {}
+
+    /// `dladm_errlist_t` from `libdladm.h`.
+    #[repr(C)]
+    pub struct dladm_errlist_t {
+        pub el_count: libc::c_uint,
+        pub el_alloc: libc::c_uint,
+        pub el_errs: *mut *mut libc::c_char,
+    }
+
     /// `DLADM_OPT_ACTIVE`: read the running state, not the persistent one.
     pub const DLADM_OPT_ACTIVE: u32 = 0x1;
+
+    /// `DLADM_OPT_TRANSIENT`: the link belongs to a zone and goes away
+    /// when the zone shuts down.
+    pub const DLADM_OPT_TRANSIENT: u32 = 0x200;
 }
 
 /// `mac_resource_props_t` in units of its own alignment.
@@ -96,6 +118,47 @@ extern "C" {
         attrp: *mut dladm_vnic_attr_t,
         flags: u32,
     ) -> c_int;
+    pub fn dladm_zname2info(
+        handle: dladm_handle_t,
+        zonename: *const libc::c_char,
+        link: *const libc::c_char,
+        linkidp: *mut datalink_id_t,
+        flagp: *mut u32,
+        classp: *mut c_int,
+        mediap: *mut u32,
+    ) -> c_int;
+    pub fn dladm_vnic_delete(
+        handle: dladm_handle_t,
+        linkid: datalink_id_t,
+        flags: u32,
+    ) -> c_int;
+    // The illumos-joyent prototype. illumos-gate has no `zonename`.
+    pub fn dladm_rename_link(
+        handle: dladm_handle_t,
+        zonename: *const libc::c_char,
+        link1: *const libc::c_char,
+        link2: *const libc::c_char,
+    ) -> c_int;
+    pub fn dladm_set_linkprop(
+        handle: dladm_handle_t,
+        linkid: datalink_id_t,
+        prop_name: *const libc::c_char,
+        prop_val: *mut *mut libc::c_char,
+        val_cnt: c_uint,
+        flags: c_uint,
+    ) -> c_int;
+    pub fn dladm_parse_link_props(
+        text: *mut libc::c_char,
+        listp: *mut *mut dladm_arg_list,
+        novalues: c_int,
+    ) -> c_int;
+    pub fn dladm_free_props(list: *mut dladm_arg_list);
+    pub fn dladm_errlist_init(list: *mut dladm_errlist_t);
+    pub fn dladm_errlist_reset(list: *mut dladm_errlist_t);
+    pub fn dladm_status2str(
+        status: c_int,
+        buf: *mut libc::c_char,
+    ) -> *const libc::c_char;
 }
 
 #[cfg(test)]

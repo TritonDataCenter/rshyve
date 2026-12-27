@@ -10,7 +10,21 @@
 
 use std::io::{Error, ErrorKind, Result};
 
+#[cfg(target_os = "illumos")]
+mod link;
 mod sys;
+#[cfg(target_os = "illumos")]
+mod vnic_create;
+
+#[cfg(target_os = "illumos")]
+pub use link::{LinkInfo, VnicSpec};
+
+/// `DATALINK_CLASS_PHYS` from `sys/dls_mgmt.h`.
+pub const CLASS_PHYS: i32 = 0x01;
+/// `DATALINK_CLASS_ETHERSTUB`.
+pub const CLASS_ETHERSTUB: i32 = 0x10;
+/// `DATALINK_CLASS_MISC`.
+pub const CLASS_MISC: i32 = 0x400;
 
 /// Bytes in an Ethernet address.
 pub const ETHERADDRL: usize = 6;
@@ -123,6 +137,17 @@ fn status(rc: libc::c_int, call: &str) -> Result<()> {
             ErrorKind::NotFound,
             format!("{call}: no such datalink"),
         )),
-        rc => Err(Error::other(format!("{call}: dladm status {rc}"))),
+        rc => {
+            let mut buf = [0 as libc::c_char; sys::DLADM_STRSIZE];
+            // SAFETY: the buffer is DLADM_STRSIZE bytes, which is what
+            // dladm_status2str assumes, and it returns that buffer.
+            let text = unsafe {
+                std::ffi::CStr::from_ptr(sys::dladm_status2str(
+                    rc,
+                    buf.as_mut_ptr(),
+                ))
+            };
+            Err(Error::other(format!("{call}: {}", text.to_string_lossy())))
+        }
     }
 }
