@@ -13,7 +13,7 @@
 //! | `Stopped`   | a migrated-away source: devices parked, pause held   |
 //! | `PoweringOff` | guest running with a shutdown request pending      |
 //! | `Stopping`  | suspend latched; the pause may still be held         |
-//! | `Faulted`   | pause held, devices may run; only a stop is taken    |
+//! | `Faulted`   | pause held, devices may run; a retry or a stop       |
 //! | `ImportFailed`  | as `Paused`, guest half written; retry or stop   |
 //! | `ImportInDoubt` | as `Paused`; may hold the only copy of the guest |
 //! | `ImportCommitted` | as `Paused`; holds the only copy of the guest  |
@@ -69,6 +69,11 @@ pub(super) const IMPORT_FAILED: &str =
     "the import failed part way and the guest is half written; send \
      migrate-dest again, or stop";
 
+/// Why a faulted VM refuses a resume.
+pub(super) const FAULT_UNKNOWN: &str =
+    "a migration ended part way and the guest may run on the other side; \
+     only a stop is taken";
+
 /// Why `migrate-cancel` found nothing to cancel.
 pub(super) const NO_SOURCE: &str = "no source migration is running";
 
@@ -122,6 +127,22 @@ struct Hold {
     parked: bool,
     /// A release failed and the devices could not be parked again.
     faulted: bool,
+    /// Read only in `Faulted`.
+    fault: Fault,
+}
+
+/// Who may give back the pause of a `Faulted` VM.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// Nobody. A migration thread died part way, so the guest may run on
+    /// the other side.
+    #[default]
+    Unknown,
+    /// The VM itself: this is where the guest belongs.
+    Here,
+    /// Only an operator. It is an import whose last step failed, and the
+    /// orchestrator may have given the guest back to the source since.
+    Import,
 }
 
 /// What frees a migration thread blocked on its peer.
@@ -260,7 +281,7 @@ impl RunControl {
     }
 
     #[cfg(test)]
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         self.lock_changing().held
     }
 
@@ -355,6 +376,11 @@ impl RunControl {
             Err(StepFailed::Undone(e)) => Err(ChangeFailed::Step(e)),
             Err(StepFailed::Faulted(e)) => {
                 rollback.disarm();
+                hold.fault = if from == VmRunState::Paused {
+                    Fault::Here
+                } else {
+                    Fault::Import
+                };
                 self.transition(to, VmRunState::Faulted);
                 Err(ChangeFailed::Faulted(e))
             }
@@ -665,6 +691,7 @@ impl RunControl {
             Err(StepFailed::Undone(e)) => Err(HeldFailed::Step(e)),
             Err(StepFailed::Faulted(e)) => {
                 hold.faulted = true;
+                hold.fault = Fault::Here;
                 self.transition(VmRunState::Migrating, VmRunState::Faulted);
                 Err(HeldFailed::Step(e))
             }
@@ -694,7 +721,44 @@ impl RunControl {
         } else {
             VmRunState::Faulted
         };
-        self.end_locked(&mut hold, |_| to, left.release).map(drop)
+        let end = self.end_locked(&mut hold, |_| to, left.release);
+        hold.fault = Fault::Unknown;
+        end.map(drop)
+    }
+
+    /// Whether this VM is `Faulted` and may release its pause unasked.
+    pub(super) fn retries_fault(&self) -> bool {
+        self.get() == VmRunState::Faulted
+            && self.lock_changing_within(STOP_WAIT).is_some_and(|hold| {
+                self.get() == VmRunState::Faulted && hold.fault == Fault::Here
+            })
+    }
+
+    /// Release the pause of a `Faulted` VM, so that its guest runs.
+    /// `ordered` when an operator asked for it.
+    pub(super) fn leave_fault<E>(
+        &self,
+        ordered: bool,
+        release: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), LeaveFailed<E>> {
+        let mut hold = self
+            .lock_changing_within(STOP_WAIT)
+            .ok_or(LeaveFailed::Busy)?;
+        let _topology = self.lock_topology();
+        if self.get() != VmRunState::Faulted {
+            return Err(LeaveFailed::NotFaulted);
+        }
+        match hold.fault {
+            Fault::Here => {}
+            Fault::Import if ordered => {}
+            Fault::Import | Fault::Unknown => return Err(LeaveFailed::Refused),
+        }
+        release().map_err(LeaveFailed::Step)?;
+        hold.held = false;
+        hold.parked = false;
+        hold.faulted = false;
+        self.transition(VmRunState::Faulted, VmRunState::Running);
+        Ok(())
     }
 
     fn end<E>(
@@ -711,6 +775,11 @@ impl RunControl {
         to: impl FnOnce(&Hold) -> VmRunState,
         release: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
+        hold.fault = match hold.migration {
+            Some(Role::Source) => Fault::Here,
+            Some(Role::Dest) => Fault::Import,
+            None => Fault::Unknown,
+        };
         self.close_migration(hold);
         if self.transition(VmRunState::Migrating, to(hold)) {
             return Ok(true);
@@ -937,6 +1006,19 @@ pub(super) fn release_paused_vm<E>(
 ) -> Result<(), StopFailure<E>> {
     suspend().map_err(StopFailure::NotLatched)?;
     resume().map_err(StopFailure::NotReleased)
+}
+
+/// Why a `Faulted` VM did not get its guest to run.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LeaveFailed<E> {
+    /// Another change held the VM past `STOP_WAIT`.
+    Busy,
+    /// Something else took the VM out of `Faulted`.
+    NotFaulted,
+    /// The guest may run on the other side of a migration.
+    Refused,
+    /// The release failed again.
+    Step(E),
 }
 
 /// Why a held source did not get its guest back.

@@ -442,6 +442,7 @@ pub(super) fn migrate_source(
                         vmm_migrate::record_failure(&status_for_failure, &e);
                         error!(mlog, "source migration failed"; "error" => %e);
                         end_migration(&ctrl_arc);
+                        ctrl_arc.retry_fault();
                     }
                 }
                 lease.release();

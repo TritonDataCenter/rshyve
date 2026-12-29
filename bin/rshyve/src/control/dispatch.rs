@@ -24,8 +24,8 @@ use super::migrate::{
 };
 use super::protocol::{Command, Response};
 use super::run_state::{
-    ChangeFailed, ShutdownError, StepFailed, CHANGE_IN_PROGRESS, IMPORT_FAILED,
-    IN_DOUBT, STOP_WAIT,
+    ChangeFailed, LeaveFailed, ShutdownError, StepFailed, CHANGE_IN_PROGRESS,
+    FAULT_UNKNOWN, IMPORT_FAILED, IN_DOUBT, STOP_WAIT,
 };
 use super::{
     park_all, unpark_all, StopFailure, VmController, VmRunState,
@@ -68,7 +68,11 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
             }
         },
 
-        Command::Resume { force } => resume(ctrl, force),
+        Command::Resume { force } => {
+            let response = resume(ctrl, force);
+            ctrl.retry_fault();
+            response
+        }
 
         Command::Shutdown { timeout_secs } => shutdown(ctrl, timeout_secs),
 
@@ -110,7 +114,11 @@ pub(super) fn dispatch(ctrl: &Arc<VmController>, cmd: Command) -> Response {
             allow_cpu_feature_mismatch,
         } => migrate_dest(ctrl, listen_addr, allow_cpu_feature_mismatch),
 
-        Command::MigrateResumeSource => migrate_resume_source(ctrl),
+        Command::MigrateResumeSource => {
+            let response = migrate_resume_source(ctrl);
+            ctrl.retry_fault();
+            response
+        }
 
         Command::MigrateCancel => migrate_cancel(ctrl),
 
@@ -255,6 +263,18 @@ fn resume_from(
 }
 
 fn resume(ctrl: &VmController, force: bool) -> Response {
+    if ctrl.state() == VmRunState::Faulted {
+        return match ctrl.resume_faulted() {
+            Ok(()) => Response::in_state(VmRunState::Running),
+            Err(LeaveFailed::Busy) => Response::err(CHANGE_IN_PROGRESS),
+            Err(LeaveFailed::NotFaulted) => Response::err("VM is not paused"),
+            Err(LeaveFailed::Refused) => Response::err(FAULT_UNKNOWN),
+            Err(LeaveFailed::Step(e)) => Response::err(&format!(
+                "the pause did not release: {e}; the guest is intact and \
+                 still paused"
+            )),
+        };
+    }
     let from = match resume_from(ctrl.state(), force) {
         Ok(from) => from,
         Err(why) => return Response::err(why),
@@ -975,7 +995,7 @@ mod tests {
     #[test]
     fn stop_reaches_a_live_vm_in_every_other_state() {
         // Stopping is there so a stop can retry a release that failed,
-        // and Faulted because nothing else is taken there.
+        // and Faulted because its release may never work.
         for state in [
             VmRunState::Running,
             VmRunState::Paused,

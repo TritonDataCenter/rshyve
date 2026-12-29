@@ -39,6 +39,7 @@
 //! unknown-command error would read as a typo.
 
 mod dispatch;
+mod faulted;
 mod handover;
 mod import_status;
 mod listener;
@@ -111,8 +112,8 @@ pub enum VmRunState {
     Stopping = 2,
     Stopped = 3,
     Migrating = 4,
-    /// A release failed and the devices could not be parked again.
-    /// Only a stop is taken.
+    /// A release failed and the devices could not be parked again. It is
+    /// retried, by this VM or by a `resume`.
     Faulted = 5,
     #[serde(rename = "import-failed")]
     ImportFailed = 6,
@@ -189,6 +190,8 @@ pub struct VmController {
     release_stuck: AtomicBool,
     releasing_since: OnceLock<Instant>,
     release_watch: release_watch::ReleaseWatch,
+    /// A thread retries the release of a faulted VM.
+    retrying_fault: AtomicBool,
     /// AHCI state has no migration payload, so attached media blocks migration.
     has_ahci_cd: bool,
     /// Each engine is `None` unless the VM was started with the option
@@ -276,6 +279,7 @@ impl VmController {
             release_stuck: AtomicBool::new(false),
             releasing_since: OnceLock::new(),
             release_watch: release_watch::ReleaseWatch::default(),
+            retrying_fault: AtomicBool::new(false),
             has_ahci_cd: migration.has_ahci_cd,
             hotplug,
             cli_pci_slots,
@@ -552,11 +556,11 @@ impl VmController {
         );
     }
 
-    /// A release that hangs, in any state, or a held pause the reaper has
-    /// failed to give back past its fast tries. The VM may sit in
-    /// `stopping` until it works.
+    /// A release that hangs, in any state, one that failed and left the
+    /// VM `faulted`, or a held pause the reaper has failed to give back
+    /// past its fast tries. The VM may sit in `stopping` until it works.
     fn release_stuck(&self) -> bool {
-        if self.release_watch.hung() {
+        if self.release_watch.hung() || self.state() == VmRunState::Faulted {
             return true;
         }
         // The reaper sees a release made elsewhere only between retries.
@@ -658,7 +662,7 @@ impl VmController {
             Ok(()) => true,
             Err(stuck) => {
                 error!(self.log, "devices run under a held pause; the VM \
-                    is faulted until a stop"; "stuck" => ?stuck);
+                    is faulted until the pause releases"; "stuck" => ?stuck);
                 false
             }
         }
@@ -768,7 +772,7 @@ fn unpark_all(
             error!(log, "devices run under a held pause"; "stuck" => ?stuck);
             return Err(StepFailed::Faulted(
                 "resume ioctl failed and the devices would not park again; \
-                 the VM is faulted and only a stop is taken"
+                 the VM is faulted until the pause releases"
                     .to_string(),
             ));
         }

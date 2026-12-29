@@ -297,8 +297,15 @@ paused. A destination started with
 
 If a migration's rollback or final resume cannot release the vCPUs and
 the device workers will not park again, the VM goes to `faulted`. So
-does an operator `resume` that fails the same way. A faulted VM takes
-only `stop`, so `paused` always means parked devices.
+does an operator `resume` that fails the same way, so `paused` always
+means parked devices. The guest is intact, and `status` reports
+`release_stuck`. A source, or a VM an operator resumed, tries the release
+again by itself: five times 2 seconds apart, then every 30 seconds, until
+it works or a stop comes. `resume` tries it at once.
+
+A destination does not try by itself, because the source may have its
+guest back by then. Make sure that the source does not run the guest, then
+send `resume`.
 
 The final dirty pass runs after every device worker has parked, so it
 is the last word on guest memory by construction. Before that change it
@@ -652,7 +659,8 @@ the only copy.
 `import-committed` holds the only copy of the guest: the source has
 committed and stays paused. It refuses another `migrate-dest`, which
 would overwrite that copy. A plain `resume` is safe. A failure after the
-commit whose devices would not park again ends `faulted`.
+commit whose devices would not park again ends `faulted`, which takes the
+same `resume`.
 
 These states, and the stop and cancel handling above, apply only to a
 `migrate-dest` sent on the control socket. An import started at boot
