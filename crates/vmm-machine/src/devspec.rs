@@ -134,6 +134,13 @@ pub fn parse_blk_config(
     Ok((path, opts))
 }
 
+/// Whether a `-s` spec gives its disk a physical sector size.
+pub fn has_physical_sector_size(spec: &str) -> bool {
+    spec.split(',')
+        .filter_map(|field| field.strip_prefix("sectorsize="))
+        .any(|value| value.contains('/'))
+}
+
 /// `<logical>[/<physical>]`, C bhyve's `sectorsize=` value.
 ///
 /// As there, only the logical size bounds the physical one: a zvol can
@@ -651,6 +658,13 @@ mod tests {
         assert_eq!(sizes("512/131072"), (512, Some(131072)));
         assert_eq!(sizes("4096"), (4096, None));
         assert_eq!(sizes("0"), (512, None));
+        for (spec, given) in [
+            ("4,virtio-blk,/d.img,sectorsize=512/4096,ro", true),
+            ("4,virtio-blk,/d.img,sectorsize=4096", false),
+            ("4,virtio-blk,/a/b.img", false),
+        ] {
+            assert_eq!(has_physical_sector_size(spec), given, "{spec}");
+        }
     }
 
     #[test]

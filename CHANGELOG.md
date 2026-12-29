@@ -25,9 +25,11 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
-- A virtio-blk `sectorsize=` that is not a power of two from 512 to
+- A virtio-blk `sectorsize=` that is not 0 or a power of two from 512 to
   65536, or whose physical size is not one of at least that, stops the VM
-  from starting. It was ignored with no message.
+  from starting. It was ignored with no message. A VM with a physical size
+  moves only on `vmm-migrate-ron/15`, as an older release would give the
+  disk 512-byte sectors.
 
 ### Fixed
 
