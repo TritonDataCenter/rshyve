@@ -385,12 +385,13 @@ impl Egfx {
     /// there was no frame to make; otherwise whether the client took it.
     pub(crate) fn update(&self, source: &dyn DisplaySource) -> Option<bool> {
         let mut render = self.render.lock().expect("egfx: render lock");
-        let frame = self.plan(&mut render, source)?;
-        // Refused as `queue` would refuse it, without the encode; the
-        // damage stays pending.
+        // Before the plan, which sends a new surface for each new size: a
+        // guest that keeps changing its mode must not queue them for a
+        // client that is behind. The damage waits in the display.
         if self.over_cap() {
             return Some(false);
         }
+        let frame = self.plan(&mut render, source)?;
         let encoded = encode(&mut render, &frame, source);
         let taken = self.finish(&frame, encoded);
         if taken {
@@ -1280,6 +1281,27 @@ pub(crate) mod tests {
         }
         kept.clear();
         assert!(!backlog.over_cap());
+    }
+
+    #[test]
+    fn a_client_that_is_behind_gets_no_new_surface() {
+        let mut h = Harness::new();
+        h.ready();
+        let display = FakeDisplay::new(200, 100);
+        assert_eq!(h.egfx.update(&display), Some(true));
+        while h.events.try_recv().is_ok() {}
+
+        h.backlog.queued(OUTPUT_BACKLOG_CAP as usize + 1);
+        for width in [320, 640, 800] {
+            *display.size.lock().unwrap() = (width, 240);
+            assert_eq!(h.egfx.update(&display), Some(false));
+        }
+        assert!(h.events.try_recv().is_err(), "queued for a client behind");
+        assert_eq!(h.surfaces(), [(200, 100)]);
+
+        h.backlog.written(OUTPUT_BACKLOG_CAP as usize + 1);
+        assert_eq!(h.egfx.update(&display), Some(true));
+        assert_eq!(h.surfaces(), [(800, 240)]);
     }
 
     /// `active` keeps the bitmap path off, so it must stay false for a
