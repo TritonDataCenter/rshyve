@@ -34,7 +34,8 @@ feature, or a security fix.
   and an NVMe disk at VM stop. A zvol gets its write cache setting back,
   and `zfs destroy` of a detached disk no longer fails with EBUSY. A zvol
   whose cache an earlier version left on keeps it on until the host
-  reboots.
+  reboots, and one whose last flush takes longer than 5 seconds at VM stop
+  can keep it on too.
 
 ### Security
 
