@@ -25,7 +25,7 @@ use vmm_devices::audio::{
     PCM_RATE,
 };
 
-use crate::bridge::OutboundBacklog;
+use crate::peer::{self, Peer};
 
 /// DTrace probes for the waves; `tools/audio-rate.d` reads them.
 #[usdt::provider(provider = "vmm")]
@@ -59,10 +59,8 @@ fn pcm_format() -> AudioFormat {
 
 #[derive(Default)]
 struct State {
-    sender: Option<UnboundedSender<ServerEvent>>,
-    /// The connection's output not yet written to the client, which
-    /// each wave adds to.
-    backlog: Option<Arc<OutboundBacklog>>,
+    /// The connection that is logged in.
+    peer: Option<Arc<Peer>>,
     streaming: bool,
     /// Audio gathered toward the next wave.
     pending: Vec<u8>,
@@ -91,10 +89,19 @@ impl Sound {
         })
     }
 
-    /// A client that drops without closing its sound channel never
-    /// stops the stream.
-    pub(crate) fn end_session(&self) {
-        self.lock().set_streaming(false);
+    /// Play to `peer`, which logged in, once it takes the format.
+    pub(crate) fn log_in(&self, peer: &Arc<Peer>) {
+        let mut st = self.lock();
+        st.peer = Some(Arc::clone(peer));
+        st.set_streaming(false);
+    }
+
+    /// As [`State::set_streaming`], if `peer` is who is logged in.
+    fn set_streaming(&self, peer: &Arc<Peer>, streaming: bool) {
+        let mut st = self.lock();
+        if peer::is(st.peer.as_ref(), peer) {
+            st.set_streaming(streaming);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -109,39 +116,34 @@ impl AudioSink for Sound {
     /// after the last sound.
     fn play(&self, pcm: &[u8]) {
         let mut st = self.lock();
-        if !st.streaming || st.sender.is_none() {
+        if !st.streaming {
             return;
         }
+        let Some(peer) = st.peer.clone() else {
+            return;
+        };
+        let backlog = &peer.backlog;
         st.pending.extend_from_slice(pcm);
         // The wave's audio timestamp, in milliseconds (MS-RDPEA
         // 2.2.3.10); only differences between waves mean anything.
         let ms = self.epoch.elapsed().as_millis() as u32;
         while st.pending.len() >= WAVE_BYTES {
             let wave: Vec<u8> = st.pending.drain(..WAVE_BYTES).collect();
-            if let Some(backlog) = &st.backlog {
-                // IronRDP sends waves without waiting for the client to
-                // confirm them, so one far behind loses audio here.
-                if backlog.audio_over_cap() {
-                    probes::rdpsnd_wave!(|| (
-                        wave.len() as u64,
-                        backlog.bytes(),
-                        0
-                    ));
-                    continue;
-                }
-                backlog.queued_audio(wave.len());
-            }
-            probes::rdpsnd_wave!(|| (
-                wave.len() as u64,
-                st.backlog.as_ref().map_or(0, |b| b.bytes()),
-                1
-            ));
-            if let Some(sender) = &st.sender {
-                // A send fails only once the server has stopped.
-                let _ = sender.send(ServerEvent::Rdpsnd(
-                    RdpsndServerMessage::Wave(wave, ms),
+            // IronRDP sends waves without waiting for the client to
+            // confirm them, so one far behind loses audio here.
+            if backlog.audio_over_cap() {
+                probes::rdpsnd_wave!(|| (
+                    wave.len() as u64,
+                    backlog.bytes(),
+                    0
                 ));
+                continue;
             }
+            backlog.queued_audio(wave.len());
+            probes::rdpsnd_wave!(|| (wave.len() as u64, backlog.bytes(), 1));
+            // A send fails only once the connection has ended.
+            let _ = peer
+                .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(wave, ms)));
         }
     }
 }
@@ -149,16 +151,12 @@ impl AudioSink for Sound {
 /// Builds the handler for each connection's rdpsnd channel.
 pub(crate) struct Factory {
     sound: Arc<Sound>,
-    /// The connection's output not yet written to the client.
-    backlog: Arc<OutboundBacklog>,
+    peer: Arc<Peer>,
 }
 
 impl Factory {
-    pub(crate) fn new(
-        sound: Arc<Sound>,
-        backlog: Arc<OutboundBacklog>,
-    ) -> Self {
-        Self { sound, backlog }
+    pub(crate) fn new(sound: Arc<Sound>, peer: Arc<Peer>) -> Self {
+        Self { sound, peer }
     }
 }
 
@@ -166,15 +164,17 @@ impl Factory {
 /// connection even when the client never closed its sound channel.
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.sound.end_session();
+        let mut st = self.sound.lock();
+        if peer::is(st.peer.as_ref(), &self.peer) {
+            st.peer = None;
+            st.set_streaming(false);
+        }
     }
 }
 
 impl ServerEventSender for Factory {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
-        let mut st = self.sound.lock();
-        st.sender = Some(sender);
-        st.backlog = Some(Arc::clone(&self.backlog));
+        self.peer.set_events(sender);
     }
 }
 
@@ -182,6 +182,7 @@ impl SoundServerFactory for Factory {
     fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
         Box::new(Handler {
             sound: Arc::clone(&self.sound),
+            peer: Arc::clone(&self.peer),
             formats: [pcm_format()],
         })
     }
@@ -189,6 +190,7 @@ impl SoundServerFactory for Factory {
 
 struct Handler {
     sound: Arc<Sound>,
+    peer: Arc<Peer>,
     formats: [AudioFormat; 1],
 }
 
@@ -215,12 +217,12 @@ impl RdpsndServerHandler for Handler {
         &mut self,
         _format: &NegotiatedFormat,
     ) -> Result<(), Box<dyn RdpsndError>> {
-        self.sound.lock().set_streaming(true);
+        self.sound.set_streaming(&self.peer, true);
         Ok(())
     }
 
     fn stop(&mut self) {
-        self.sound.lock().set_streaming(false);
+        self.sound.set_streaming(&self.peer, false);
     }
 }
 
@@ -236,15 +238,18 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     use super::*;
-    use crate::bridge::OUTPUT_BACKLOG_CAP;
+    use crate::bridge::{OutboundBacklog, OUTPUT_BACKLOG_CAP};
 
     /// A sound sink with its factory's sender set, as the server does.
     fn sound() -> (Arc<Sound>, Factory, UnboundedReceiver<ServerEvent>) {
         let sound = Sound::new();
-        let mut factory =
-            Factory::new(Arc::clone(&sound), Arc::new(OutboundBacklog::new()));
+        let mut factory = Factory::new(
+            Arc::clone(&sound),
+            Peer::new(Arc::new(OutboundBacklog::new())),
+        );
         let (tx, rx) = unbounded_channel();
         factory.set_sender(tx);
+        sound.log_in(&factory.peer);
         (sound, factory, rx)
     }
 
@@ -328,12 +333,12 @@ mod tests {
     fn waves_are_dropped_while_the_client_has_too_much_unread() {
         let (sound, factory, mut rx) = sound();
         let _channel = negotiate(&factory, vec![pcm_format()]);
-        factory.backlog.queued(OUTPUT_BACKLOG_CAP as usize + 1);
+        factory.peer.backlog.queued(OUTPUT_BACKLOG_CAP as usize + 1);
         sound.play(&vec![1; WAVE_BYTES]);
         assert!(waves(&mut rx).is_empty(), "dropped over the cap");
-        assert_eq!(factory.backlog.bytes(), OUTPUT_BACKLOG_CAP + 1);
+        assert_eq!(factory.peer.backlog.bytes(), OUTPUT_BACKLOG_CAP + 1);
 
-        factory.backlog.written(OUTPUT_BACKLOG_CAP as usize);
+        factory.peer.backlog.written(OUTPUT_BACKLOG_CAP as usize);
         sound.play(&vec![2; WAVE_BYTES]);
         assert_eq!(waves(&mut rx), [vec![2; WAVE_BYTES]]);
     }
@@ -345,7 +350,7 @@ mod tests {
         let _channel = negotiate(&factory, vec![pcm_format()]);
         sound.play(&vec![1; WAVE_BYTES + 4]);
         assert_eq!(waves(&mut rx).len(), 1);
-        assert_eq!(factory.backlog.bytes(), WAVE_BYTES as u64);
+        assert_eq!(factory.peer.backlog.bytes(), WAVE_BYTES as u64);
     }
 
     /// The guest plays in buffers of a few milliseconds, and the server
@@ -405,6 +410,25 @@ mod tests {
         drop(factory);
         sound.play(&vec![0; WAVE_BYTES]);
         assert!(waves(&mut rx).is_empty());
+    }
+
+    /// Another client on its way in, or turned away, does not touch the
+    /// sound of the one that is logged in.
+    #[test]
+    fn a_client_that_did_not_log_in_leaves_the_sound_alone() {
+        let (sound, factory, mut rx) = sound();
+        let _channel = negotiate(&factory, vec![pcm_format()]);
+        let mut other = Factory::new(
+            Arc::clone(&sound),
+            Peer::new(Arc::new(OutboundBacklog::new())),
+        );
+        let (tx, mut other_rx) = unbounded_channel();
+        other.set_sender(tx);
+        drop(negotiate(&other, vec![pcm_format()]));
+        drop(other);
+        sound.play(&vec![1; WAVE_BYTES]);
+        assert_eq!(waves(&mut rx).len(), 1);
+        assert!(waves(&mut other_rx).is_empty());
     }
 
     #[test]

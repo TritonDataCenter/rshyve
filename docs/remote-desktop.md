@@ -31,7 +31,8 @@ i8042         <--  PS/2 keyboard  <--- VNC, RDP (keys)
 - **The RDP server** (crate `vmm_rdp`, built on IronRDP) serves the
   picture, the sound and the input over TCP, with TLS and one fixed
   account. It sends the picture as RemoteFX Progressive over the
-  graphics pipeline when the client opens it.
+  graphics pipeline when the client opens it. A new login replaces the
+  client before it, once its password is right.
 - **Input** from either server reaches the guest through the xHCI
   tablet (pointer and wheel) and the PS/2 keyboard, which every rshyve
   VM has.
@@ -232,8 +233,8 @@ any client over a slow or distant link, and a Windows guest.
 
 ## Limits
 
-- **One RDP connection and one VNC client at a time.** A second VNC
-  client waits for the first to leave.
+- **One RDP client and one VNC client at a time.** On both, a new
+  client replaces the one before.
 - **No H.264 or other video codec**, so full-screen video costs more
   bandwidth than it would with one.
 - **No NLA.** A wrong password shows in some clients as a generic
