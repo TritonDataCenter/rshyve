@@ -171,6 +171,10 @@ pub struct VirtioViona {
     /// The link status the config reports is down. Outside `inner`, so
     /// a config read during a bounce does not wait on the device lock.
     link_down: AtomicBool,
+
+    /// The last answer of `refused_rings`, for a status query that
+    /// cannot get the device lock.
+    last_refused: Mutex<Vec<u16>>,
 }
 
 /// Device state under the device lock.

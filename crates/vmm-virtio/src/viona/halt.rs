@@ -227,7 +227,33 @@ impl VirtioViona {
     }
 }
 
+/// How long a status query waits for the device lock: 20 ms at most.
+const LOCK_TRIES: u32 = 21;
+const LOCK_POLL: Duration = Duration::from_millis(1);
+
 impl Lifecycle for VirtioViona {
+    fn refused_rings(&self) -> Vec<u16> {
+        // A kick holds the lock for an instant and a hung kernel call
+        // for good, so a dead ring must not come and go with the kicks
+        // of a live one.
+        let inner = (0..LOCK_TRIES).find_map(|try_| {
+            if try_ > 0 {
+                vmm_core::thread::sleep(LOCK_POLL);
+            }
+            self.inner.try_lock().ok()
+        });
+        let mut last =
+            self.last_refused.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = inner {
+            *last = (0u16..)
+                .zip(&inner.ring_state)
+                .filter(|(_, state)| **state == RingState::Error)
+                .map(|(ring, _)| ring)
+                .collect();
+        }
+        last.clone()
+    }
+
     fn type_name(&self) -> &'static str {
         vmm_devices::lifecycle::NET_KIND
     }

@@ -472,7 +472,7 @@ fn end_migration(ctrl: &VmController) {
 }
 
 /// A stream a stop can shut down from another thread.
-trait Shut: Sized + Send + 'static {
+pub(super) trait Shut: Sized + Send + 'static {
     fn try_clone(&self) -> io::Result<Self>;
     fn shutdown(&self, how: Shutdown) -> io::Result<()>;
 }
@@ -499,7 +499,7 @@ impl Shut for UnixStream {
 
 /// Let a stop shut `stream` down. A send or receive blocked on a peer
 /// that went quiet returns at once, and the thread rolls back.
-fn shut_on_stop<S: Shut>(
+pub(super) fn shut_on_stop<S: Shut>(
     run: &RunControl,
     stream: S,
     log: &slog::Logger,
@@ -785,7 +785,7 @@ const AGENT_SOCKET_WAIT: Duration = Duration::from_secs(15);
 
 /// Connect to the agent's socket, waiting for it to appear, and giving
 /// up on a stop.
-fn connect_unix_patient(
+pub(super) fn connect_unix_patient(
     run: &RunControl,
     path: &Path,
     log: &slog::Logger,
@@ -844,7 +844,7 @@ fn dest_hooks(ctrl: &Arc<VmController>) -> vmm_migrate::destination::DestHooks {
 
 /// Bind, take one connection, and give the listener back. Gives up
 /// when `cancelled` says a stop arrived.
-fn accept_one(
+pub(super) fn accept_one(
     listen_addr: &str,
     cancelled: impl Fn() -> bool,
     log: &slog::Logger,
@@ -935,6 +935,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
     let phase_info = ctrl.migrate_status.lock().ok().and_then(|ms| {
         ms.as_ref().and_then(|s| s.lock().ok().map(|s| s.clone()))
     });
+    let refused = ctrl.refused_rings();
 
     match phase_info {
         Some(s) => {
@@ -955,12 +956,17 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
             if let Some(rings) = ctrl.rings_state() {
                 data["migrate_rings"] = rings.into();
             }
+            if !refused.is_empty() {
+                data["rings_refused"] = refused.into();
+            }
             r.data = Some(data);
             r
         }
         None => {
             let mut r = Response::ok();
             r.state = Some(ctrl.state());
+            r.data = (!refused.is_empty())
+                .then(|| serde_json::json!({ "rings_refused": refused }));
             r
         }
     }

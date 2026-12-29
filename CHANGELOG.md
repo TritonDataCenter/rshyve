@@ -25,11 +25,18 @@ feature, or a security fix.
 - The live migration stream is `vmm-migrate-ron/15`. v15 carries an NVMe
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
+- A `stop` on the control socket cancels a `--migrate-listen` import. An
+  import that fails says in its error whether the source keeps the
+  guest, may have committed, or did commit.
 
 ### Fixed
 
 - An NVMe completion entry's status and phase are written in one store.
   A driver could see the phase bit before the status.
+- `status` and `migrate-status` name the NIC rings that the kernel would
+  not start again (`rings_refused`). After a failed migration rolled
+  back, the VM showed `running` with a dead NIC and only the log said
+  so.
 
 ### Security
 

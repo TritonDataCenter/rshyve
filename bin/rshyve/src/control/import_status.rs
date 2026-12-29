@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The control socket of a `--migrate-listen` import, before the VM
-//! controller exists. It answers `status` and `migrate-status` only.
+//! controller exists. It answers what [`BootImport::answer`] does.
 //!
 //! The target agent reports the import as committed to the orchestrator
 //! only on this answer, and the orchestrator makes this host the home of
@@ -20,38 +20,29 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use slog::{info, warn, Logger};
-use vmm_core::unixsock::close_after_write;
-use vmm_migrate::MigrationPhase;
-
 use super::listener::{
     read_request, serve_connections, write_error_response, write_response,
     CLOSE_TIMEOUT, WRITE_TIMEOUT,
 };
 use super::protocol::{Command, Response};
-use super::{ControlError, ControlListener, VmRunState};
-
-const IMPORT_RUNNING: &str =
-    "the migration import runs; only status and migrate-status are served \
-     until the guest starts";
+use super::{BootImport, ControlError, ControlListener};
+use slog::{info, warn, Logger};
+use vmm_core::unixsock::close_after_write;
 
 /// How often the socket path is checked.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
 
-/// Serve the import's phase at `path` until the listener drops.
+/// Serve `import` at `path` until the listener drops.
 ///
 /// The final `zfs recv` of the zone root at the cutover gate replaces
 /// the filesystem that holds `path`, which unlinks the socket while this
 /// process still listens on it. So the path is watched, and bound again
 /// when it no longer names the socket bound last.
-pub fn spawn_import_status<P>(
+pub(crate) fn spawn_import_status(
     path: &Path,
-    phase: P,
+    import: Arc<BootImport>,
     log: Logger,
-) -> std::io::Result<ControlListener>
-where
-    P: Fn() -> MigrationPhase + Send + Sync + 'static,
-{
+) -> std::io::Result<ControlListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -76,13 +67,12 @@ where
             path.display()
         ))
     })?;
-    let phase = Arc::new(phase);
     let shutdown = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&shutdown);
     let at = path.to_path_buf();
     let handle = thread::Builder::new().name("import-status".into()).spawn(
         move || {
-            supervise(&at, &home, (first, first_bound), &stop, &phase, &log)
+            supervise(&at, &home, (first, first_bound), &stop, &import, &log)
         },
     )?;
     Ok(ControlListener::from_parts(
@@ -204,16 +194,14 @@ fn named(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-fn supervise<P>(
+fn supervise(
     path: &Path,
     home: &Path,
     first: (UnixListener, (u64, u64)),
     stop: &AtomicBool,
-    phase: &Arc<P>,
+    import: &Arc<BootImport>,
     log: &Logger,
-) where
-    P: Fn() -> MigrationPhase + Send + Sync + 'static,
-{
+) {
     let (first, first_bound) = first;
     let mut next = Some(first);
     let mut checked = Some(first_bound);
@@ -241,14 +229,14 @@ fn supervise<P>(
         };
         let round = Arc::new(AtomicBool::new(false));
         let serving = Arc::clone(&round);
-        let answer = Arc::clone(phase);
+        let answers = Arc::clone(import);
         let connection_log = log.clone();
         let accept_log = log.clone();
         let accept = thread::Builder::new()
             .name("import-status-accept".into())
             .spawn(move || {
                 serve_connections(listener, &serving, accept_log, move |s| {
-                    if let Err(e) = handle(&s, &*answer) {
+                    if let Err(e) = handle(&s, &answers) {
                         warn!(connection_log, "import status connection error";
                             "error" => %e);
                     }
@@ -271,10 +259,10 @@ fn supervise<P>(
     }
 }
 
-fn handle<P>(stream: &UnixStream, phase: &P) -> Result<(), ControlError>
-where
-    P: Fn() -> MigrationPhase,
-{
+fn handle(
+    stream: &UnixStream,
+    import: &BootImport,
+) -> Result<(), ControlError> {
     // The accept loop already applied the process peer policy.
     let mut reader = BufReader::new(stream);
     let mut request = Vec::with_capacity(256);
@@ -296,7 +284,7 @@ where
             continue;
         }
         let response = match serde_json::from_slice::<Command>(&request) {
-            Ok(cmd) => answer(&cmd, phase()),
+            Ok(cmd) => import.answer(&cmd),
             Err(_) => Response::err("invalid command"),
         };
         let mut out = serde_json::to_vec(&response)?;
@@ -305,85 +293,20 @@ where
     }
 }
 
-/// `import-committed` once the source committed: the guest is here and
-/// waits for its ring disks. Before that, `migrating`.
-fn answer(cmd: &Command, phase: MigrationPhase) -> Response {
-    match cmd {
-        Command::Status | Command::MigrateStatus => {
-            let mut r = Response::ok();
-            r.state = Some(if phase == MigrationPhase::Committed {
-                VmRunState::ImportCommitted
-            } else {
-                VmRunState::Migrating
-            });
-            r.migrate_phase = Some(phase.to_string());
-            r
-        }
-        _ => Response::err(IMPORT_RUNNING),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, Write};
-
-    fn json(r: &Response) -> serde_json::Value {
-        serde_json::to_value(r).expect("response serializes")
-    }
-
-    #[test]
-    fn the_state_is_import_committed_only_after_the_source_commit() {
-        for phase in [
-            MigrationPhase::Sync,
-            MigrationPhase::RamPushPrePause,
-            MigrationPhase::DeviceState,
-            MigrationPhase::Finish,
-        ] {
-            let r = json(&answer(&Command::Status, phase));
-            assert_eq!(r["state"], "migrating", "{phase}");
-        }
-        let r = json(&answer(&Command::Status, MigrationPhase::Committed));
-        assert_eq!(r["success"], true);
-        assert_eq!(r["state"], "import-committed");
-        assert_eq!(r["migrate_phase"], "committed");
-        let r =
-            json(&answer(&Command::MigrateStatus, MigrationPhase::Committed));
-        assert_eq!(r["state"], "import-committed");
-    }
-
-    /// The exact line the target agent reads; its tests hold the same.
-    #[test]
-    fn the_committed_answer_is_this_line() {
-        let r = answer(&Command::Status, MigrationPhase::Committed);
-        assert_eq!(
-            serde_json::to_string(&r).expect("json"),
-            r#"{"success":true,"state":"import-committed","migrate_phase":"committed"}"#
-        );
-    }
-
-    #[test]
-    fn nothing_but_status_runs_during_the_import() {
-        for cmd in [Command::Stop, Command::MigrateResumeSource] {
-            let r = json(&answer(&cmd, MigrationPhase::Committed));
-            assert_eq!(r["success"], false);
-            assert!(r.get("state").is_none());
-        }
-    }
+    use vmm_migrate::MigrationPhase;
 
     #[test]
     fn a_client_reads_the_phase_over_the_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rs.sock");
-        let phase = Arc::new(std::sync::Mutex::new(MigrationPhase::Finish));
-        let read = Arc::clone(&phase);
+        let import = BootImport::new().expect("import");
         let log = Logger::root(slog::Discard, slog::o!());
-        let listener = spawn_import_status(
-            &path,
-            move || *read.lock().expect("phase"),
-            log,
-        )
-        .expect("listener");
+        let listener = spawn_import_status(&path, Arc::clone(&import), log)
+            .expect("listener");
         let ask = || {
             let mut s = UnixStream::connect(&path).expect("connect");
             s.write_all(b"{\"command\":\"status\"}\n").expect("write");
@@ -392,7 +315,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&line).expect("json")
         };
         assert_eq!(ask()["state"], "migrating");
-        *phase.lock().expect("phase") = MigrationPhase::Committed;
+        import.set_phase(MigrationPhase::Committed);
         assert_eq!(ask()["state"], "import-committed");
         // As the final zfs recv of the zone root does.
         std::fs::remove_file(&path).expect("unlink");
@@ -469,7 +392,7 @@ mod tests {
         let log = Logger::root(slog::Discard, slog::o!());
         let refused = spawn_import_status(
             &link.join("rs.sock"),
-            || MigrationPhase::Sync,
+            BootImport::new().expect("import"),
             log,
         );
         assert!(refused.is_err());
