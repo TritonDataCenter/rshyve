@@ -376,6 +376,7 @@ impl RunControl {
             Err(StepFailed::Undone(e)) => Err(ChangeFailed::Step(e)),
             Err(StepFailed::Faulted(e)) => {
                 rollback.disarm();
+                hold.faulted = true;
                 hold.fault = if from == VmRunState::Paused {
                     Fault::Here
                 } else {
@@ -726,11 +727,15 @@ impl RunControl {
         end.map(drop)
     }
 
-    /// Whether this VM is `Faulted` and may release its pause unasked.
+    /// Whether this VM is `Faulted` and may release its pause unasked. So
+    /// is one a stop claimed out of `Faulted`: a stop that fails puts it
+    /// back there.
     pub(super) fn retries_fault(&self) -> bool {
-        self.get() == VmRunState::Faulted
+        let faulted =
+            || matches!(self.get(), VmRunState::Faulted | VmRunState::Stopping);
+        faulted()
             && self.lock_changing_within(STOP_WAIT).is_some_and(|hold| {
-                self.get() == VmRunState::Faulted && hold.fault == Fault::Here
+                faulted() && hold.faulted && hold.fault == Fault::Here
             })
     }
 

@@ -16,7 +16,7 @@ use slog::{error, info, Logger};
 
 use super::reap::CADENCE;
 use super::run_state::{LeaveFailed, RunControl};
-use super::{resume_device_set, VmController};
+use super::{resume_device_set, VmController, VmRunState};
 
 impl VmController {
     fn release_faulted(&self) -> anyhow::Result<()> {
@@ -59,6 +59,11 @@ impl VmController {
                 thread::sleep,
                 &self.log,
             );
+            // One that fails gives the VM back to the retries. One that
+            // works ends the process.
+            while self.run.get() == VmRunState::Stopping {
+                thread::sleep(CADENCE.fast);
+            }
             self.retrying_fault.store(false, Ordering::SeqCst);
             // A VM that faulted anew before the store found a retry
             // running, and started none.
@@ -107,7 +112,6 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::super::run_state::StepFailed;
-    use super::super::VmRunState;
     use super::*;
 
     fn discard() -> Logger {
@@ -150,14 +154,22 @@ mod tests {
     #[test]
     fn a_stop_between_two_tries_ends_them() {
         let run = faulted_by_a_resume();
-        let stop = |_| {
-            run.stop(Duration::ZERO, || Ok::<(), ()>(()), || Ok(()), || Ok(()))
-                .expect("stop");
+        let (sleeps, tries) = (Cell::new(0), Cell::new(0));
+        let sleep = |_| {
+            sleeps.set(sleeps.get() + 1);
+            if sleeps.get() == 2 {
+                let ok = || Ok::<(), ()>(());
+                run.stop(Duration::ZERO, ok, ok, ok).expect("stop");
+            }
         };
-        let release = || -> Result<(), &str> { panic!("released") };
+        let release = || {
+            tries.set(tries.get() + 1);
+            Err::<(), _>("EBUSY")
+        };
 
-        retry(&run, release, stop, &discard());
+        retry(&run, release, sleep, &discard());
 
+        assert_eq!(tries.get(), 1);
         assert_eq!(run.get(), VmRunState::Stopping);
     }
 }
