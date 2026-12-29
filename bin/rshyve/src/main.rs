@@ -208,6 +208,7 @@ fn run_migration_destination(
     let attach_gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gave_up = Arc::clone(&attach_gave_up);
     let (pause_vm, resume_vm) = vmm_migrate::hdl_pause_hooks(machine.hdl());
+    let resume_vm = control::watch_import_resume(resume_vm, log.clone());
     let hooks = vmm_migrate::destination::DestHooks {
         restore: Box::new(move |bdf, state| {
             let device = by_bdf
