@@ -26,8 +26,8 @@ feature, or a security fix.
   controller's shadow doorbell pages, and a VM with an NVMe disk moves
   only on v15, in either direction. A VM without one still moves on v14.
 - A writable virtio-fs share warns at startup when the VMM does not run
-  as root. illumos then refuses the guest each write to a file that
-  exists.
+  as root. illumos then refuses the guest when it opens a file that
+  exists for writing.
 
 ### Fixed
 

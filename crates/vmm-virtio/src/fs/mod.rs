@@ -164,8 +164,8 @@ impl VirtioFs {
         }
         if !opts.read_only && passthrough::may_lack_write_privilege() {
             slog::warn!(log, "virtio-fs: this VMM does not run as root, so the \
-                guest may be refused each write to a file that exists; run it \
-                as root or export the share with ro";
+                guest may be refused when it opens an existing file for \
+                writing; run it as root or export the share with ro";
                 "path" => %opts.path.display());
         }
         let pt = Passthrough::new(&opts.path, opts.read_only).map_err(|e| {

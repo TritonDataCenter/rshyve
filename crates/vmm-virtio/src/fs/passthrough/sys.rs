@@ -18,8 +18,8 @@ use super::{errno, last_os, FileType, PtError, PtResult};
 /// Whether an open for writing can fail on a writable share for want of
 /// privilege, by [`reopen_fd`]'s rule.
 ///
-/// Only a hint for the log. illumos can give the privilege to a process
-/// that is not root, and only an open tells.
+/// Only a hint for the log. illumos checks `proc_owner`, which a process
+/// that is not root can have and root can lack, and only an open tells.
 pub fn may_lack_write_privilege() -> bool {
     // SAFETY: geteuid takes no argument and cannot fail.
     cfg!(target_os = "illumos") && unsafe { libc::geteuid() } != 0
