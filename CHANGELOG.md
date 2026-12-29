@@ -33,8 +33,9 @@ feature, or a security fix.
 - A virtio-blk disk closes its backing store at VM stop and at unplug. A
   zvol gets its write cache setting back, and `zfs destroy` of a
   detached disk no longer fails with EBUSY. A zvol whose cache an earlier
-  version left on keeps it on until the host reboots. An NVMe disk on a
-  zvol can still leave it on at VM stop.
+  version left on keeps it on until the host reboots, and one whose last
+  flush takes longer than 5 seconds at VM stop can keep it on too. An NVMe
+  disk on a zvol can still leave it on at VM stop.
 
 ### Security
 
