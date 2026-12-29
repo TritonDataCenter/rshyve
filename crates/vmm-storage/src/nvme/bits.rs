@@ -457,7 +457,9 @@ pub struct NsHints {
     /// The size up to which the store writes an aligned block whole or
     /// not at all, a power loss included. `None` when the store does not
     /// promise one: a guest that trusts this drops its own protection
-    /// against torn writes, so a block size alone must not set it.
+    /// against torn writes, so a block size alone must not set it. NVMe
+    /// takes one logical block for atomic whatever this says, so a store
+    /// that tears a logical block cannot be served at that size.
     pub atomic_bytes: Option<u32>,
     /// The optimal write size.
     pub optimal_write_bytes: u32,
