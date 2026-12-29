@@ -29,4 +29,7 @@ usdt = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
 tempfile = "3"
+ironrdp-connector.workspace = true
 ironrdp-core.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-tokio.workspace = true

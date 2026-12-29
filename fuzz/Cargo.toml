@@ -14,9 +14,9 @@ cargo-fuzz = true
 members = ["."]
 
 [dependencies]
-ironrdp-acceptor = "0.10"
-ironrdp-pdu = "0.9"
-ironrdp-tokio = "0.10"
+ironrdp-acceptor = "0.14"
+ironrdp-pdu = "0.12"
+ironrdp-tokio = "0.14"
 libfuzzer-sys = "0.4"
 ron = "0.8"
 slog = "2.7"
@@ -61,8 +61,3 @@ path = "fuzz_targets/rdp_prelogin.rs"
 test = false
 doc = false
 bench = false
-
-# The same IronRDP fixes the main workspace carries.
-[patch.crates-io]
-ironrdp-async = { path = "../third_party/ironrdp-async" }
-ironrdp-svc = { path = "../third_party/ironrdp-svc" }

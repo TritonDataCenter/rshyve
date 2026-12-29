@@ -35,9 +35,6 @@ members = [
 # `cargo build --workspace` off the Linux toolchain.
 exclude = [
     "fuzz",
-    "third_party/ironrdp-async",
-    "third_party/ironrdp-dvc",
-    "third_party/ironrdp-svc",
     "tools/fhrun-init",
     "tools/virtiofs-test",
 ]
@@ -146,20 +143,24 @@ flate2 = "1"
 # RDP server for remote displays. `helper` loads the TLS certificate and
 # key; async-trait and bytes appear in its handler traits.
 # `nscodec` is the only codec the macOS Windows App client offers.
-ironrdp-server = { version = "0.13", features = ["helper", "nscodec", "egfx"] }
+ironrdp-server = { version = "0.15", features = ["helper", "nscodec", "egfx"] }
 # The codec capability types the server advertises.
-ironrdp-pdu = "0.9"
+ironrdp-pdu = "0.12"
 # The RemoteFX Progressive tile encoder and its decoder, for EGFX.
-ironrdp-graphics = "0.9"
+ironrdp-graphics = "0.12"
 # EGFX: its pipeline server, and the DVC and SVC framing its output needs.
-ironrdp-egfx = "0.3"
-ironrdp-dvc = "0.8"
-ironrdp-svc = "0.8"
-ironrdp-core = "0.2"
+ironrdp-egfx = "0.6"
+ironrdp-dvc = "0.11"
+ironrdp-svc = "0.11"
+ironrdp-core = "0.3"
 # The audio formats the rdpsnd channel offers.
-ironrdp-rdpsnd = "0.9"
+ironrdp-rdpsnd = "0.12"
 # The monitor layout type in RdpServerDisplay::request_layout.
-ironrdp-displaycontrol = "0.8"
+ironrdp-displaycontrol = "0.12"
+# IronRDP's client side, which vmm_rdp's tests log in with.
+ironrdp-connector = "0.14"
+ironrdp-tokio = "0.14"
+ironrdp-tls = { version = "0.3", features = ["rustls-aws-lc-rs"] }
 async-trait = "0.1"
 # IronRDP logs through tracing; vmm_rdp forwards it to slog.
 tracing = "0.1"
@@ -171,9 +172,3 @@ erased-serde = "0.4"
 # byte buffer. A `Copy` bound cannot: it admits a type with padding, and
 # a type whose bit patterns are not all valid.
 zerocopy = { version = "0.8", features = ["derive"] }
-
-# Local fixes to IronRDP; see THIRD_PARTY.md for each one and when to drop it.
-[patch.crates-io]
-ironrdp-async = { path = "third_party/ironrdp-async" }
-ironrdp-dvc = { path = "third_party/ironrdp-dvc" }
-ironrdp-svc = { path = "third_party/ironrdp-svc" }

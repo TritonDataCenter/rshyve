@@ -11,12 +11,16 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ironrdp_dvc::DvcMessageBatch;
+use ironrdp_server::ServerEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::sync::Semaphore;
 
 use crate::Listen;
 
@@ -238,6 +242,15 @@ mod probes {
 pub(crate) struct OutboundBacklog {
     frames: AtomicU64,
     audio: AtomicU64,
+    /// The EGFX batches handed to the server loop that it may not have
+    /// written yet: the frame bytes counted for each, and what says that
+    /// it was written. The loop drops a batch whose receiver is gone.
+    batches: Mutex<Vec<(usize, oneshot::Receiver<()>)>>,
+    /// One permit for each KiB of the frames IronRDP holds. It keeps a
+    /// batch taken back until it next writes, so `frames` alone would let
+    /// a client that reads nothing, and advertises again and again, have
+    /// one cap of frames kept for each time.
+    permits: Arc<Semaphore>,
 }
 
 /// The EGFX frame and audio bytes a client may leave unread before more
@@ -250,7 +263,66 @@ impl OutboundBacklog {
         Self {
             frames: AtomicU64::new(0),
             audio: AtomicU64::new(0),
+            batches: Mutex::default(),
+            permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         }
+    }
+
+    /// The event that writes `messages` on the EGFX channel, `frame` bytes
+    /// of which were [`queued`](Self::queued), unless
+    /// [`withdraw`](Self::withdraw) comes before the write.
+    pub(crate) fn batch(
+        &self,
+        channel: u32,
+        messages: Vec<ironrdp_svc::SvcMessage>,
+        frame: usize,
+    ) -> anyhow::Result<ServerEvent> {
+        let batch = DvcMessageBatch::try_new(channel, messages)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let kib = u32::try_from(frame.div_ceil(1024)).unwrap_or(u32::MAX);
+        let permit =
+            Arc::clone(&self.permits).try_acquire_many_owned(kib.max(1))?;
+        let (completion, written) = oneshot::channel();
+        let mut batches = self.batches();
+        batches.retain_mut(|batch| self.waits(batch));
+        batches.push((frame, written));
+        Ok(ServerEvent::DynamicChannelWithCompletion {
+            batch,
+            completion,
+            permit,
+            is_current: Box::new(|| true),
+        })
+    }
+
+    /// Take back every batch the server loop has not begun to write.
+    pub(crate) fn withdraw(&self) {
+        for mut batch in std::mem::take(&mut *self.batches()) {
+            if self.waits(&mut batch) {
+                sub(&self.frames, batch.0);
+            }
+        }
+    }
+
+    /// Whether a batch is still to be written. One the loop dropped comes
+    /// off the count here, as the bridge never sees it.
+    fn waits(
+        &self,
+        (frame, written): &mut (usize, oneshot::Receiver<()>),
+    ) -> bool {
+        match written.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Closed) => {
+                sub(&self.frames, *frame);
+                false
+            }
+            Ok(()) => false,
+        }
+    }
+
+    fn batches(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<(usize, oneshot::Receiver<()>)>> {
+        self.batches.lock().expect("rdp: batches lock")
     }
 
     /// Counts frame bytes handed to the server loop.
@@ -277,10 +349,17 @@ impl OutboundBacklog {
             .saturating_add(self.audio.load(Ordering::Acquire))
     }
 
+    /// The bytes of the frames IronRDP holds, those taken back included.
+    fn held(&self) -> u64 {
+        let kib = Semaphore::MAX_PERMITS - self.permits.available_permits();
+        u64::try_from(kib).unwrap_or(u64::MAX).saturating_mul(1024)
+    }
+
     /// Whether the client has more than [`OUTPUT_BACKLOG_CAP`] of frames
-    /// unread.
+    /// unread, or twice that is kept for it with the ones taken back.
     pub(crate) fn over_cap(&self) -> bool {
         self.frames.load(Ordering::Acquire) > OUTPUT_BACKLOG_CAP
+            || self.held() > 2 * OUTPUT_BACKLOG_CAP
     }
 
     /// Whether audio is to be dropped: frames or audio over the cap.

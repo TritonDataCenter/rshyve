@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use ironrdp_server::{
+    KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler,
+};
 use vmm_devices::display::DisplaySource;
 use vmm_devices::input::scale_to_tablet;
 use vmm_devices::InputBroker;
@@ -70,7 +72,14 @@ impl Input {
         );
     }
 
-    fn button(&mut self, bit: u8, down: bool) {
+    fn button(&mut self, button: MouseButton, down: bool) {
+        let bit = match button {
+            MouseButton::Left => LEFT,
+            MouseButton::Middle => MIDDLE,
+            MouseButton::Right => RIGHT,
+            // The tablet has no side buttons.
+            _ => return,
+        };
         if down {
             self.buttons |= bit;
         } else {
@@ -83,10 +92,12 @@ impl Input {
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
         match event {
-            KeyboardEvent::Pressed { code, extended } => {
+            // Pause's E1 prefix goes unsaid, as the sink has no way to
+            // send it.
+            KeyboardEvent::Pressed { code, extended, .. } => {
                 self.input.scancode_event(true, code, extended);
             }
-            KeyboardEvent::Released { code, extended } => {
+            KeyboardEvent::Released { code, extended, .. } => {
                 self.input.scancode_event(false, code, extended);
             }
             // A client sends Unicode for keys it has no scan code for,
@@ -111,12 +122,20 @@ impl RdpServerInputHandler for Input {
                 (self.x, self.y) = (x, y);
                 self.pointer(0);
             }
-            MouseEvent::LeftPressed => self.button(LEFT, true),
-            MouseEvent::LeftReleased => self.button(LEFT, false),
-            MouseEvent::MiddlePressed => self.button(MIDDLE, true),
-            MouseEvent::MiddleReleased => self.button(MIDDLE, false),
-            MouseEvent::RightPressed => self.button(RIGHT, true),
-            MouseEvent::RightReleased => self.button(RIGHT, false),
+            MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                (self.x, self.y) = (x, y);
+                self.button(button, pressed);
+            }
+            // A client that sends relative motion clicks where the last
+            // absolute position was.
+            MouseEvent::ButtonRel {
+                button, pressed, ..
+            } => self.button(button, pressed),
             MouseEvent::VerticalScroll { value } => {
                 // A notch is 120. A trackpad sends less at a time, so
                 // amounts add up and each whole notch is one step.
@@ -132,14 +151,8 @@ impl RdpServerInputHandler for Input {
                     self.pointer(0);
                 }
             }
-            // The tablet has no side buttons, no horizontal wheel and no
-            // relative motion.
-            MouseEvent::Button4Pressed
-            | MouseEvent::Button4Released
-            | MouseEvent::Button5Pressed
-            | MouseEvent::Button5Released
-            | MouseEvent::Scroll { .. }
-            | MouseEvent::RelMove { .. } => {}
+            // The tablet has no horizontal wheel and no relative motion.
+            _ => {}
         }
     }
 }
@@ -205,10 +218,12 @@ mod tests {
         input.keyboard(KeyboardEvent::Pressed {
             code: 0x1e,
             extended: false,
+            extended1: false,
         });
         input.keyboard(KeyboardEvent::Released {
             code: 0x4d,
             extended: true,
+            extended1: false,
         });
         assert_eq!(
             *rec.scancodes.lock().unwrap(),
@@ -222,10 +237,18 @@ mod tests {
     fn the_mouse_drives_the_tablet() {
         let (rec, mut input) = input();
         input.mouse(MouseEvent::Move { x: 1024, y: 384 });
-        input.mouse(MouseEvent::LeftPressed);
-        input.mouse(MouseEvent::RightPressed);
-        input.mouse(MouseEvent::LeftReleased);
-        input.mouse(MouseEvent::MiddlePressed);
+        let mut click = |button, pressed| {
+            input.mouse(MouseEvent::Button {
+                x: 1024,
+                y: 384,
+                button,
+                pressed,
+            });
+        };
+        click(MouseButton::Left, true);
+        click(MouseButton::Right, true);
+        click(MouseButton::Left, false);
+        click(MouseButton::Middle, true);
         assert_eq!(
             *rec.pointer.lock().unwrap(),
             [
@@ -236,6 +259,22 @@ mod tests {
                 (0b110, 0x7FFF, 0x3FFF),
             ]
         );
+    }
+
+    /// A click carries its own position, which is where it lands even
+    /// when no move came first. A side button has no place on the tablet.
+    #[test]
+    fn a_click_lands_where_it_says() {
+        let (rec, mut input) = input();
+        for button in [MouseButton::Left, MouseButton::X1] {
+            input.mouse(MouseEvent::Button {
+                x: 1024,
+                y: 0,
+                button,
+                pressed: true,
+            });
+        }
+        assert_eq!(*rec.pointer.lock().unwrap(), [(0b001, 0x7FFF, 0)]);
     }
 
     /// A wheel step is a press and release of the wheel button, as VNC
