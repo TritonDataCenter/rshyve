@@ -246,8 +246,10 @@ pub(crate) struct OutboundBacklog {
     /// written yet: the frame bytes counted for each, and what says that
     /// it was written. The loop drops a batch whose receiver is gone.
     batches: Mutex<Vec<(usize, oneshot::Receiver<()>)>>,
-    /// IronRDP wants a permit with each batch. The cap on `frames` is what
-    /// holds them back here.
+    /// One permit for each KiB of the frames IronRDP holds. It keeps a
+    /// batch taken back until it next writes, so `frames` alone would let
+    /// a client that reads nothing, and advertises again and again, have
+    /// one cap of frames kept for each time.
     permits: Arc<Semaphore>,
 }
 
@@ -277,7 +279,9 @@ impl OutboundBacklog {
     ) -> anyhow::Result<ServerEvent> {
         let batch = DvcMessageBatch::try_new(channel, messages)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let permit = Arc::clone(&self.permits).try_acquire_owned()?;
+        let kib = u32::try_from(frame.div_ceil(1024)).unwrap_or(u32::MAX);
+        let permit =
+            Arc::clone(&self.permits).try_acquire_many_owned(kib.max(1))?;
         let (completion, written) = oneshot::channel();
         let mut batches = self.batches();
         batches.retain_mut(|batch| self.waits(batch));
@@ -345,10 +349,17 @@ impl OutboundBacklog {
             .saturating_add(self.audio.load(Ordering::Acquire))
     }
 
+    /// The bytes of the frames IronRDP holds, those taken back included.
+    fn held(&self) -> u64 {
+        let kib = Semaphore::MAX_PERMITS - self.permits.available_permits();
+        u64::try_from(kib).unwrap_or(u64::MAX).saturating_mul(1024)
+    }
+
     /// Whether the client has more than [`OUTPUT_BACKLOG_CAP`] of frames
-    /// unread.
+    /// unread, or twice that is kept for it with the ones taken back.
     pub(crate) fn over_cap(&self) -> bool {
         self.frames.load(Ordering::Acquire) > OUTPUT_BACKLOG_CAP
+            || self.held() > 2 * OUTPUT_BACKLOG_CAP
     }
 
     /// Whether audio is to be dropped: frames or audio over the cap.

@@ -113,8 +113,6 @@ pub(crate) struct Updates {
     /// Whether the client needs the whole display: a new connection, or
     /// the first update after a Resize.
     whole: bool,
-    /// Whether EGFX carried the display when last asked.
-    egfx_had_it: bool,
     /// The pointer serial the client was last sent. A client starts
     /// with its own pointer, which is what serial 0 is.
     pointer_serial: u64,
@@ -142,7 +140,6 @@ impl Updates {
             fallback: FRAME_INTERVAL,
             size,
             whole: true,
-            egfx_had_it: false,
             pointer_serial: 0,
             max_pointer,
             pending: VecDeque::new(),
@@ -158,10 +155,9 @@ impl Updates {
         // EGFX's worker sends the frames: encoding one here would stall
         // this loop, which also sends the audio.
         if self.egfx.as_ref().is_some_and(|e| e.active()) {
-            self.egfx_had_it = true;
             return None;
         }
-        if std::mem::take(&mut self.egfx_had_it) {
+        if self.egfx.as_ref().is_some_and(|e| e.take_carried()) {
             // Neither the client nor IronRDP has a bitmap of what EGFX
             // drew. A Resize starts both over.
             self.size = (0, 0);
