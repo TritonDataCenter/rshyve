@@ -118,6 +118,10 @@ fn a_ring_the_kernel_will_not_start_again_is_named_until_a_reset() {
         std::thread::sleep(std::time::Duration::from_millis(2));
         drop(inner);
         assert_eq!(asked.join().expect("status"), [0, 1]);
+        // As a hung kernel call does.
+        let _inner = device.inner.lock().expect("viona lock");
+        let asked = s.spawn(|| vmm_devices::Lifecycle::refused_rings(&device));
+        assert_eq!(asked.join().expect("status"), [0, 1]);
     });
     VirtioDevice::reset(&device);
     assert_eq!(vmm_devices::Lifecycle::refused_rings(&device), [0u16; 0]);

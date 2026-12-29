@@ -238,14 +238,10 @@ fn run_migration_destination(
                     return Err(format!("{}: {e}", dev.type_name()));
                 }
             }
-            // The devices run next.
-            for_gave_up.not_stopped()
+            Ok(())
         }),
-        resume: Box::new(move || {
-            for dev in &for_resume {
-                dev.resume();
-            }
-        }),
+        // They start with the VM, in `resume_vm`.
+        resume: Box::new(|| {}),
         hyperv: Box::new(move |state| match hyperv.as_ref() {
             Some(hyperv) => {
                 hyperv.import_state(state);
@@ -257,7 +253,10 @@ fn run_migration_destination(
             None => false,
         }),
         pause_vm,
-        resume_vm: import.resume_vm(resume_vm),
+        resume_vm: import.resume_vm(
+            move || for_resume.iter().for_each(|dev| dev.resume()),
+            resume_vm,
+        ),
         gate: import.gate(),
     };
 

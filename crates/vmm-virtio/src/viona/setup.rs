@@ -105,6 +105,7 @@ impl VirtioViona {
             _member: member,
             interrupt: Arc::new(IntrSlot::new()),
             link_down: AtomicBool::new(false),
+            last_refused: Mutex::default(),
         })
     }
 

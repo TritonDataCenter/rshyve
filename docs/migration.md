@@ -646,8 +646,9 @@ cancels the import, and the source keeps the guest. If the source had
 its go from a [gate](migration-gate.md), it stays paused until
 `migrate-resume-source`. After the ready the source may have committed,
 so the handover runs on, but the guest does not start here and the source
-is not told that it did. A source that committed then stays paused. A
-stop that comes once the handover is done ends the guest.
+is not told that it did. A source that committed then stays paused. Once
+the guest is released here the source is told so, and `stop` is refused
+until the guest has started. A stop after that ends the guest.
 
 A source that committed and never heard the destination start stays
 paused in `migrating`. Once you are sure that the destination did not

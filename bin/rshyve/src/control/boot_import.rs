@@ -44,6 +44,9 @@ pub(crate) struct BootImport {
     attach_gave_up: AtomicBool,
     /// The import failed, so the process is about to exit.
     failed: AtomicBool,
+    /// The pause is released, and the source is told next. Written under
+    /// the run state's lock, which a stop takes too.
+    released: AtomicBool,
 }
 
 /// The migration's view of [`BootImport`].
@@ -84,6 +87,7 @@ impl BootImport {
             status: Arc::default(),
             attach_gave_up: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         }))
     }
 
@@ -91,22 +95,33 @@ impl BootImport {
         Box::new(ImportGate(Arc::clone(self)))
     }
 
-    /// `resume`, refused once a stop owns the VM.
+    /// `devices`, then `resume`, refused once a stop owns the VM.
     ///
     /// The destination tells the source that the guest runs only after
-    /// this. Refused, the source stays paused and can take it back.
-    pub(crate) fn resume_vm(self: &Arc<Self>, resume: VmPauseFn) -> VmPauseFn {
+    /// this. Refused, the source stays paused and can take it back. The
+    /// devices start under the same lock as the VM, because one that ran
+    /// for a guest the source gets back would submit its queued requests
+    /// here too.
+    pub(crate) fn resume_vm(
+        self: &Arc<Self>,
+        devices: impl Fn() + Send + 'static,
+        resume: VmPauseFn,
+    ) -> VmPauseFn {
         let import = Arc::clone(self);
         Box::new(move || {
-            import.run.release_migration(&resume, || true).map_err(|e| {
+            let release = || {
+                devices();
+                resume()?;
+                import.released.store(true, Ordering::Release);
+                Ok(())
+            };
+            import.run.release_migration(release, || true).map_err(|e| {
                 e.unwrap_or_else(|| io::Error::other(STOP_OWNS_VM))
             })
         })
     }
 
-    /// Refuse the next step once a stop owns the VM. A device that runs
-    /// would submit what the guest left queued, and the source may still
-    /// get the guest back.
+    /// Refuse the next disk once a stop owns the VM.
     pub(crate) fn not_stopped(&self) -> Result<(), String> {
         if self.run.get() == VmRunState::Stopping {
             return Err(STOP_OWNS_VM.to_string());
@@ -247,10 +262,13 @@ impl BootImport {
     /// Before this VM said it was ready, a stop cancels the import and
     /// the source keeps the guest. After that the source may have
     /// committed, so the handover finishes first and the guest does not
-    /// start.
+    /// start. Once the pause is released the source is told that the
+    /// guest runs here, and a stop would lose it: that one is refused
+    /// until the guest has started.
     fn stop(&self) -> Response {
         let running = |state| {
             matches!(state, VmRunState::Migrating | VmRunState::Stopping)
+                && !self.released.load(Ordering::Acquire)
         };
         match self
             .run
@@ -356,14 +374,19 @@ mod tests {
         assert!(import.gate().commit().is_err());
     }
 
-    /// A stand-in for the kernel's resume, and whether it ran.
+    /// Stand-ins for the devices and the kernel's resume, and whether
+    /// they ran.
     fn resume_vm(import: &Arc<BootImport>) -> (VmPauseFn, Arc<AtomicBool>) {
         let ran = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&ran);
-        let hook = import.resume_vm(Box::new(move || {
-            seen.store(true, Ordering::Release);
-            Ok(())
-        }));
+        let devices = Arc::clone(&ran);
+        let hook = import.resume_vm(
+            move || devices.store(true, Ordering::Release),
+            Box::new(move || {
+                assert!(seen.load(Ordering::Acquire), "the devices run first");
+                Ok(())
+            }),
+        );
         (hook, ran)
     }
 
@@ -401,16 +424,17 @@ mod tests {
         assert_eq!(state(&import), VmRunState::ImportFailed);
     }
 
-    /// The source is gone by then, so the stop ends the guest.
+    /// The source hears next that the guest runs here, and lets go.
     #[test]
-    fn a_stop_after_the_resume_keeps_the_guest_from_starting() {
+    fn a_stop_after_the_resume_waits_for_the_guest_to_start() {
         let import = import();
         let (resume, _) = resume_vm(&import);
         import.gate().commit().expect("commit");
         resume().expect("nothing stopped it");
-        assert!(import.answer(&Command::Stop).success);
-        let error = import.end(Ok(())).expect_err("stopped").to_string();
-        assert!(error.contains("a stop arrived"), "{error}");
+        let refused = import.answer(&Command::Stop);
+        assert!(!refused.success);
+        assert!(refused.error.expect("why").contains("retry"));
+        import.end(Ok(())).expect("the guest starts");
     }
 
     /// The agent reads anything else as an import that has not landed.

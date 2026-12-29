@@ -242,14 +242,16 @@ impl Lifecycle for VirtioViona {
             }
             self.inner.try_lock().ok()
         });
-        let Some(inner) = inner else {
-            return Vec::new();
-        };
-        (0u16..)
-            .zip(&inner.ring_state)
-            .filter(|(_, state)| **state == RingState::Error)
-            .map(|(ring, _)| ring)
-            .collect()
+        let mut last =
+            self.last_refused.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inner) = inner {
+            *last = (0u16..)
+                .zip(&inner.ring_state)
+                .filter(|(_, state)| **state == RingState::Error)
+                .map(|(ring, _)| ring)
+                .collect();
+        }
+        last.clone()
     }
 
     fn type_name(&self) -> &'static str {
