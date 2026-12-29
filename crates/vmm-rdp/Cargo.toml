@@ -28,5 +28,6 @@ tracing.workspace = true
 usdt = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
+vmm_devices_testsupport.workspace = true
 tempfile = "3"
 ironrdp-core.workspace = true

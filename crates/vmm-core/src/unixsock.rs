@@ -708,7 +708,8 @@ mod tests {
 
     #[test]
     fn socket_is_mode_0600_after_bind() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
 
         let _listener = bind_restricted(&path, SocketPolicy::default())
@@ -724,7 +725,8 @@ mod tests {
 
     #[test]
     fn parent_dir_created_with_dir_mode() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let parent = temp.path().join("private");
         let path = parent.join("control.sock");
 
@@ -770,7 +772,8 @@ mod tests {
     /// directory stays ours, searchable so that identity can connect.
     #[test]
     fn an_owner_takes_the_socket_and_can_reach_it() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let parent = temp.path().join("private");
         let path = parent.join("control.sock");
         let owner = test_owner();
@@ -793,7 +796,8 @@ mod tests {
     /// the binding identity.
     #[test]
     fn an_untrusted_path_keeps_the_binding_identity() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
 
         let _listener = bind_owned(
@@ -820,7 +824,8 @@ mod tests {
 
     #[test]
     fn an_owner_needs_the_directories_above_to_exist() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("a").join("b").join("control.sock");
         bind_owned(
             &path,
@@ -841,7 +846,8 @@ mod tests {
     /// canonical path that was checked.
     #[test]
     fn a_trusted_path_is_used_in_its_canonical_form() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let target = temp.path().join("target");
         fs::create_dir(&target).expect("create the target");
         let link = temp.path().join("link");
@@ -866,7 +872,8 @@ mod tests {
     /// binary that never drops changes nothing it did not create.
     #[test]
     fn no_owner_keeps_the_binding_identity() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
 
         let _listener =
@@ -880,7 +887,8 @@ mod tests {
 
     #[test]
     fn bind_removes_stale_socket() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
         let stale = UnixListener::bind(&path).expect("bind stale socket");
         drop(stale);
@@ -898,7 +906,8 @@ mod tests {
     /// the file it names.
     #[test]
     fn bind_does_not_remove_a_file_that_is_not_a_socket() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
         fs::write(&path, b"keep me").expect("write a regular file");
 
@@ -916,7 +925,8 @@ mod tests {
     /// link is not removed.
     #[test]
     fn bind_does_not_remove_a_symlink_to_a_socket() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let target = temp.path().join("real.sock");
         let path = temp.path().join("control.sock");
         let _stale = UnixListener::bind(&target).expect("bind the target");
@@ -935,7 +945,8 @@ mod tests {
     /// A second VM that names a running VM's socket must not take it.
     #[test]
     fn bind_does_not_remove_a_socket_another_listener_serves() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
         let live = UnixListener::bind(&path).expect("bind the live socket");
 
@@ -953,7 +964,8 @@ mod tests {
 
     #[test]
     fn bind_fails_when_mode_verification_fails() {
-        let temp = tempfile::tempdir().expect("create temporary directory");
+        let temp = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("create temporary directory");
         let path = temp.path().join("control.sock");
         let _listener = UnixListener::bind(&path).expect("bind test socket");
         fs::set_permissions(&path, Permissions::from_mode(0o666))

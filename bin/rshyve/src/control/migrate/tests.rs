@@ -489,7 +489,8 @@ fn fill_backlog(path: &Path) -> Option<Vec<UnixStream>> {
 #[test]
 fn a_source_stopped_while_it_connects_lets_go() {
     use std::sync::mpsc::{self, RecvTimeoutError};
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+        .expect("tempdir");
     let path = dir.path().join("full.sock");
     let _listener = short_listener(&path);
     let held = fill_backlog(&path);

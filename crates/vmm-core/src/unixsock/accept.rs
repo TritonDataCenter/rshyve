@@ -149,7 +149,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!(
+            Self(vmm_devices_testsupport::socket_root().join(format!(
                 "vmm-accept-{tag}-{}-{id}.sock",
                 std::process::id(),
             )))

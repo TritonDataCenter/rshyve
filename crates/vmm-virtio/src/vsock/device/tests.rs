@@ -154,7 +154,7 @@ fn test_logger() -> slog::Logger {
 pub(super) fn test_vsock(physmap: Arc<PhysMap>) -> (PathBuf, VirtioVsock) {
     static SEQ: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = vmm_devices_testsupport::socket_root().join(format!(
         "rshyve-vsock-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)

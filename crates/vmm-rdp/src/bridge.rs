@@ -453,7 +453,8 @@ mod tests {
         rt: &tokio::runtime::Runtime,
         backlog: Arc<OutboundBacklog>,
     ) -> (tempfile::TempDir, UnixStream, DuplexStream, Closer) {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("a temp dir");
         let listener =
             Listener::bind(&Listen::Unix(dir.path().join("s"))).expect("bind");
         let client =
@@ -499,7 +500,8 @@ mod tests {
     #[test]
     fn a_client_that_overspends_before_login_is_cut_off() {
         let rt = runtime();
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = tempfile::tempdir_in(vmm_devices_testsupport::socket_root())
+            .expect("a temp dir");
         let listener =
             Listener::bind(&Listen::Unix(dir.path().join("s"))).expect("bind");
         let mut client =

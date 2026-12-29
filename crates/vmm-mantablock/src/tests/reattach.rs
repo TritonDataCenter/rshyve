@@ -48,7 +48,8 @@ fn lab(tune: impl FnOnce(&mut Config)) -> Lab {
 }
 
 fn lab_n(queues: u16, tune: impl FnOnce(&mut Config)) -> Lab {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let path: PathBuf = dir.path().join("engine.sock");
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();

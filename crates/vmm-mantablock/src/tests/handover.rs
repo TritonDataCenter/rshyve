@@ -174,7 +174,8 @@ fn a_shape_reads_back_as_written_and_refuses_anything_else() {
 
 #[test]
 fn a_deferred_disk_fails_a_request_and_says_it_is_detached() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, calls) = deferred(dir.path());
     assert!(!h.is_attached());
     assert_eq!(h.waivable(), None);
@@ -184,7 +185,8 @@ fn a_deferred_disk_fails_a_request_and_says_it_is_detached() {
 
 #[test]
 fn a_destination_attaches_once_the_engine_opens_the_socket() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, calls) = deferred(dir.path());
     let engine = serve_once(
         dir.path().join("engine.sock"),
@@ -215,7 +217,8 @@ fn a_destination_attaches_once_the_engine_opens_the_socket() {
 
 #[test]
 fn an_engine_without_migrate_v1_is_refused_unless_allowed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, _calls) = deferred(dir.path());
     let path = dir.path().join("engine.sock");
     let engine = serve_once(path.clone(), Duration::ZERO, 0, grant());
@@ -235,7 +238,8 @@ fn an_engine_without_migrate_v1_is_refused_unless_allowed() {
 
 #[test]
 fn a_grant_of_another_shape_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, _calls) = deferred(dir.path());
     // Smaller buffer slots: the guest was told another optimal write.
     let small = AttachOk {
@@ -256,7 +260,8 @@ fn a_grant_of_another_shape_is_refused() {
 
 #[test]
 fn no_engine_by_the_deadline_fails_the_attach() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, _calls) = deferred(dir.path());
     let t = Instant::now();
     let why = h
@@ -271,7 +276,8 @@ fn no_engine_by_the_deadline_fails_the_attach() {
 
 #[test]
 fn a_halt_ends_an_attach_that_waits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let (h, _calls) = deferred(dir.path());
     let waiting = Arc::clone(&h);
     let t = thread::spawn(move || waiting.attach(&within(30, false)));
@@ -283,7 +289,8 @@ fn a_halt_ends_an_attach_that_waits() {
 
 #[test]
 fn a_source_detaches_after_the_commit_and_attaches_again() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let path = dir.path().join("engine.sock");
     let (h, calls) = deferred(dir.path());
     let first = serve_once(path.clone(), Duration::ZERO, MIGRATE_V1, grant());
@@ -337,7 +344,8 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 
 #[test]
 fn a_reattach_after_an_engine_restart_refreshes_migrate_v1() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        tempfile::tempdir_in(vmm_devices_testsupport::socket_root()).unwrap();
     let path = dir.path().join("engine.sock");
     let mut cfg = config(path.clone());
     cfg.reattach = Duration::from_secs(5);

@@ -462,7 +462,7 @@ mod tests {
         static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
         let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
-        let temp_dir = std::env::temp_dir().join(format!(
+        let temp_dir = vmm_devices_testsupport::socket_root().join(format!(
             "vmm-control-concurrency-{}-{id}",
             std::process::id(),
         ));
