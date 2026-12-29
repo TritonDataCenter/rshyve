@@ -60,8 +60,8 @@ use crate::pages::{
     are_contiguous, build_contiguous_gpas, page_buffer_len, read_pages,
 };
 use crate::protocol::{
-    at_least, protocol_blocker, PageIter, PAGE_SIZE, PROTOCOL_RON_V10,
-    PROTOCOL_RON_V6, SOURCE_OFFER,
+    at_least, geometry_blocker, protocol_blocker, PageIter, PAGE_SIZE,
+    PROTOCOL_RON_V10, PROTOCOL_RON_V6, SOURCE_OFFER,
 };
 use crate::record_failure;
 use crate::state;
@@ -159,6 +159,8 @@ pub struct SourceConfig {
     /// Whether the guest has the Hyper-V enlightenment, so the
     /// destination can refuse before the RAM transfer.
     pub hyperv: bool,
+    /// Whether a disk was given a physical sector size.
+    pub physical_sectors: bool,
 }
 
 /// Device lifecycle hooks that the phases call.
@@ -386,6 +388,10 @@ fn run_inner<S: Transport>(
     // go, and the source could not roll back by itself.
     if let Some(why) =
         protocol_blocker(&sel.protocol, &config.devices, &config.platform)
+    {
+        return Err(MigrateError::ProtocolMismatch(why));
+    }
+    if let Some(why) = geometry_blocker(&sel.protocol, config.physical_sectors)
     {
         return Err(MigrateError::ProtocolMismatch(why));
     }

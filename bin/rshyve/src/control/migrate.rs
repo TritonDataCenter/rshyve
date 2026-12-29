@@ -370,6 +370,10 @@ pub(super) fn migrate_source(
         gate_budget,
         handover: ctrl.has_handover_disks(),
         hyperv: ctrl.hyperv.is_some(),
+        physical_sectors: ctrl
+            .cli_pci_slots
+            .iter()
+            .any(|spec| vmm_machine::devspec::has_physical_sector_size(spec)),
     };
 
     if let Err(e) =

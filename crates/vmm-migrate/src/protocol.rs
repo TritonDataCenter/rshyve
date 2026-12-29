@@ -240,6 +240,27 @@ pub fn protocol_blocker(
     ))
 }
 
+/// Why `protocol` cannot move a VM with a disk given a physical sector
+/// size, or `None`.
+///
+/// A release that speaks less than v15 takes `sectorsize=4096/4096` for no
+/// size at all, and its disk has 512-byte sectors. The size is not in the
+/// payload, so nothing later would tell.
+pub fn geometry_blocker(
+    protocol: &str,
+    physical_sectors: bool,
+) -> Option<String> {
+    if !physical_sectors || at_least(protocol, PROTOCOL_RON_V15) {
+        return None;
+    }
+    Some(format!(
+        "the peer speaks {}, whose build ignores a disk's physical sector \
+         size and gives it 512-byte sectors; both ends need \
+         {PROTOCOL_RON_V15} or newer",
+        crate::wire::peer_text(protocol)
+    ))
+}
+
 /// Page size for dirty tracking (4 KiB).
 pub use vmm_core::common::PAGE_SIZE;
 
@@ -474,6 +495,16 @@ mod tests {
             Some(PROTOCOL_RON_V13),
             "a v13 peer still moves a VM without disks",
         );
+    }
+
+    #[test]
+    fn a_physical_sector_size_moves_only_on_v15() {
+        assert_eq!(geometry_blocker(PROTOCOL_RON, true), None);
+        for old in [PROTOCOL_RON_V14, PROTOCOL_RON_V6] {
+            let why = geometry_blocker(old, true).expect(old);
+            assert!(why.contains(PROTOCOL_RON_V15), "{why}");
+            assert_eq!(geometry_blocker(old, false), None);
+        }
     }
 
     /// A driver that named shadow doorbell pages stops writing most

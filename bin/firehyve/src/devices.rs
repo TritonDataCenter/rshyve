@@ -136,7 +136,7 @@ pub(crate) fn create_pci_device(
                 !config.is_empty(),
                 "virtio-blk requires a disk path"
             );
-            let (path, opts) = devspec::parse_blk_config(config);
+            let (path, opts) = devspec::parse_blk_config(config)?;
             let lintr = ctx.chipset.route_lintr(&bdf);
             let dev = attach::virtio_blk(
                 std::path::Path::new(path),

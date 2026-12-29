@@ -39,7 +39,7 @@ rshyve -H -A
   -B "1,manufacturer=Joyent,product=SmartDC HVM,version=<ver>,serial=<zone>,sku=001,family=Virtual Machine"
   -c <vcpus> -m <ram>
   -s 0,hostbridge,model=i440fx
-  -s <slot>,virtio-blk,<path>[,nodelete][,sectorsize=N]
+  -s <slot>,virtio-blk,<path>[,nodelete][,sectorsize=L[/P]]
   -s <slot>,nvme,<path>
   -s <slot>,ahci-cd,<path>
   -s <slot>,virtio-net-viona,<vnic>[,promiscphys]
