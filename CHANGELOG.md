@@ -37,9 +37,8 @@ feature, or a security fix.
 - A pause release that hangs, such as the one that gives a guest back
   after a failed migration, is no longer silent: the VMM logs an error and
   `status` and `migrate-status` report `release_stuck`. It waits for as
-  long as the release takes. `migrate-cancel`, `pause` and `resume` answer
-  busy meanwhile, where they used to block and take `migrate-status` with
-  them.
+  long as the release takes. `migrate-cancel` and `pause` answer busy
+  meanwhile, where they used to block and take `migrate-status` with them.
 
 ### Security
 

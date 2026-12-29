@@ -289,8 +289,9 @@ state until the release returns:
 ```
 
 Alert on this field. Do not halt the zone or restart the instance: that
-loses the guest's memory. `stop`, `pause`, `resume` and `migrate-cancel`
-answer that another change is in progress. A destination started with
+loses the guest's memory. `stop`, `pause` and `migrate-cancel` answer
+that another change is in progress, and `resume` that the VM is not
+paused. A destination started with
 `--migrate-listen` only logs the error; its `status` stays
 `import-committed`.
 

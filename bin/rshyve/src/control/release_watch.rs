@@ -9,7 +9,7 @@
 //! owns gets its deadline from [`super::reap`].
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,13 +43,15 @@ fn spawn_alert(work: Work) -> io::Result<()> {
 
 #[derive(Default)]
 pub(super) struct ReleaseWatch {
-    hung: Arc<AtomicBool>,
+    /// The releases reported as hung. A count, as the thread of one that
+    /// returned can still end after the next one hangs.
+    hung: Arc<AtomicUsize>,
 }
 
 impl ReleaseWatch {
     /// Whether a release has been in the kernel for longer than it should.
     pub(super) fn hung(&self) -> bool {
-        self.hung.load(Ordering::Acquire)
+        self.hung.load(Ordering::Acquire) > 0
     }
 
     /// Run `release`, and log while it hangs. `state` is read for each
@@ -93,19 +95,21 @@ pub(crate) fn watch_import_resume(resume: VmPauseFn, log: Logger) -> VmPauseFn {
     Box::new(move || watch.run(|| VmRunState::ImportCommitted, &resume, &log))
 }
 
-/// Ends when the other end of `returned` is dropped. Only this thread
-/// writes `hung`, so a release that returns at the alert leaves it clear.
+/// Ends when the other end of `returned` is dropped.
 fn alert(
     cadence: Cadence,
     returned: &mpsc::Receiver<()>,
-    hung: &AtomicBool,
+    hung: &AtomicUsize,
     state: &impl Fn() -> VmRunState,
     log: &Logger,
 ) {
     let began = Instant::now();
     let mut wait = cadence.first;
+    let mut reported = false;
     while returned.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
-        hung.store(true, Ordering::Release);
+        if !std::mem::replace(&mut reported, true) {
+            hung.fetch_add(1, Ordering::AcqRel);
+        }
         wait = cadence.again;
         let state = state();
         let held_secs = began.elapsed().as_secs();
@@ -119,7 +123,8 @@ fn alert(
                 "state" => ?state, "held_secs" => held_secs);
         }
     }
-    if hung.swap(false, Ordering::AcqRel) {
+    if reported {
+        hung.fetch_sub(1, Ordering::AcqRel);
         warn!(log, "the hung pause release returned";
             "held_secs" => began.elapsed().as_secs());
     }
@@ -162,6 +167,31 @@ mod tests {
         );
         assert!(seen, "the hang was never reported");
         assert!(until(|| !watch.hung()), "the report outlived the hang");
+    }
+
+    #[test]
+    fn another_release_that_returns_leaves_the_report() {
+        let watch = ReleaseWatch::default();
+        let seen = watch.run_with(
+            SOON,
+            &spawn_alert,
+            || VmRunState::Migrating,
+            || {
+                assert!(until(|| watch.hung()));
+                watch.run_with(
+                    ALERT,
+                    &spawn_alert,
+                    || VmRunState::Running,
+                    || (),
+                    &discard(),
+                );
+                thread::sleep(Duration::from_millis(50));
+                watch.hung()
+            },
+            &discard(),
+        );
+        assert!(seen, "the report of the hung release is gone");
+        assert!(until(|| !watch.hung()));
     }
 
     #[test]

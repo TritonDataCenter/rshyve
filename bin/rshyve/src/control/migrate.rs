@@ -935,6 +935,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
     let phase_info = ctrl.migrate_status.lock().ok().and_then(|ms| {
         ms.as_ref().and_then(|s| s.lock().ok().map(|s| s.clone()))
     });
+    let stuck = ctrl.release_stuck();
 
     match phase_info {
         Some(s) => {
@@ -946,7 +947,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
             let mut data = serde_json::json!({
                 "migrate_gate": s.gate.to_string(),
             });
-            if ctrl.release_stuck() {
+            if stuck {
                 data["release_stuck"] = true.into();
             }
             if let Some(why) = &s.error {
@@ -964,6 +965,7 @@ pub(super) fn migrate_status(ctrl: &Arc<VmController>) -> Response {
         None => {
             let mut r = Response::ok();
             r.state = Some(ctrl.state());
+            r.data = stuck.then(|| serde_json::json!({"release_stuck": true}));
             r
         }
     }
