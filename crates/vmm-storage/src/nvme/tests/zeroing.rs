@@ -18,6 +18,7 @@ const E512: NvmeConfig = NvmeConfig {
     deallocation: Deallocation::Zeroing,
     hints: Some(NsHints {
         physical_bytes: 4096,
+        atomic_bytes: Some(4096),
         optimal_write_bytes: 32 * 4096,
     }),
 };
