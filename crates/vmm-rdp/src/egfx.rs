@@ -120,6 +120,8 @@ struct State {
     connection: u64,
     /// Frame bytes counted in the peer's backlog and not yet sent.
     counted: usize,
+    /// EGFX had the display since [`Egfx::take_carried`] last asked.
+    carried: bool,
 }
 
 impl State {
@@ -131,6 +133,7 @@ impl State {
         self.surface = None;
         self.pending = None;
         self.counted = 0;
+        self.carried = false;
         self.connection += 1;
     }
 
@@ -223,6 +226,7 @@ impl Egfx {
                 started: Instant::now(),
                 connection: 0,
                 counted: 0,
+                carried: false,
             }),
             render: Mutex::new(Render {
                 encoder: ProgressiveEncoder::new(),
@@ -347,6 +351,13 @@ impl Egfx {
         pipeline.is_some_and(|p| p.lock().expect("egfx: pipeline").is_ready())
     }
 
+    /// Whether EGFX had the display since this was last asked. The bitmap
+    /// path cannot tell from [`active`](Self::active) alone: IronRDP asks
+    /// it for nothing while output waits, and EGFX can come and go then.
+    pub(crate) fn take_carried(&self) -> bool {
+        std::mem::take(&mut self.lock().carried)
+    }
+
     /// Draw `text` over the frames from the next one on, or stop with
     /// `None`. The corner it covers goes with the next frame either way.
     pub(crate) fn set_overlay(&self, text: Option<String>) {
@@ -406,6 +417,7 @@ impl Egfx {
         if !gfx.is_ready() {
             return None;
         }
+        st.carried = true;
         // A client can open the pipeline again during a session, as mstsc
         // does when its decoder loses track. It has no surface then, and
         // IronRDP numbers the next one from 0 again.
@@ -1228,6 +1240,46 @@ pub(crate) mod tests {
         assert!(matches!(updates.poll(), Some(DisplayUpdate::Resize(_))));
         assert!(matches!(updates.poll(), Some(DisplayUpdate::Bitmap(_))));
         assert!(updates.poll().is_none(), "once");
+    }
+
+    /// IronRDP asks for no bitmap while output waits, so EGFX can take the
+    /// display's damage and go again unseen.
+    #[test]
+    fn the_bitmaps_start_over_after_an_egfx_they_never_saw() {
+        let h = Harness::new();
+        let display = Arc::new(FakeDisplay::new(64, 48));
+        let mut updates = crate::display::Updates::new(
+            display.clone(),
+            Some(Arc::clone(&h.egfx)),
+            96,
+        );
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Bitmap(_))));
+        h.ready();
+        assert_eq!(h.egfx.update(display.as_ref()), Some(true));
+        let flags = CapabilitiesV8Flags::THIN_CLIENT;
+        advertise(&h.handle, CapabilitySet::V8 { flags });
+
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Resize(_))));
+        assert!(matches!(updates.poll(), Some(DisplayUpdate::Bitmap(_))));
+        assert!(updates.poll().is_none(), "once");
+    }
+
+    /// A client that reads nothing can still advertise. IronRDP keeps what
+    /// was taken back until it next writes.
+    #[test]
+    fn frames_taken_back_count_until_they_are_dropped() {
+        let backlog = OutboundBacklog::new();
+        let half = OUTPUT_BACKLOG_CAP as usize / 2;
+        let mut kept = Vec::new();
+        while !backlog.over_cap() {
+            assert!(kept.len() < 10, "no limit");
+            backlog.queued(half);
+            kept.push(backlog.batch(CHANNEL, Vec::new(), half).expect("batch"));
+            backlog.withdraw();
+            assert_eq!(backlog.bytes(), 0);
+        }
+        kept.clear();
+        assert!(!backlog.over_cap());
     }
 
     /// `active` keeps the bitmap path off, so it must stay false for a
