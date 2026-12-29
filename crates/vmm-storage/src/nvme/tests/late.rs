@@ -168,3 +168,21 @@ fn a_worker_that_will_not_start_fails_the_attach_and_a_retry_takes_it() {
     let cqe = h.wait_cqe(CQ1, 0, true);
     assert_eq!((cqe.cid, cqe.status()), (4, Status::SUCCESS));
 }
+
+#[test]
+fn a_halted_destination_closes_its_disk_and_opens_it_no_more() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = image(dir.path());
+    let h = destination(&path);
+    h.ctrl.pause();
+    h.ctrl
+        .attach_backing(&attach_by(Instant::now()))
+        .expect("attach");
+    assert!(fds_on(&path) > 0, "the attach did not open the disk");
+
+    h.ctrl.halt();
+
+    assert_eq!(fds_on(&path), 0, "the halted controller holds the disk");
+    assert!(h.ctrl.attach_backing(&attach_by(Instant::now())).is_err());
+    assert_eq!(fds_on(&path), 0, "an attach after the halt opened the disk");
+}

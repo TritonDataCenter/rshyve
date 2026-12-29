@@ -151,5 +151,6 @@ impl AsyncBackend for LateFile {
         if let Some(pool) = pool {
             pool.halt();
         }
+        self.disk.close();
     }
 }

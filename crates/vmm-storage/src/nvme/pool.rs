@@ -578,9 +578,10 @@ impl Shared {
 pub(super) struct WorkerPool {
     shared: Arc<Shared>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
-    /// Dropped after the workers stop, so a zvol write cache is turned
-    /// back off only once nothing writes through it.
-    disk: Arc<DiskSync>,
+    /// `None` once a halt closed it. Dropped after the workers stop, so a
+    /// zvol write cache is turned back off only once nothing writes
+    /// through it.
+    disk: Mutex<Option<Arc<DiskSync>>>,
     capacity: u64,
     durable: bool,
     sink: Arc<dyn CompletionSink>,
@@ -651,7 +652,7 @@ impl WorkerPool {
         Ok(Self {
             shared,
             workers: Mutex::new(workers),
-            disk,
+            disk: Mutex::new(Some(disk)),
             capacity,
             durable,
             sink,
@@ -671,6 +672,10 @@ impl WorkerPool {
                 slog::error!(log, "nvme: I/O worker panicked");
             }
         }
+    }
+
+    fn disk(&self) -> MutexGuard<'_, Option<Arc<DiskSync>>> {
+        self.disk.lock().expect("nvme: pool disk lock")
     }
 
     /// Stop the queue and wait for the workers, which first finish
@@ -742,11 +747,24 @@ impl AsyncBackend for WorkerPool {
     }
 
     fn flush(&self, intent: FlushIntent) -> Result<(), FlushError> {
-        vmm_devices::quiesce::sync_file(&self.disk, intent, "nvme")
+        // Out of the lock: a sync can take seconds.
+        let disk = self.disk().clone();
+        match disk {
+            Some(disk) => {
+                vmm_devices::quiesce::sync_file(&disk, intent, "nvme")
+            }
+            None => Ok(()),
+        }
     }
 
+    /// Closes the store too: at a VM stop the process ends without
+    /// dropping the controller.
     fn halt(&self) {
         self.stop();
+        let disk = self.disk().take();
+        // Out of the lock: this can be the last reference, and its drop
+        // makes ioctls.
+        drop(disk);
     }
 }
 
