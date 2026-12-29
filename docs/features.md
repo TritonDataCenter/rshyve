@@ -541,6 +541,15 @@ setuid-root file in the share, and a host user who can reach the share
 can run it. Export read-write only to a guest that you trust with root
 on that tree (OSF-10).
 
+**A writable share needs a VMM that runs as root.** The VMM holds each
+file it has looked up by a read-only descriptor, and an OPEN for write
+widens that descriptor through `/proc/self/fd`. illumos refuses this to a
+process without the `proc_owner` privilege, which root normally has, so
+the guest gets EACCES when it opens a file that exists for writing. The
+handle it gets for a file it has just created still writes. The VMM
+logs a warning at startup when it is not root. A `ro` share works without
+root.
+
 `FUSE_ACCESS` ignores its mask and grants access when the node can be
 stat'd.
 
