@@ -19,8 +19,9 @@ use std::time::Duration;
 /// The longest `TMPDIR` that leaves room for a socket below it.
 ///
 /// `sun_path` holds 108 bytes on illumos and Linux and 104 on macOS and
-/// the BSDs, and a test adds a directory or two and a name.
-const SOCKET_ROOT_MAX: usize = 56;
+/// the BSDs, with the NUL. The MantaBlock engine test adds the most, 57:
+/// `/.tmpXXXXXX/any/<uuid>.sock`.
+const SOCKET_ROOT_MAX: usize = 104 - 1 - 57;
 
 /// Where a test makes the directory for a Unix socket: `TMPDIR`, or
 /// `/tmp` when a packaging build gives a `TMPDIR` too long to bind under.
@@ -32,7 +33,10 @@ pub fn socket_root() -> PathBuf {
 }
 
 fn short_root(dir: PathBuf) -> PathBuf {
-    if dir.as_os_str().len() <= SOCKET_ROOT_MAX {
+    // A socket can be bound by the path with its links resolved.
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    let len = |path: &PathBuf| path.as_os_str().len();
+    if len(&dir).max(len(&resolved)) <= SOCKET_ROOT_MAX {
         dir
     } else {
         PathBuf::from("/tmp")
@@ -93,6 +97,15 @@ mod tests {
         assert!(assert_query_non_blocking(
             move || probe.load(Ordering::Acquire)
         ));
+    }
+
+    #[test]
+    fn a_root_too_long_for_a_socket_gives_way_to_tmp() {
+        let name = "/.tmpXXXXXX/any/00000000-0000-0000-0000-000000000000.sock";
+        let longest = PathBuf::from("/x".repeat(SOCKET_ROOT_MAX / 2));
+        assert_eq!(longest.as_os_str().len() + name.len(), 104 - 1);
+        assert_eq!(short_root(longest.clone()), longest);
+        assert_eq!(short_root(longest.join("x")), PathBuf::from("/tmp"));
     }
 
     #[test]
