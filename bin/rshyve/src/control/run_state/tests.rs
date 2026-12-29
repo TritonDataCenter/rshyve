@@ -928,7 +928,7 @@ fn an_operator_resume_that_cannot_park_again_faults_the_vm() {
 }
 
 #[test]
-fn a_faulted_vm_takes_only_a_stop() {
+fn a_faulted_vm_takes_no_pause_resume_or_migration() {
     let run = RunControl::new(Paused);
     let _ = run.change(Paused, Running, |_| Err(StepFailed::Faulted(())));
     assert_eq!(run.get(), Faulted);
@@ -951,6 +951,102 @@ fn a_faulted_vm_takes_only_a_stop() {
     stop(&run, &calls).expect("stop");
     assert_eq!(calls.counts(), (0, 1, 1));
     assert_eq!(run.get(), Stopping);
+}
+
+fn faulted_import() -> RunControl {
+    let run = RunControl::new(Paused);
+    import(&run).expect("import");
+    assert!(run.commit());
+    let released = run.release_migration(|| Err("EBUSY"), || false);
+    assert_eq!(released, Err(Some("EBUSY")));
+    assert_eq!(run.fail_import(true, ok), Ok(true));
+    assert_eq!(run.get(), Faulted);
+    run
+}
+
+#[test]
+fn a_faulted_source_releases_its_pause_unasked() {
+    let run = parked_source();
+    let _ = run.release_migration(|| Err("EBUSY"), || false);
+    assert_eq!(run.end_migration(ok), Ok(true));
+    assert!(run.retries_fault());
+
+    let failed = run.leave_fault(false, || Err("EBUSY"));
+    assert_eq!(failed, Err(LeaveFailed::Step("EBUSY")));
+    assert_eq!(run.get(), Faulted);
+    assert!(run.held());
+
+    assert_eq!(run.leave_fault(false, ok), Ok(()));
+    assert_eq!(run.get(), Running);
+    assert!(!run.held());
+    let again = || -> Result<(), ()> { panic!("released twice") };
+    assert_eq!(run.leave_fault(true, again), Err(LeaveFailed::NotFaulted));
+}
+
+/// The stop can come before the retries begin, and its suspend can fail.
+#[test]
+fn a_stop_that_fails_leaves_the_retries() {
+    let run = parked_source();
+    let _ = run.release_migration(|| Err("EBUSY"), || false);
+    assert_eq!(run.end_migration(ok), Ok(true));
+
+    let seen = AtomicBool::new(false);
+    let latch = || {
+        // The lock is held here, so only the state can be read.
+        seen.store(run.get() == Stopping, Ordering::Release);
+        Err("EIO")
+    };
+    let never = || -> Result<(), &str> { panic!("released") };
+    let failed = run.stop(STOP_WAIT, never, latch, never);
+    assert_eq!(failed, Err(StopFailure::NotLatched("EIO")));
+    assert!(seen.load(Ordering::Acquire));
+    assert_eq!(run.get(), Faulted);
+    assert!(run.retries_fault());
+
+    // One that works leaves them waiting, and releasing nothing.
+    stop(&run, &Calls::default()).expect("stop");
+    assert!(run.retries_fault());
+    assert_eq!(run.leave_fault(false, ok), Err(LeaveFailed::NotFaulted));
+}
+
+/// The source may have the guest back by now.
+#[test]
+fn a_faulted_import_waits_for_an_operator() {
+    let run = faulted_import();
+    assert!(!run.retries_fault());
+    let unasked = || -> Result<(), ()> { panic!("ran the guest unasked") };
+    assert_eq!(run.leave_fault(false, unasked), Err(LeaveFailed::Refused));
+
+    assert_eq!(run.leave_fault(true, ok), Ok(()));
+    assert_eq!(run.get(), Running);
+}
+
+#[test]
+fn a_resumed_import_that_faults_still_waits_for_an_operator() {
+    let run = RunControl::new(ImportCommitted);
+    let _ =
+        run.change(ImportCommitted, Running, |_| Err(StepFailed::Faulted(())));
+    assert_eq!(run.get(), Faulted);
+    assert!(!run.retries_fault());
+}
+
+#[test]
+fn a_vm_whose_migration_thread_died_never_runs_its_guest_again() {
+    let run = parked_source();
+    assert!(run.commit());
+    run.abandon_migration(Abandoned {
+        confirmed: false,
+        resume_devices: || {},
+        release: ok,
+    })
+    .expect("abandoned");
+    assert_eq!(run.get(), Faulted);
+    assert!(!run.retries_fault());
+    for ordered in [false, true] {
+        let release = || -> Result<(), ()> { panic!("two copies") };
+        let refused = run.leave_fault(ordered, release);
+        assert_eq!(refused, Err(LeaveFailed::Refused));
+    }
 }
 
 #[test]

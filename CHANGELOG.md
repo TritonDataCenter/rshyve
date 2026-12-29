@@ -39,6 +39,10 @@ feature, or a security fix.
   `status` and `migrate-status` report `release_stuck`. It waits for as
   long as the release takes. `migrate-cancel` and `pause` answer busy
   meanwhile, where they used to block and take `migrate-status` with them.
+- A `faulted` VM can run its guest again. It took only a `stop`, which
+  lost a guest that was intact. The failed release is now retried, and
+  `resume` retries it at once. A migration destination waits for the
+  `resume`.
 
 ### Security
 

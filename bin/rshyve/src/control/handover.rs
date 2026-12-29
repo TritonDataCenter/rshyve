@@ -148,7 +148,7 @@ impl VmController {
                         "stuck" => ?stuck);
                     return Err(StepFailed::Faulted(
                         "resume failed and the devices would not park \
-                         again; only a stop is taken"
+                         again; the VM is faulted until the pause releases"
                             .to_string(),
                     ));
                 }
