@@ -140,8 +140,8 @@ impl CredentialValidator for Admit {
         );
         if user & password & domain {
             self.budget.lift();
-            drop(self.waiting.lock().expect("rdp: login place").take());
-            if self.screen.seat.take(&self.peer).await {
+            let place = self.waiting.lock().expect("rdp: login place").take();
+            if self.screen.seat.take(&self.peer, place).await {
                 slog::info!(
                     self.screen.log,
                     "RDP login took over from the one before"

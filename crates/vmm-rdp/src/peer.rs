@@ -197,14 +197,35 @@ pub(crate) fn is(a: Option<&Arc<Peer>>, b: &Arc<Peer>) -> bool {
 }
 
 /// The one connection that is logged in.
-#[derive(Default)]
-pub(crate) struct Seat(tokio::sync::Mutex<Weak<Peer>>);
+pub(crate) struct Seat {
+    held: tokio::sync::Mutex<Weak<Peer>>,
+    /// Who waits for the one before to leave.
+    turns: Semaphore,
+}
+
+impl Default for Seat {
+    fn default() -> Self {
+        Self {
+            held: tokio::sync::Mutex::default(),
+            turns: Semaphore::new(MAX_LOGINS),
+        }
+    }
+}
 
 impl Seat {
     /// Give the display to `peer`, once whoever had it has left. Whether
     /// someone did.
-    pub(crate) async fn take(&self, peer: &Arc<Peer>) -> bool {
-        let mut seat = self.0.lock().await;
+    ///
+    /// `peer` keeps its `place` among those logging in until it has a
+    /// turn, so clients with the right password are bounded too.
+    pub(crate) async fn take(
+        &self,
+        peer: &Arc<Peer>,
+        place: Option<Place>,
+    ) -> bool {
+        let _turn = self.turns.acquire().await;
+        drop(place);
+        let mut seat = self.held.lock().await;
         let before = seat.upgrade();
         if is(before.as_ref(), peer) {
             return false;
@@ -252,7 +273,7 @@ mod tests {
             let (stuck, next) = (peer(), peer());
             let (events, _unread) = unbounded_channel();
             stuck.set_events(events);
-            assert!(!seat.take(&stuck).await, "no one before");
+            assert!(!seat.take(&stuck, None).await, "no one before");
 
             let order = Rc::new(RefCell::new(Vec::new()));
             let (theirs, ours) = (Rc::clone(&order), order);
@@ -262,7 +283,7 @@ mod tests {
                 assert!(ended.is_none());
                 theirs.borrow_mut().push("gone");
             });
-            assert!(seat.take(&next).await);
+            assert!(seat.take(&next, None).await);
             ours.borrow_mut().push("taken");
             assert_eq!(*ours.borrow(), ["gone", "taken"]);
         });
@@ -313,10 +334,34 @@ mod tests {
         run(async {
             let seat = Seat::default();
             let first = peer();
-            seat.take(&first).await;
-            assert!(!seat.take(&first).await, "it has it already");
+            seat.take(&first, None).await;
+            assert!(!seat.take(&first, None).await, "it has it already");
             drop(Over(first));
-            assert!(!seat.take(&peer()).await);
+            assert!(!seat.take(&peer(), None).await);
+        });
+    }
+
+    /// The one before may take a moment to leave, and a client that waits
+    /// for it costs as much as one that has yet to log in.
+    #[test]
+    fn a_login_without_a_turn_keeps_its_place() {
+        run(async {
+            let seat = Rc::new(Seat::default());
+            let logins = Logins::new();
+            let busy = seat.held.lock().await;
+            for _ in 0..=MAX_LOGINS {
+                let (seat, peer) = (Rc::clone(&seat), peer());
+                let place = logins.enter(&peer, None).await;
+                tokio::task::spawn_local(async move {
+                    seat.take(&peer, Some(place)).await;
+                });
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(logins.waiting().len(), 1, "one has no turn yet");
+            drop(busy);
+            while !logins.waiting().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         });
     }
 
@@ -333,7 +378,7 @@ mod tests {
                 tasks.push(tokio::task::spawn_local(async move {
                     let over = Over(peer);
                     let session = async {
-                        seat.take(&over.0).await;
+                        seat.take(&over.0, None).await;
                         std::future::pending::<()>().await;
                     };
                     over.0.run(session).await.is_some()
