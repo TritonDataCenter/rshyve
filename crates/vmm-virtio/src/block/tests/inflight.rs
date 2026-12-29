@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use super::*;
 use crate::pci::notify::BackendKick;
 
-const LIMIT: u64 = 1 << 20;
-const REQ: usize = 256 * 1024;
+pub(super) const LIMIT: u64 = 1 << 20;
+pub(super) const REQ: usize = 256 * 1024;
 const RING: u16 = 64;
 const BASE: u64 = 0x10_0000;
 const DESC: u64 = BASE;
@@ -33,10 +33,10 @@ const GRACE: PauseGrace = PauseGrace::new(
 
 /// A device behind a stand-in transport. The queue lock plays the
 /// transport lock, and the kick path takes it as the real one does.
-struct Rig {
+pub(super) struct Rig {
     physmap: Arc<PhysMap>,
     queues: Mutex<Vec<VirtQueue>>,
-    block: VirtioBlock,
+    pub(super) block: VirtioBlock,
     /// Cleared when the test resets the device: the transport refuses
     /// a kick on a ring the driver gave up.
     live: AtomicBool,
@@ -50,13 +50,13 @@ struct Rig {
 
 impl Rig {
     /// One queue holding a read of each length in `lens`, all posted.
-    fn new(lens: &[usize]) -> Arc<Self> {
+    pub(super) fn new(lens: &[usize]) -> Arc<Self> {
         Self::build(bits::VIRTIO_BLK_T_IN, lens)
     }
 
     /// One queue holding a request of type `rtype` for each length in
     /// `lens`.
-    fn build(rtype: u32, lens: &[usize]) -> Arc<Self> {
+    pub(super) fn build(rtype: u32, lens: &[usize]) -> Arc<Self> {
         let physmap =
             Arc::new(PhysMap::new_anon(BASE, MEM).expect("guest memory"));
         let file = tempfile::tempfile().expect("create tempfile");
@@ -162,7 +162,7 @@ impl Rig {
     }
 
     /// What a guest write to the notify register does.
-    fn kick(&self, queue_idx: u16) {
+    pub(super) fn kick(&self, queue_idx: u16) {
         let mut queues = self.queues.lock().expect("queue lock");
         if self.live.load(Ordering::Acquire) {
             self.block
@@ -170,7 +170,7 @@ impl Rig {
         }
     }
 
-    fn used(&self) -> u16 {
+    pub(super) fn used(&self) -> u16 {
         self.queues.lock().expect("queue lock")[0]
             .read_used_ring_idx(&self.physmap)
     }
@@ -179,19 +179,19 @@ impl Rig {
         self.queues.lock().expect("queue lock")[0].last_avail_idx()
     }
 
-    fn in_flight(&self) -> (u64, usize) {
+    pub(super) fn in_flight(&self) -> (u64, usize) {
         self.block.ctx.budget.in_flight()
     }
 
-    fn hold(&self, on: bool) {
+    pub(super) fn hold(&self, on: bool) {
         self.hold.store(on, Ordering::Release);
     }
 
-    fn chunks(&self) -> usize {
+    pub(super) fn chunks(&self) -> usize {
         self.chunks.load(Ordering::Acquire)
     }
 
-    fn slow(&self, ms: u64) {
+    pub(super) fn slow(&self, ms: u64) {
         self.slow_ms.store(ms, Ordering::Release);
     }
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use slog::{error, info};
-use vmm_devices::lifecycle::BackingAttach;
+use vmm_devices::lifecycle::{needs_backing, BackingAttach};
 
 use super::run_state::{HeldFailed, StepFailed};
 use super::{pause_device_set, VmController, DEVICE_PAUSE_BUDGET};
@@ -99,7 +99,7 @@ impl VmController {
         let detached: Vec<_> = self
             .named_devices()
             .into_iter()
-            .filter(|d| !d.device.backing_attached())
+            .filter(|d| needs_backing(d.device.as_ref()))
             .collect();
         if detached.is_empty() {
             return Ok(());

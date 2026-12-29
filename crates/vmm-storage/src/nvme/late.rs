@@ -75,7 +75,7 @@ impl AsyncBackend for LateFile {
             return Err("the disk is halted".into());
         }
         self.disk.attach(how.until).map_err(|e| e.to_string())?;
-        let disk = Arc::clone(self.disk.get().ok_or("the disk did not open")?);
+        let disk = self.disk.get().ok_or("the disk did not open")?;
         let mut slot = self.pool.write().unwrap_or_else(|e| e.into_inner());
         // Checked under the lock a halt takes, so no pool outlives it.
         if self.halted.load(Ordering::Acquire) {

@@ -11,13 +11,21 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::{open_disk, store_len, DiskOptions, DiskSync};
 
 const FIRST_BACKOFF: Duration = Duration::from_millis(20);
 const MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+enum Store {
+    /// Not open yet.
+    Deferred,
+    Open(Arc<DiskSync>),
+    /// Given up by [`BackingDisk::close`]. It never opens again.
+    Closed,
+}
 
 /// A disk backing store, open now or opened by [`Self::attach`].
 pub struct BackingDisk {
@@ -27,7 +35,7 @@ pub struct BackingDisk {
     /// the store must have it when it opens.
     capacity: u64,
     can_discard: bool,
-    disk: OnceLock<Arc<DiskSync>>,
+    store: RwLock<Store>,
     /// Two attaches must not both open the store.
     opening: Mutex<()>,
     log: slog::Logger,
@@ -79,14 +87,12 @@ impl BackingDisk {
     ) -> Self {
         let read_only = matches!(disk.mode, super::Mode::ReadOnly);
         let can_discard = disk.can_discard();
-        let slot = OnceLock::new();
-        let _ = slot.set(disk);
         Self {
             path: path.to_path_buf(),
             read_only,
             capacity,
             can_discard,
-            disk: slot,
+            store: RwLock::new(Store::Open(disk)),
             opening: Mutex::new(()),
             log: log.clone(),
         }
@@ -131,7 +137,7 @@ impl BackingDisk {
             read_only: options.read_only,
             capacity,
             can_discard,
-            disk: OnceLock::new(),
+            store: RwLock::new(Store::Deferred),
             opening: Mutex::new(()),
             log: log.clone(),
         })
@@ -151,12 +157,48 @@ impl BackingDisk {
     }
 
     pub fn is_attached(&self) -> bool {
-        self.disk.get().is_some()
+        matches!(*self.read(), Store::Open(_))
     }
 
-    /// The open store, or `None` before [`Self::attach`].
-    pub fn get(&self) -> Option<&Arc<DiskSync>> {
-        self.disk.get()
+    /// The open store, or `None` before [`Self::attach`] and after
+    /// [`Self::close`].
+    pub fn get(&self) -> Option<Arc<DiskSync>> {
+        match &*self.read() {
+            Store::Open(disk) => Some(Arc::clone(disk)),
+            Store::Deferred | Store::Closed => None,
+        }
+    }
+
+    /// Give the store up for good.
+    ///
+    /// The descriptor closes, and a zvol gets its write cache setting
+    /// back, when the last clone from [`Self::get`] goes. A device that
+    /// is halted calls this rather than wait for its own drop, because
+    /// others can hold a reference to the device for longer.
+    pub fn close(&self) {
+        let old = std::mem::replace(
+            &mut *self.store.write().unwrap_or_else(PoisonError::into_inner),
+            Store::Closed,
+        );
+        // Out of the lock: this can be the last reference, and its drop
+        // makes ioctls.
+        drop(old);
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the store an attach opened, unless a close came first.
+    fn install(&self, disk: DiskSync) -> io::Result<()> {
+        let mut store =
+            self.store.write().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*store, Store::Closed) {
+            drop(store);
+            return Err(closed());
+        }
+        *store = Store::Open(Arc::new(disk));
+        Ok(())
     }
 
     /// Open the store, retrying a missing or busy node until `until`.
@@ -164,16 +206,20 @@ impl BackingDisk {
     /// has the old size.
     pub fn attach(&self, until: Instant) -> io::Result<()> {
         let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_attached() {
-            return Ok(());
-        }
         let mut backoff = FIRST_BACKOFF;
         let mut tries = 0u32;
         loop {
+            // Before each try: a halt can close the disk in the wait
+            // for a node, and must not find it opened later.
+            match &*self.read() {
+                Store::Open(_) => return Ok(()),
+                Store::Closed => return Err(self.named(closed())),
+                Store::Deferred => {}
+            }
             tries += 1;
             let error = match self.open_checked() {
                 Ok(disk) => {
-                    let _ = self.disk.set(Arc::new(disk));
+                    self.install(disk).map_err(|e| self.named(e))?;
                     slog::info!(self.log, "disk opened for the guest";
                         "path" => %self.path.display(), "tries" => tries);
                     return Ok(());
@@ -223,6 +269,10 @@ impl BackingDisk {
     }
 }
 
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the disk was detached")
+}
+
 /// A zvol node can be missing or busy for a moment after a receive.
 fn transient(e: &io::Error) -> bool {
     matches!(
@@ -266,9 +316,53 @@ mod tests {
         disk.attach(Instant::now()).expect("attach");
         assert!(disk.is_attached());
         // A second attach keeps the first open.
-        let first = Arc::as_ptr(disk.get().expect("open"));
+        let first = Arc::as_ptr(&disk.get().expect("open"));
         disk.attach(Instant::now()).expect("again");
-        assert_eq!(Arc::as_ptr(disk.get().expect("open")), first);
+        assert_eq!(Arc::as_ptr(&disk.get().expect("open")), first);
+    }
+
+    #[test]
+    fn a_close_ends_an_attach_that_waits_for_its_node() {
+        let img = image(4096);
+        let disk =
+            BackingDisk::new(img.path(), DiskOptions::default(), true, &log())
+                .expect("disk");
+        let away = img.path().with_extension("away");
+        std::fs::rename(img.path(), &away).expect("take the node away");
+        let e = std::thread::scope(|s| {
+            let attach = s.spawn(|| {
+                disk.attach(Instant::now() + Duration::from_secs(60))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!attach.is_finished(), "the attach did not wait");
+            disk.close();
+            attach.join().expect("join").expect_err("closed")
+        });
+        std::fs::rename(&away, img.path()).expect("put the node back");
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+    }
+
+    #[test]
+    fn a_closed_disk_lets_go_of_its_store_and_stays_closed() {
+        let img = image(4096);
+        for deferred in [false, true] {
+            let disk = BackingDisk::new(
+                img.path(),
+                DiskOptions::default(),
+                deferred,
+                &log(),
+            )
+            .expect("disk");
+            disk.attach(Instant::now()).expect("attach");
+            let store = Arc::downgrade(&disk.get().expect("open"));
+
+            disk.close();
+            assert!(store.upgrade().is_none(), "the store is still open");
+            assert!(!disk.is_attached());
+            let e = disk.attach(Instant::now()).expect_err("closed for good");
+            assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            assert!(disk.get().is_none());
+        }
     }
 
     #[test]

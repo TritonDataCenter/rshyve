@@ -248,7 +248,7 @@ impl NvmeController {
             },
             ..NvmeConfig::default()
         };
-        let backend = match disk.get().cloned() {
+        let backend = match disk.get() {
             Some(open) => WorkerPool::factory(
                 Arc::clone(&open),
                 open as Arc<dyn IoBackend>,

@@ -284,6 +284,16 @@ pub trait Lifecycle: Send + Sync + 'static {
     fn post_restore_kick(&self) {}
 }
 
+/// Whether `dev` has to attach its backing store before the VM resumes.
+///
+/// A halted device gave its store up for good. A hot-unplug that failed
+/// after the halt leaves one registered, and it must not keep the rest of
+/// the VM paused.
+pub fn needs_backing(dev: &dyn Lifecycle) -> bool {
+    !dev.backing_attached()
+        && dev.lifecycle_state() != Some(IndicatedState::Halt)
+}
+
 /// A transition the [`IndicatedState`] machine does not allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidTransition {

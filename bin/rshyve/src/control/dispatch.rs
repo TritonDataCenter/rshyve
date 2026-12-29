@@ -220,7 +220,7 @@ fn resume_step(
     if ctrl
         .named_devices()
         .iter()
-        .any(|d| !d.device.backing_attached())
+        .any(|d| vmm_devices::lifecycle::needs_backing(d.device.as_ref()))
     {
         return Err(StepFailed::Undone(
             "a disk is not attached; resume again".to_string(),
